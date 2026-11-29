@@ -92,7 +92,7 @@ function isWalRecord(r: unknown): r is WalRecord {
   if (!isName(o.camera)) return false;
   if (o.holder !== null && !isName(o.holder)) return false;
   if (!isWalToken(o.token)) return false;
-  if (typeof o.expiresAt !== 'number' || !Number.isFinite(o.expiresAt) || o.expiresAt < 0) {
+  if (typeof o.expiresAt !== 'number' || !Number.isSafeInteger(o.expiresAt) || o.expiresAt < 0) {
     return false;
   }
   if (o.holder === null) {
@@ -299,8 +299,18 @@ function readBody(req: IncomingMessage): Promise<Buffer> {
     req.on('error', (err: Error) => fail(err));
     req.on('aborted', () => fail(new Error('request aborted')));
     req.on('close', () => {
-      // A complete request still delivers its buffered body and 'end'.
-      if (!done && !req.complete) fail(new Error('request closed'));
+      if (done) return;
+      if (!req.complete) {
+        fail(new Error('request closed'));
+        return;
+      }
+      // Complete message, but 'end' has not run yet.  Give it one turn;
+      // if it still does not fire, every body byte has already arrived.
+      setImmediate(() => {
+        if (done) return;
+        done = true;
+        resolve(Buffer.concat(chunks));
+      });
     });
   });
 }
@@ -311,7 +321,7 @@ function sendJson(
   body: unknown,
   extraHeaders?: Record<string, string>,
 ): void {
-  if (res.headersSent || res.writableEnded) return;
+  if (res.headersSent || res.writableEnded || res.destroyed) return;
   const buf = Buffer.from(JSON.stringify(body), 'utf8');
   const headers: Record<string, string | number> = {
     'Content-Type': 'application/json',
@@ -331,7 +341,7 @@ function drain(req: IncomingMessage): void {
 }
 
 function sendTooLarge(req: IncomingMessage, res: ServerResponse): void {
-  if (!res.headersSent && !res.writableEnded) {
+  if (!res.headersSent && !res.writableEnded && !res.destroyed) {
     const buf = Buffer.from('{"error":"payload too large"}', 'utf8');
     res.writeHead(413, {
       'Content-Type': 'application/json',
@@ -551,15 +561,15 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     return;
   }
 
-  if (expected === 'GET') {
-    drain(req);
-    await handleLease(url, res);
-    return;
-  }
-
   const contentLength = req.headers['content-length'];
   if (typeof contentLength === 'string' && Number(contentLength) > MAX_BODY) {
     sendTooLarge(req, res);
+    return;
+  }
+
+  if (expected === 'GET') {
+    drain(req);
+    await handleLease(url, res);
     return;
   }
 
@@ -617,7 +627,8 @@ wal = await open(walPath, 'a');
 const server = createServer((req, res) => {
   void handle(req, res).catch((err) => {
     console.error('request error', err);
-    if (!res.headersSent && !res.writableEnded) {
+    drain(req);
+    if (!res.headersSent && !res.writableEnded && !res.destroyed) {
       try {
         sendJson(res, 500, { error: 'internal error' });
       } catch {
@@ -635,5 +646,7 @@ server.on('error', (err) => {
 });
 
 server.listen(port, '127.0.0.1', () => {
-  console.log(`lease service listening on 127.0.0.1:${port}`);
+  const addr = server.address();
+  const actual = typeof addr === 'object' && addr !== null ? addr.port : port;
+  console.log(`lease service listening on 127.0.0.1:${actual}`);
 });

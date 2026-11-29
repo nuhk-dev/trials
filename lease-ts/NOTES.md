@@ -12,3 +12,4 @@
   acquire wins.
 - Concurrent records share one write/fsync (group commit); reads wait for the
   log to be durable first. Bodies are capped at 64 KiB while being read.
+- All request handling is async; a slow or silent client blocks only itself.
