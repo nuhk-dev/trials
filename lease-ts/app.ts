@@ -162,6 +162,7 @@ async function persist(records: LogRecord[]): Promise<void> {
 // acquires are therefore serialised, so exactly one of them can win.
 const queue: Task[] = [];
 let draining = false;
+let scheduled = false;
 
 function startDrain(): void {
   draining = true;
@@ -171,10 +172,21 @@ function startDrain(): void {
   });
 }
 
+// Wait one event-loop turn before draining, so requests that finished arriving
+// in the same turn join one batch and share a single fsync.
+function scheduleDrain(): void {
+  if (draining || scheduled) return;
+  scheduled = true;
+  setImmediate(() => {
+    scheduled = false;
+    if (!draining) startDrain();
+  });
+}
+
 function submit(decide: () => Decision): Promise<Decision> {
   return new Promise<Decision>((resolve) => {
     queue.push({ decide: decide, resolve: resolve });
-    if (!draining) startDrain();
+    scheduleDrain();
   });
 }
 
@@ -224,7 +236,7 @@ async function drain(): Promise<void> {
     }
   } finally {
     draining = false;
-    if (queue.length > 0) startDrain();
+    if (queue.length > 0) scheduleDrain();
   }
 }
 
