@@ -40,10 +40,10 @@ type releaseRequest struct {
 	Token  int64  `json:"token"`
 }
 
+// seq is accepted and ignored; unknown fields are ignored by encoding/json.
 type writeRequest struct {
-	Camera string          `json:"camera"`
-	Token  int64           `json:"token"`
-	Seq    json.RawMessage `json:"seq"`
+	Camera string `json:"camera"`
+	Token  int64  `json:"token"`
 }
 
 type leaseResponse struct {
