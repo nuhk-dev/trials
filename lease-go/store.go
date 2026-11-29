@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 // camState is the durable state of one camera.
@@ -218,10 +219,11 @@ func active(st camState, now int64) bool {
 
 // Acquire returns (token, "", true) on success or (0, holder, false) when a
 // live lease already exists.
-func (s *Store) Acquire(camera, holder string, ttlMS, now int64) (int64, string, bool, error) {
+func (s *Store) Acquire(camera, holder string, ttlMS int64) (int64, string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := time.Now().UnixMilli()
 	st := s.cams[camera]
 	if active(st, now) {
 		return 0, st.Holder, false, nil
@@ -248,10 +250,11 @@ func (s *Store) Acquire(camera, holder string, ttlMS, now int64) (int64, string,
 	return token, "", true, nil
 }
 
-func (s *Store) Renew(camera, holder string, token, ttlMS, now int64) (bool, error) {
+func (s *Store) Renew(camera, holder string, token, ttlMS int64) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := time.Now().UnixMilli()
 	st := s.cams[camera]
 	if !active(st, now) || st.Holder != holder || st.Token != token {
 		return false, nil
@@ -275,10 +278,11 @@ func (s *Store) Renew(camera, holder string, token, ttlMS, now int64) (bool, err
 	return true, nil
 }
 
-func (s *Store) Release(camera, holder string, token, now int64) (bool, error) {
+func (s *Store) Release(camera, holder string, token int64) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := time.Now().UnixMilli()
 	st := s.cams[camera]
 	if !active(st, now) || st.Holder != holder || st.Token != token {
 		return false, nil
@@ -293,10 +297,11 @@ func (s *Store) Release(camera, holder string, token, now int64) (bool, error) {
 	return true, nil
 }
 
-func (s *Store) Lease(camera string, now int64) (string, int64, bool) {
+func (s *Store) Lease(camera string) (string, int64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := time.Now().UnixMilli()
 	st := s.cams[camera]
 	if !active(st, now) {
 		return "", 0, false

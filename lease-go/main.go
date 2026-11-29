@@ -129,7 +129,7 @@ func (s *server) handleAcquire(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token, holder, ok, err := s.store.Acquire(req.Camera, req.Holder, req.TTLMS, time.Now().UnixMilli())
+	token, holder, ok, err := s.store.Acquire(req.Camera, req.Holder, req.TTLMS)
 	if err != nil {
 		internalError(w)
 		return
@@ -151,7 +151,7 @@ func (s *server) handleRenew(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ok, err := s.store.Renew(req.Camera, req.Holder, req.Token, req.TTLMS, time.Now().UnixMilli())
+	ok, err := s.store.Renew(req.Camera, req.Holder, req.Token, req.TTLMS)
 	if err != nil {
 		internalError(w)
 		return
@@ -173,7 +173,7 @@ func (s *server) handleRelease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ok, err := s.store.Release(req.Camera, req.Holder, req.Token, time.Now().UnixMilli())
+	ok, err := s.store.Release(req.Camera, req.Holder, req.Token)
 	if err != nil {
 		internalError(w)
 		return
@@ -192,7 +192,7 @@ func (s *server) handleLease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	holder, token, ok := s.store.Lease(camera, time.Now().UnixMilli())
+	holder, token, ok := s.store.Lease(camera)
 	if !ok {
 		writeJSON(w, http.StatusNotFound, struct{}{})
 		return
