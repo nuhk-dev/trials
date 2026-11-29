@@ -284,12 +284,7 @@ function rejectTooLarge(req: IncomingMessage, res: ServerResponse): void {
   } catch {
     // ignore
   }
-  sendJson(
-    res,
-    413,
-    { error: 'payload too large' },
-    { Connection: 'close' },
-  );
+  sendJson(res, 413, { error: 'payload too large' });
 }
 
 // ---------------------------------------------------------------------------
@@ -438,6 +433,10 @@ function doWrite(body: Record<string, unknown>, res: ServerResponse): void {
 const POST_PATHS = new Set(['/acquire', '/renew', '/release', '/write']);
 
 async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  // A peer disappearing mid-request must never take the process down.
+  req.on('error', () => {});
+  res.on('error', () => {});
+
   let url: URL;
   try {
     url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -533,6 +532,10 @@ const server = createServer((req, res) => {
       }
     }
   });
+});
+
+server.on('connection', (socket) => {
+  socket.on('error', () => {});
 });
 
 server.on('clientError', (err, socket) => {
