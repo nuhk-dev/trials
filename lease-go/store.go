@@ -189,6 +189,9 @@ func (s *Store) appendLocked(rec walRecord) error {
 	if s.broken != nil {
 		return s.broken
 	}
+	if s.wal == nil {
+		return errors.New("store is closed")
+	}
 
 	payload, err := json.Marshal(rec)
 	if err != nil {

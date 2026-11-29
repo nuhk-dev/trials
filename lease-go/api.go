@@ -24,6 +24,14 @@ func newAPI(store *Store) http.Handler {
 }
 
 func (a *api) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// The size limit applies to every endpoint, including ones that ignore the
+	// body. Chunked oversize is caught while decodeBody reads.
+	if r.ContentLength > maxBodyBytes {
+		w.Header().Set("Connection", "close")
+		writeJSON(w, http.StatusRequestEntityTooLarge, errorBody("request body too large"))
+		return
+	}
+
 	switch r.URL.Path {
 	case "/acquire":
 		if r.Method != http.MethodPost {
@@ -217,6 +225,10 @@ func decodeBody(w http.ResponseWriter, r *http.Request, dst any) error {
 			return &bodyError{http.StatusRequestEntityTooLarge, "request body too large"}
 		}
 		return &bodyError{http.StatusBadRequest, "invalid body"}
+	}
+
+	if !utf8.Valid(data) {
+		return &bodyError{http.StatusBadRequest, "invalid json"}
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(data))
