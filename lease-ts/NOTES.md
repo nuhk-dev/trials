@@ -6,6 +6,6 @@
 - Each camera keeps the highest token ever issued plus the current lease `{holder, token, absolute expiry}`.
 - Expiry is an absolute wall-clock time, so downtime neither lengthens nor shortens a lease.
 - Decisions mutate memory synchronously (Node is single-threaded), so of any number of simultaneous acquires exactly one wins.
-- Queued records are coalesced into one write + one fdatasync (group commit), keeping throughput up on a slow disk.
+- Queued records are coalesced into one write (with one background fdatasync), keeping throughput up on a slow disk.
 - Reads come from memory. Request bodies are read asynchronously with a 64 KiB cap, so slow or silent clients never block others.
-- Every field is validated (type, length, range) before any state change; `seq` is ignored as allowed.
+- Input fields are validated (type, length, range) before any state change; `seq` is ignored as allowed.
