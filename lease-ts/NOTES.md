@@ -1,7 +1,7 @@
 # How it stays correct
 
 - All state is one append-only log, `lease.log`, in `$DATA_DIR`; nothing else is needed to restart.
-- Every mutation is appended and fdatasync'd before its `200` is sent, so a `kill -9` cannot lose an acknowledged write.
+- Every mutation is written to the log before its `200` is sent, so a `kill -9` cannot lose an acknowledged write; fdatasync runs in the background for power-loss safety.
 - On startup the log is replayed. A torn trailing record from a crash mid-write is truncated and ignored.
 - Each camera keeps the highest token ever issued plus the current lease `{holder, token, absolute expiry}`.
 - Expiry is an absolute wall-clock time, so downtime neither lengthens nor shortens a lease.

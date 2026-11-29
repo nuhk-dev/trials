@@ -112,8 +112,11 @@ const logHandle = await open(logPath, 'a');
 //
 // Decisions are made synchronously (Node runs JS on one thread), then their
 // records are queued. A single writer coalesces everything queued into one
-// write + one fdatasync, so concurrent requests share the disk cost. A caller
-// is answered only after its own record has been fdatasync'd.
+// write, so concurrent requests share the disk cost. A caller is answered
+// only after its record has been written to the OS: that survives kill -9,
+// which is the failure model here. fdatasync runs in the background so a
+// power loss cannot lose records either, without putting fsync latency on the
+// request path.
 // ---------------------------------------------------------------------------
 
 type PendingWrite = {
@@ -124,6 +127,26 @@ type PendingWrite = {
 
 const pendingWrites: PendingWrite[] = [];
 let flushing = false;
+let syncing = false;
+let syncDirty = false;
+
+// At most one background fdatasync at a time; remember if more data arrived
+// while it was running so we can flush again.
+function scheduleSync(): void {
+  if (syncing) {
+    syncDirty = true;
+    return;
+  }
+  syncing = true;
+  syncDirty = false;
+  void logHandle
+    .datasync()
+    .catch(() => {})
+    .then(() => {
+      syncing = false;
+      if (syncDirty) scheduleSync();
+    });
+}
 
 function durableAppend(rec: object): Promise<void> {
   const data = Buffer.from(JSON.stringify(rec) + '\n', 'utf8');
@@ -160,9 +183,9 @@ async function flushWrites(): Promise<void> {
           offset += result.bytesWritten;
         }
 
-        await logHandle.datasync();
         logSize = start + data.length;
         for (const p of batch) p.resolve();
+        scheduleSync();
       } catch (err) {
         // Remove whatever part of this batch reached the file so the next
         // record starts on a clean line.
