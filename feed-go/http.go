@@ -82,7 +82,7 @@ func writeStoreError(w http.ResponseWriter, err error) {
 
 // decodeBody reads exactly one JSON value into dst.
 func decodeBody(w http.ResponseWriter, r *http.Request, dst any) (int, bool) {
-	r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(dst); err != nil {
 		var mbe *http.MaxBytesError
