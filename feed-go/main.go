@@ -112,6 +112,7 @@ func (a *app) handlePut(w http.ResponseWriter, r *http.Request) {
 		id:      id,
 		data:    data,
 		key:     key,
+		idHash:  sha256.Sum256([]byte(id)),
 		keyHash: sha256.Sum256([]byte(key)),
 		fp:      fingerprint(opPut, id, data),
 	})
@@ -162,6 +163,7 @@ func (a *app) handleRemove(w http.ResponseWriter, r *http.Request) {
 		op:      opRemove,
 		id:      id,
 		key:     key,
+		idHash:  sha256.Sum256([]byte(id)),
 		keyHash: sha256.Sum256([]byte(key)),
 		fp:      fingerprint(opRemove, id, ""),
 	})

@@ -45,6 +45,7 @@ type request struct {
 	id      string
 	data    string
 	key     string
+	idHash  [32]byte
 	keyHash [32]byte
 	fp      [32]byte
 	resp    chan outcome
@@ -62,7 +63,7 @@ type store struct {
 	sizes   []int32
 	notify  chan struct{} // closed and replaced on every commit
 
-	ids  map[string]struct{}     // ids that exist now
+	ids  map[[32]byte]struct{}   // hashes of ids that exist now
 	keys map[[32]byte]keyEnt     // idempotency keys
 
 	queue     chan *request
@@ -72,7 +73,7 @@ type store struct {
 func openStore(dir string) *store {
 	s := &store{
 		notify: make(chan struct{}),
-		ids:    make(map[string]struct{}),
+		ids:    make(map[[32]byte]struct{}),
 		keys:   make(map[[32]byte]keyEnt),
 		queue:  make(chan *request, 4096),
 	}
@@ -149,10 +150,11 @@ func (s *store) load() error {
 		s.offsets = append(s.offsets, off)
 		s.sizes = append(s.sizes, int32(total))
 		s.keys[sha256.Sum256(key)] = keyEnt{n: n, fp: fingerprint(op, string(id), string(data))}
+		ih := sha256.Sum256(id)
 		if op == opPut {
-			s.ids[string(id)] = struct{}{}
+			s.ids[ih] = struct{}{}
 		} else {
-			delete(s.ids, string(id))
+			delete(s.ids, ih)
 		}
 
 		off += total
@@ -209,16 +211,16 @@ func (s *store) processBatch(batch []*request) {
 	outs := make([]outcome, len(batch))
 
 	// Overlay of state changes made by this batch, applied only on success.
-	idOverlay := make(map[string]int8, len(batch))
+	idOverlay := make(map[[32]byte]int8, len(batch))
 	keyOverlay := make(map[[32]byte]keyEnt, len(batch))
 	var offsets []int64
 	var sizes []int32
 
-	idExists := func(id string) bool {
-		if v, ok := idOverlay[id]; ok {
+	idExists := func(idHash [32]byte) bool {
+		if v, ok := idOverlay[idHash]; ok {
 			return v == 1
 		}
-		_, ok := s.ids[id]
+		_, ok := s.ids[idHash]
 		return ok
 	}
 	lookupKey := func(kh [32]byte) (keyEnt, bool) {
@@ -239,7 +241,7 @@ func (s *store) processBatch(batch []*request) {
 			}
 			continue
 		}
-		if r.op == opRemove && !idExists(r.id) {
+		if r.op == opRemove && !idExists(r.idHash) {
 			outs[i] = outcome{status: 404}
 			continue
 		}
@@ -263,9 +265,9 @@ func (s *store) processBatch(batch []*request) {
 		outs[i] = outcome{status: 200, n: n}
 		keyOverlay[r.keyHash] = keyEnt{n: n, fp: r.fp}
 		if r.op == opPut {
-			idOverlay[r.id] = 1
+			idOverlay[r.idHash] = 1
 		} else {
-			idOverlay[r.id] = -1
+			idOverlay[r.idHash] = -1
 		}
 	}
 
@@ -294,11 +296,11 @@ func (s *store) processBatch(batch []*request) {
 		s.sizes = append(s.sizes, sizes[i])
 	}
 	s.last += int64(len(offsets))
-	for id, v := range idOverlay {
+	for ih, v := range idOverlay {
 		if v == 1 {
-			s.ids[id] = struct{}{}
+			s.ids[ih] = struct{}{}
 		} else {
-			delete(s.ids, id)
+			delete(s.ids, ih)
 		}
 	}
 	for kh, e := range keyOverlay {
@@ -338,7 +340,7 @@ func (s *store) noWriteOutcomes(batch []*request) []outcome {
 			continue
 		}
 		if r.op == opRemove {
-			if _, ok := s.ids[r.id]; !ok {
+			if _, ok := s.ids[r.idHash]; !ok {
 				outs[i] = outcome{status: 404}
 				continue
 			}
