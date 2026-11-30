@@ -1,0 +1,13 @@
+{
+  "name": "feed-ts",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Durable ordered change feed over HTTP",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node app.ts"
+  }
+}
