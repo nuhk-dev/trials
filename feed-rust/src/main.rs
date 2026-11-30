@@ -840,8 +840,8 @@ fn trim_eol(mut l: &[u8]) -> &[u8] {
 
 // Read one newline-terminated line without ever buffering more than `limit`
 // bytes, so a hostile client cannot make us allocate without bound.
-fn read_line_limited(
-    reader: &mut BufReader<TcpStream>,
+fn read_line_limited<R: BufRead>(
+    reader: &mut R,
     out: &mut Vec<u8>,
     limit: usize,
 ) -> io::Result<usize> {
@@ -878,7 +878,7 @@ fn read_line_limited(
     }
 }
 
-fn read_head(reader: &mut BufReader<TcpStream>) -> Result<Option<Head>, u16> {
+fn read_head<R: BufRead>(reader: &mut R) -> Result<Option<Head>, u16> {
     let mut total = 0usize;
     let mut line: Vec<u8> = Vec::new();
 
@@ -992,7 +992,7 @@ fn status_reason(s: u16) -> &'static str {
     }
 }
 
-fn send_json(w: &mut TcpStream, status: u16, body: &str, close: bool) -> io::Result<()> {
+fn send_json<W: Write>(w: &mut W, status: u16, body: &str, close: bool) -> io::Result<()> {
     let head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",
         status,
@@ -1171,12 +1171,10 @@ fn handle_conn(stream: TcpStream, shared: Arc<Shared>, wtx: mpsc::Sender<Job>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
 
-    let rs = match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let mut reader = BufReader::with_capacity(64 * 1024, rs);
-    let mut writer = stream;
+    // Use one file descriptor per connection: both the buffered reader and the
+    // writer borrow the same socket (`&TcpStream` implements Read and Write).
+    let mut reader = BufReader::with_capacity(64 * 1024, &stream);
+    let mut writer = &stream;
 
     loop {
         let head = match read_head(&mut reader) {
@@ -1294,7 +1292,11 @@ fn main() {
                     .stack_size(512 * 1024)
                     .spawn(move || handle_conn(stream, sh, tx));
             }
-            Err(_) => continue,
+            Err(_) => {
+                // e.g. transient fd exhaustion: back off instead of spinning.
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
         }
     }
 }
