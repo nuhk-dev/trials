@@ -48,6 +48,8 @@ func main() {
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		// Never let protocol-level error logging block on an unread stderr.
+		ErrorLog: log.New(io.Discard, "", 0),
 	}
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatal(err)
