@@ -62,7 +62,12 @@ let lastN: number = Number((stmtMax.get() as { m: number }).m);
 function diskFull(err: unknown): boolean {
   if (err === null || err === undefined) return false;
   const anyErr = err as { errcode?: number; code?: string; message?: string };
-  if (anyErr.errcode === 13) return true;
+  const rc = Number(anyErr.errcode);
+  if (Number.isFinite(rc)) {
+    const base = rc & 0xff;
+    // SQLITE_FULL and SQLITE_IOERR (ENOSPC surfaces as either).
+    if (base === 13 || base === 10) return true;
+  }
   const msg = String(anyErr.message ?? err).toLowerCase();
   return msg.includes('sqlite_full') || msg.includes('disk is full')
     || msg.includes('database or disk is full') || msg.includes('no space left')
