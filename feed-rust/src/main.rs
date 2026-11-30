@@ -348,6 +348,8 @@ fn writer_loop(shared: Arc<Shared>, rx: mpsc::Receiver<Job>) {
         let mut jobs: Vec<Job> = Vec::with_capacity(16);
         let mut bytes_hint = job_size(&first);
         jobs.push(first);
+        // Let other in-flight writers join this group commit.
+        thread::sleep(Duration::from_micros(200));
         while jobs.len() < MAX_BATCH_JOBS && bytes_hint < MAX_BATCH_BYTES {
             match rx.try_recv() {
                 Ok(j) => {
