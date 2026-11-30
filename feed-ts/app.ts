@@ -816,8 +816,11 @@ async function handleSince(u: URL, res: any): Promise<void> {
     await waitForChange(n, waitMs);
   }
 
-  const end = Math.min(lastN, n + limit);
-  await streamSince(res, n, end);
+  // One snapshot keeps `changes` and `last` consistent even if writers commit
+  // while the response is being streamed.
+  const snapshotLast = lastN;
+  const end = Math.min(snapshotLast, n + limit);
+  await streamSince(res, n, end, snapshotLast);
 }
 
 // Write one piece and resolve once the socket is ready for more, so a slow
@@ -857,7 +860,7 @@ function changeJson(rec: Rec): string {
     : JSON.stringify({ n: rec.n, id: rec.id, op: 'remove' });
 }
 
-async function streamSince(res: any, n: number, end: number): Promise<void> {
+async function streamSince(res: any, n: number, end: number, last: number): Promise<void> {
   // First pass measures the exact body length so the response can carry a
   // Content-Length; only one serialised record is held at a time.
   let changesBytes = 0;
@@ -875,7 +878,7 @@ async function streamSince(res: any, n: number, end: number): Promise<void> {
   }
 
   const head = '{"changes":[';
-  const tail = '],"last":' + lastN + '}';
+  const tail = '],"last":' + last + '}';
   const total = Buffer.byteLength(head) + changesBytes + Buffer.byteLength(tail);
   try {
     res.writeHead(200, {
