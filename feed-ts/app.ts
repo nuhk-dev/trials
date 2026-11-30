@@ -522,7 +522,10 @@ async function processBatch(batch: Task[]): Promise<void> {
     }
     list.push({ key: task.key, op: task.kind, id: task.id, data: task.data, n });
     pendingIds.set(idDig, task.kind === 'put');
-    newEntries.push({ task, n, offset, buf, keyDigest: kd, idDigest: idDig, op: task.kind });
+    const entry: NewEntry = { task, n, offset, buf, keyDigest: kd, idDigest: idDig, op: task.kind };
+    newEntries.push(entry);
+    // Resolved only after the batch is durable (or known to have failed).
+    outcomes.push({ t: 'new', entry });
   }
 
   if (newEntries.length === 0) {
