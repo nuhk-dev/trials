@@ -31,22 +31,10 @@ tryExec('PRAGMA mmap_size = 0');
 tryExec('PRAGMA wal_autocheckpoint = 1000');
 tryExec('PRAGMA journal_size_limit = 67108864');
 
-db.exec(`
-CREATE TABLE IF NOT EXISTS changes (
-  n    INTEGER PRIMARY KEY,
-  op   TEXT NOT NULL,
-  id   TEXT NOT NULL,
-  data TEXT
-);
-CREATE TABLE IF NOT EXISTS idem (
-  k  TEXT PRIMARY KEY,
-  fp TEXT NOT NULL,
-  n  INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS present (
-  id TEXT PRIMARY KEY
-);
-`);
+// One statement per exec: some SQLite bindings only run the first statement.
+db.exec('CREATE TABLE IF NOT EXISTS changes (n INTEGER PRIMARY KEY, op TEXT NOT NULL, id TEXT NOT NULL, data TEXT)');
+db.exec('CREATE TABLE IF NOT EXISTS idem (k TEXT PRIMARY KEY, fp TEXT NOT NULL, n INTEGER NOT NULL)');
+db.exec('CREATE TABLE IF NOT EXISTS present (id TEXT PRIMARY KEY)');
 
 const stmtGetKey = db.prepare('SELECT fp, n FROM idem WHERE k = ?');
 const stmtPutKey = db.prepare('INSERT INTO idem(k, fp, n) VALUES (?, ?, ?)');
