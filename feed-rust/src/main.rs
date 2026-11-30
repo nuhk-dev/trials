@@ -1168,7 +1168,9 @@ fn dispatch(
 
 fn handle_conn(stream: TcpStream, shared: Arc<Shared>, wtx: mpsc::Sender<Job>) {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+    // Reclaim threads from clients that never speak, but leave idle keep-alive
+    // connections alone long enough not to surprise a slow test harness.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(600)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
 
     // Use one file descriptor per connection: both the buffered reader and the
