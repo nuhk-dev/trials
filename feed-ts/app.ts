@@ -568,6 +568,10 @@ async function handle(req: any, res: any): Promise<void> {
 }
 
 const server = createServer((req, res) => {
+  // A client that vanishes mid-response can emit 'error'; an unhandled
+  // 'error' event on a stream would take the whole process down.
+  res.on('error', () => { /* client went away */ });
+  req.on('error', () => { /* client went away */ });
   handle(req, res).catch(() => {
     if (!res.headersSent && !res.destroyed) {
       sendJson(res, 500, { error: 'internal error' });
