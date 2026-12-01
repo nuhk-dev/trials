@@ -1,6 +1,5 @@
 import http from 'node:http';
 import fs from 'node:fs';
-import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 
 const BODY_LIMIT = 64 * 1024;
@@ -43,8 +42,7 @@ function applyRecord(rec: any): boolean {
   const h = rec.h;
   const k = rec.k;
   if (t !== 'a' && t !== 'r' && t !== 'x') return false;
-  if (typeof c !== 'string' || c.length < 1 || c.length > MAX_NAME) return false;
-  if (typeof h !== 'string' || h.length < 1 || h.length > MAX_NAME) return false;
+  if (!isName(c) || !isName(h)) return false;
   if (typeof k !== 'number' || !Number.isInteger(k) || k < 1) return false;
 
   let expiresAt = 0;
@@ -125,6 +123,51 @@ function replayLog(logPath: string): number {
   return validEnd;
 }
 
+// fs.promises does not export write()/fsync() (those live on FileHandle), so
+// drive the callback API and wrap it in promises.
+function writeAll(fd: number, buf: Buffer): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let offset = 0;
+    if (buf.length === 0) {
+      resolve();
+      return;
+    }
+    function step(): void {
+      try {
+        fs.write(fd, buf, offset, buf.length - offset, null, (err, written) => {
+          if (err) {
+            reject(err);
+            return;
+          }
+          if (typeof written !== 'number' || written <= 0) {
+            reject(new Error('short write'));
+            return;
+          }
+          offset += written;
+          if (offset >= buf.length) resolve();
+          else step();
+        });
+      } catch (err) {
+        reject(err);
+      }
+    }
+    step();
+  });
+}
+
+function fsyncFd(fd: number): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    try {
+      fs.fsync(fd, (err) => {
+        if (err) reject(err);
+        else resolve();
+      });
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
 async function persist(records: LogRecord[]): Promise<void> {
   let text = '';
   for (const rec of records) {
@@ -132,16 +175,9 @@ async function persist(records: LogRecord[]): Promise<void> {
     text += String(Buffer.byteLength(json, 'utf8')) + ' ' + json + '\n';
   }
   const buf = Buffer.from(text, 'utf8');
-  let offset = 0;
-  while (offset < buf.length) {
-    const result = await fsp.write(logFd, buf, offset, buf.length - offset, null);
-    if (result === null || result === undefined || result.bytesWritten <= 0) {
-      throw new Error('short write');
-    }
-    offset += result.bytesWritten;
-  }
+  await writeAll(logFd, buf);
   try {
-    await fsp.fsync(logFd);
+    await fsyncFd(logFd);
   } catch (err) {
     // Some exotic filesystems do not implement fsync. The write itself is
     // already in the kernel, which is enough to survive a process kill; only
@@ -314,8 +350,18 @@ function decideWrite(camera: string, token: number): Decision {
   return { status: 409, body: {} };
 }
 
+// Count Unicode code points, so a name of 200 astral characters is accepted
+// even though it occupies 400 UTF-16 code units.
+function charCount(value: string): number {
+  let count = 0;
+  for (const _ch of value) count++;
+  return count;
+}
+
 function isName(value: any): boolean {
-  return typeof value === 'string' && value.length >= 1 && value.length <= MAX_NAME;
+  if (typeof value !== 'string') return false;
+  const n = charCount(value);
+  return n >= 1 && n <= MAX_NAME;
 }
 
 function isTtl(value: any): boolean {
