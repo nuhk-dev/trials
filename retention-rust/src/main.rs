@@ -209,7 +209,7 @@ fn parse_cameras(v: &json::J) -> Result<BTreeMap<String, Limits>, ()> {
         if min > max {
             return Err(());
         }
-        out.insert(k.clone(), Limits { min, max });
+        out.insert(k.as_str().to_string(), Limits { min, max });
     }
     Ok(out)
 }
