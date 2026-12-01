@@ -470,46 +470,60 @@ class FeedStore:
                 self._cond.wait(remaining)
             return self._last_n
 
+    def _fetch_raw(
+        self,
+        sql: str,
+        params: tuple[Any, ...],
+    ) -> tuple[bool, list[tuple[Any, ...]]]:
+        conn = self._read_pool.get()
+        try:
+            cur = conn.execute(sql, params)
+            try:
+                rows = cur.fetchall()
+            finally:
+                cur.close()
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            try:
+                replacement = self._connect()
+            except Exception:
+                self._read_pool.put(conn)
+                return False, []
+            try:
+                _exec_all(replacement, "PRAGMA query_only=ON")
+            except Exception:
+                try:
+                    replacement.close()
+                except Exception:
+                    pass
+                self._read_pool.put(conn)
+                return False, []
+            self._read_pool.put(replacement)
+            return False, []
+        self._read_pool.put(conn)
+        return True, rows
+
     def fetch_changes(self, after_n: int, up_to_n: int, limit: int) -> list[ChangeRow]:
         if limit <= 0 or up_to_n <= after_n:
             return []
-        conn = self._read_pool.get()
-        ok = False
+        sql = (
+            "SELECT n, id, op, data FROM changes "
+            "WHERE n > ? AND n <= ? ORDER BY n LIMIT ?"
+        )
+        params = (after_n, up_to_n, limit)
         raw: list[tuple[Any, ...]] = []
-        try:
-            cur = conn.execute(
-                """
-                SELECT n, id, op, data
-                FROM changes
-                WHERE n > ? AND n <= ?
-                ORDER BY n
-                LIMIT ?
-                """,
-                (after_n, up_to_n, limit),
-            )
-            try:
-                raw = cur.fetchall()
-            finally:
-                cur.close()
-            ok = True
-        finally:
+        for _ in range(3):
+            ok, rows = self._fetch_raw(sql, params)
             if ok:
-                self._read_pool.put(conn)
-            else:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                try:
-                    replacement = self._connect()
-                    _exec_all(replacement, "PRAGMA query_only=ON")
-                    self._read_pool.put(replacement)
-                except Exception:
-                    self._read_pool.put(conn)
-        rows: list[ChangeRow] = []
+                raw = rows
+                break
+        out: list[ChangeRow] = []
         for item in raw:
             data = item[3]
-            rows.append(
+            out.append(
                 (
                     int(item[0]),
                     str(item[1]),
@@ -517,7 +531,7 @@ class FeedStore:
                     str(data) if data is not None else None,
                 )
             )
-        return rows
+        return out
 
 
 class FeedHTTPServer(ThreadingHTTPServer):
