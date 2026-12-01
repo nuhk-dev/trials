@@ -22,7 +22,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from socketserver import BaseServer
+from socketserver import BaseServer, TCPServer
 from typing import Any, Final, TypeGuard, cast
 from urllib.parse import parse_qs, urlsplit
 
@@ -519,6 +519,14 @@ class _LeaseServer(ThreadingHTTPServer):
     ) -> None:
         super().__init__(server_address, handler)
         self.store = store
+
+    def server_bind(self) -> None:
+        # HTTPServer.server_bind() calls socket.getfqdn(), which can block on
+        # reverse DNS.  Nothing here needs the FQDN, and startup must be fast.
+        TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = port
 
 
 def main() -> None:
