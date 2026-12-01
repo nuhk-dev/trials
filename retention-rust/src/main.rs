@@ -175,7 +175,8 @@ impl State {
         match write_state(&self.state_dir, &data) {
             Ok(()) => {
                 self.holds = new_holds;
-                self.hold_index = HoldIndex::build(&self.holds);
+                let idx = HoldIndex::build(&self.holds);
+                self.hold_index = idx;
                 Ok(())
             }
             Err(_) => Err(ChangeError::Full),
@@ -195,7 +196,8 @@ impl State {
         match write_state(&self.state_dir, &data) {
             Ok(()) => {
                 self.holds = new_holds;
-                self.hold_index = HoldIndex::build(&self.holds);
+                let idx = HoldIndex::build(&self.holds);
+                self.hold_index = idx;
                 Ok(true)
             }
             Err(_) => Err(ChangeError::Full),
@@ -211,6 +213,7 @@ fn lock_state(state: &Arc<Mutex<State>>) -> MutexGuard<'_, State> {
 }
 
 fn write_state(dir: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
     let tmp = dir.join("state.tmp");
     let final_path = dir.join("state");
     let result = (|| -> std::io::Result<()> {
@@ -219,14 +222,19 @@ fn write_state(dir: &Path, data: &[u8]) -> std::io::Result<()> {
                 .write(true)
                 .create(true)
                 .truncate(true)
+                // Never write through a symlink planted at the temp name.
+                .custom_flags(libc::O_NOFOLLOW)
                 .open(&tmp)?;
             f.write_all(data)?;
             f.sync_all()?;
         }
         std::fs::rename(&tmp, &final_path)?;
-        // Force the directory entry (the rename) to disk too.
-        let d = std::fs::File::open(dir)?;
-        d.sync_all()?;
+        // Force the directory entry (the rename) to disk too. Best effort:
+        // some platforms reject fsync on a directory, and failing the change
+        // there would be worse than a weaker durability barrier.
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
         Ok(())
     })();
     if result.is_err() {
@@ -240,11 +248,13 @@ fn load_state(dir: &Path) -> (Option<Policy>, BTreeMap<String, Hold>, bool) {
     let tmp = dir.join("state.tmp");
     let _ = std::fs::remove_file(&tmp);
     let path = dir.join("state");
-    match std::fs::metadata(&path) {
+    // lstat, so a symlink here is treated as foreign/damaged rather than
+    // followed to a record file outside the state directory.
+    match std::fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, BTreeMap::new(), false),
         Err(_) => (None, BTreeMap::new(), true),
         Ok(md) => {
-            if !md.is_file() || md.len() > 16 * 1024 * 1024 {
+            if !md.file_type().is_file() || md.len() > 16 * 1024 * 1024 {
                 return (None, BTreeMap::new(), true);
             }
             match std::fs::read(&path) {
@@ -329,7 +339,15 @@ fn parse_state(bytes: &[u8]) -> Option<(Option<Policy>, BTreeMap<String, Hold>)>
     if crc32(payload.as_bytes()) != crc {
         return None;
     }
-    parse_payload(payload)
+    let (policy, holds) = parse_payload(payload)?;
+    // We only ever write one canonical spelling. Anything else (even a
+    // harmless-looking byte change outside the checksummed payload) means the
+    // records are not the ones we stored, so treat them as damaged.
+    let canonical = serialize_state(&policy, &holds);
+    if canonical.as_slice() != bytes {
+        return None;
+    }
+    Some((policy, holds))
 }
 
 fn parse_payload(payload: &str) -> Option<(Option<Policy>, BTreeMap<String, Hold>)> {
@@ -624,7 +642,11 @@ fn read_clock(path: &Path) -> Option<u64> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    s.parse::<u64>().ok()
+    // A whole number larger than u64 is still readable; clamp it so the
+    // 10-minute cap can apply instead of disabling age deletion.
+    s.parse::<u128>()
+        .ok()
+        .map(|v| v.min(u64::MAX as u128) as u64)
 }
 
 // ---------------------------------------------------------------------------
@@ -1051,10 +1073,25 @@ impl<'a> JsonParser<'a> {
             } else if c < 0x20 {
                 return None;
             } else {
-                let rest = std::str::from_utf8(&self.b[self.i..]).ok()?;
-                let ch = rest.chars().next()?;
+                // The whole body was validated as UTF-8 once in parse_json,
+                // so the leading byte gives this character's length.
+                let len = match c {
+                    0x00..=0x7F => 1,
+                    0xC2..=0xDF => 2,
+                    0xE0..=0xEF => 3,
+                    0xF0..=0xF4 => 4,
+                    _ => return None,
+                };
+                let end = self.i + len;
+                if end > self.b.len() {
+                    return None;
+                }
+                let ch = std::str::from_utf8(&self.b[self.i..end])
+                    .ok()?
+                    .chars()
+                    .next()?;
                 out.push(ch);
-                self.i += ch.len_utf8();
+                self.i = end;
             }
         }
         Some(out)
@@ -1429,8 +1466,11 @@ fn route(
                     return;
                 }
             };
-            let mut st = lock_state(state);
-            match st.persist_policy(policy) {
+            let result = {
+                let mut st = lock_state(state);
+                st.persist_policy(policy)
+            };
+            match result {
                 Ok(()) => respond(stream, 200, "{}"),
                 Err(ChangeError::Damaged) => respond(stream, 503, "{}"),
                 Err(_) => respond(stream, 507, "{}"),
@@ -1463,8 +1503,11 @@ fn route(
                     return;
                 }
             };
-            let mut st = lock_state(state);
-            match st.persist_hold(hold) {
+            let result = {
+                let mut st = lock_state(state);
+                st.persist_hold(hold)
+            };
+            match result {
                 Ok(()) => respond(stream, 200, "{}"),
                 Err(ChangeError::Conflict) => respond(stream, 409, "{}"),
                 Err(ChangeError::Damaged) => respond(stream, 503, "{}"),
@@ -1515,8 +1558,11 @@ fn route(
                         return;
                     }
                 }
-                let mut st = lock_state(state);
-                match st.persist_delete_hold(id) {
+                let result = {
+                    let mut st = lock_state(state);
+                    st.persist_delete_hold(id)
+                };
+                match result {
                     Ok(true) => respond(stream, 200, "{}"),
                     Ok(false) => respond(stream, 404, "{}"),
                     Err(ChangeError::Damaged) => respond(stream, 503, "{}"),
@@ -1552,9 +1598,18 @@ fn main() {
     let hold_index = HoldIndex::build(&holds);
 
     let addr = format!("127.0.0.1:{}", port);
-    let listener = match TcpListener::bind(addr.as_str()) {
-        Ok(l) => l,
-        Err(_) => return,
+    // If a previous instance is still releasing the port, keep trying for up
+    // to ~10s (the restart budget) instead of exiting immediately.
+    let mut bind_attempts: u32 = 0;
+    let listener = loop {
+        match TcpListener::bind(addr.as_str()) {
+            Ok(l) => break l,
+            Err(_) if bind_attempts < 200 => {
+                bind_attempts += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return,
+        }
     };
 
     // Build a first status before serving so early requests see real numbers.
@@ -1583,7 +1638,11 @@ fn main() {
         let ws = Arc::clone(&shared);
         let wv = video_dir.clone();
         let wc = clock_file.clone();
-        std::thread::spawn(move || worker(ws, wv, wc));
+        // A small bounded stack keeps per-thread memory low; the worker is
+        // iterative and never needs the default multi-megabyte stack.
+        let _ = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || worker(ws, wv, wc));
     }
 
     for incoming in listener.incoming() {
@@ -1591,8 +1650,11 @@ fn main() {
             Ok(stream) => {
                 let st = Arc::clone(&shared);
                 // A failed spawn drops the stream instead of taking the
-                // whole server down.
-                let _ = std::thread::Builder::new().spawn(move || handle_conn(stream, st));
+                // whole server down. The JSON depth is capped, so a small
+                // stack is enough and many concurrent clients stay cheap.
+                let _ = std::thread::Builder::new()
+                    .stack_size(512 * 1024)
+                    .spawn(move || handle_conn(stream, st));
             }
             Err(_) => continue,
         }
