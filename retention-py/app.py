@@ -305,7 +305,11 @@ def read_clock(path: str) -> int | None:
     try:
         with open(path, "rb") as handle:
             raw = handle.read(4096)
+            more = handle.read(1)
     except OSError:
+        return None
+    if more:
+        # Do not accept a value we may have truncated.
         return None
     try:
         text = raw.decode("ascii").strip()
@@ -546,18 +550,19 @@ class RetentionService:
     def status(self) -> dict[str, object]:
         snapshot = self._fresh_snapshot()
         free = self._free_bytes()
+        free_value = 0 if free is None else free
         with self.state_lock:
             damaged = self.damaged
             policy = self.policy
         if damaged or policy is None:
             state = "stopped"
-        elif free < policy.reserve:
+        elif free_value < policy.reserve:
             state = "short"
         else:
             state = "ok"
         return {
             "state": state,
-            "free": free,
+            "free": free_value,
             "segments": len(snapshot.segments),
             "bytes": snapshot.total_bytes,
             "held": snapshot.held,
@@ -584,11 +589,11 @@ class RetentionService:
             )
         return snapshot
 
-    def _free_bytes(self) -> int:
+    def _free_bytes(self) -> int | None:
         try:
             info = os.statvfs(self.video_dir)
         except OSError:
-            return 0
+            return None
         block = info.f_frsize or info.f_bsize
         return info.f_bavail * block
 
@@ -700,14 +705,15 @@ class RetentionService:
                     age_needed = True
                     break
 
-        short = self._free_bytes() < policy.reserve
+        free = self._free_bytes()
+        short = free is not None and free < policy.reserve
         if not age_needed and not short:
             return
 
         segments.sort(key=_segment_sort_key)
         attempted: set[int] = set()
 
-        # Rule 3: anything older than its camera's max goes, held or not.
+        # Rule 3: anything older than its camera's max goes.  Holds still win.
         if effective_now is not None:
             for position, segment in enumerate(segments):
                 limits = _limits_for(policy, segment.camera)
@@ -717,7 +723,8 @@ class RetentionService:
                     attempted.add(position)
 
         # Rule 2, first pass: only segments older than min.
-        if self._free_bytes() >= policy.reserve:
+        free = self._free_bytes()
+        if free is None or free >= policy.reserve:
             return
         if effective_now is not None:
             for position, segment in enumerate(segments):
@@ -728,7 +735,8 @@ class RetentionService:
                     if not self._try_delete(segment, version, index):
                         return
                     attempted.add(position)
-                    if self._free_bytes() >= policy.reserve:
+                    free = self._free_bytes()
+                    if free is None or free >= policy.reserve:
                         return
 
         # Rule 2, second pass: the rest, still oldest first.
@@ -738,7 +746,8 @@ class RetentionService:
             if not self._try_delete(segment, version, index):
                 return
             attempted.add(position)
-            if self._free_bytes() >= policy.reserve:
+            free = self._free_bytes()
+            if free is None or free >= policy.reserve:
                 return
 
     def _try_delete(
@@ -810,6 +819,17 @@ class RequestHandler(BaseHTTPRequestHandler):
     def do_TRACE(self) -> None:
         self._dispatch("TRACE")
 
+    def __getattr__(self, name: str) -> object:
+        # The base class would answer an unknown method with 501; the brief
+        # wants the same routing (404 for a bad path, 405 for a bad method)
+        # no matter which method token was sent.
+        if name.startswith("do_"):
+            return self._dispatch_unknown
+        raise AttributeError(name)
+
+    def _dispatch_unknown(self) -> None:
+        self._dispatch(self.command)
+
     # -- routing ------------------------------------------------------------
 
     @staticmethod
@@ -862,11 +882,15 @@ class RequestHandler(BaseHTTPRequestHandler):
         raw_length = self.headers.get("Content-Length")
         if raw_length is None:
             return False, None
-        try:
-            length = int(raw_length)
-        except ValueError:
+        raw_length = raw_length.strip()
+        if (
+            len(raw_length) > 10
+            or not raw_length.isascii()
+            or not raw_length.isdigit()
+        ):
             return False, None
-        if length < 0 or length > MAX_BODY_BYTES:
+        length = int(raw_length)
+        if length > MAX_BODY_BYTES:
             return False, None
         try:
             raw = self.rfile.read(length)
