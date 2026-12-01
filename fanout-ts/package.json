@@ -1,0 +1,16 @@
+{
+  "name": "fanout-ts",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Fan-out WebSocket service",
+  "scripts": {
+    "start": "node app.ts"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}
