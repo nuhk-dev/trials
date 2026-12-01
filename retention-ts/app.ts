@@ -19,7 +19,12 @@ const TMP_FILE = path.join(STATE_DIR, 'state.tmp');
 const MAX_BODY = 8 * 1024 * 1024;
 const CLOCK_CAP_MS = 10 * 60 * 1000;
 const TICK_MS = 250;
+// A full rescan of 60k segments allocates a fresh map. Doing that four times a
+// second keeps V8's heap needlessly large, so scan on a slower cadence and
+// force a fresh scan sooner only while the disk is actually short.
+const SCAN_MS = 1000;
 const STATUS_MAX_AGE_MS = 2000;
+const STAT_BATCH = 128;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -84,6 +89,13 @@ function isPlainObject(value: unknown): boolean {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+// The brief asks for integers, not merely integers that fit exactly in a
+// double. A large reserve (or a huge min/max) is still a whole number and must
+// be accepted; rejecting it would leave the service stopped.
+function isWholeNumber(value: unknown): boolean {
+  return typeof value === 'number' && Number.isInteger(value);
+}
+
 // `$` in JavaScript also matches just before a trailing line terminator, so a
 // name like "cam\n" would pass /^[a-z0-9-]+$/. Requiring the match to cover the
 // whole string makes these names exact.
@@ -133,17 +145,22 @@ function readClock(): number | null {
     return null;
   }
   const trimmed = text.trim();
-  if (!fullMatch(/^[0-9]+$/, trimmed)) return null;
+  // A whole number, possibly negative. Values too large to represent exactly
+  // are still readable: tick() caps the effective time at ten minutes past the
+  // newest segment end, so an absurdly large clock cannot make us over-delete.
+  if (!fullMatch(/^-?[0-9]+$/, trimmed)) return null;
   const value = Number(trimmed);
-  return Number.isSafeInteger(value) ? value : null;
+  if (Number.isNaN(value)) return null;
+  return value;
 }
 
 // Bytes an ordinary user can still write to the video disk.
 function freeBytes(): number | null {
   try {
     const st = fs.statfsSync(VIDEO_DIR);
-    // bavail is what an unprivileged user may still allocate. Clamp away
-    // platform oddities that report a negative figure for reserved space.
+    // bavail is what an unprivileged user may still allocate, counted in
+    // bsize blocks. Clamp away platform oddities that report a negative
+    // figure for reserved space.
     return Math.max(0, Number(st.bavail) * Number(st.bsize));
   } catch {
     return null;
@@ -219,6 +236,7 @@ async function doScan(): Promise<boolean> {
   const old = index;
   const next = new Map<string, Segment>();
 
+  const cameraNames: string[] = [];
   for (const dirEntry of root) {
     if (!fullMatch(NAME_RE, dirEntry.name)) continue;
     if (dirEntry.isSymbolicLink() || dirEntry.isFile()) continue;
@@ -235,42 +253,31 @@ async function doScan(): Promise<boolean> {
         continue;
       }
     }
+    cameraNames.push(dirEntry.name);
+  }
+  // The camera dirents are no longer needed; release them before the per-file
+  // work so a very wide video directory does not inflate the scan's peak.
+  root.length = 0;
 
-    let entries: fs.Dirent[];
+  const scanCamera = async (cam: string): Promise<void> => {
+    const cameraDir = path.join(VIDEO_DIR, cam);
+    let dir: fs.Dir;
     try {
-      entries = await fsp.readdir(cameraDir, { withFileTypes: true });
+      // Stream a camera's entries in bounded chunks instead of materialising
+      // one Dirent per file: with 60k files in one camera that array is the
+      // single largest allocation of the whole scan.
+      dir = await fsp.opendir(cameraDir, { bufferSize: 1024 });
     } catch {
-      continue;
+      return;
     }
 
-    const pending: { start: number; length: number; key: string; full: string }[] = [];
+    // Keep only a bounded batch of not-yet-stat'ed names in memory too.
+    let pending: { start: number; length: number; key: string; full: string }[] = [];
 
-    for (const fileEntry of entries) {
-      const match = fullMatch(SEG_RE, fileEntry.name);
-      if (!match) continue;
-      const length = Number(match[2]);
-      if (length < 1 || length > 60000) continue;
-      if (fileEntry.isDirectory() || fileEntry.isSymbolicLink()) continue;
-
-      const start = Number(match[1]);
-      const key = segmentKey(dirEntry.name, start, length);
-
-      if (fileEntry.isFile() && old.has(key)) {
-        // Reuse the cached entry (and its size) for an unchanged file.
-        next.set(key, old.get(key) as Segment);
-      } else {
-        pending.push({
-          start,
-          length,
-          key,
-          full: path.join(cameraDir, fileEntry.name),
-        });
-      }
-    }
-
-    // Stat new (or unknown-type) entries in bounded parallel batches.
-    for (let i = 0; i < pending.length; i += 128) {
-      const chunk = pending.slice(i, i + 128);
+    const flush = async (): Promise<void> => {
+      if (pending.length === 0) return;
+      const chunk = pending;
+      pending = [];
       const stats = await Promise.all(
         chunk.map((item) => fsp.lstat(item.full).catch(() => null)),
       );
@@ -279,14 +286,62 @@ async function doScan(): Promise<boolean> {
         if (!stat || !stat.isFile()) continue;
         const item = chunk[j];
         next.set(item.key, {
-          cam: dirEntry.name,
+          cam,
           start: item.start,
           length: item.length,
           size: stat.size,
         });
       }
+    };
+
+    try {
+      for await (const fileEntry of dir) {
+        const match = fullMatch(SEG_RE, fileEntry.name);
+        if (!match) continue;
+        const length = Number(match[2]);
+        if (length < 1 || length > 60000) continue;
+        if (fileEntry.isDirectory() || fileEntry.isSymbolicLink()) continue;
+
+        const start = Number(match[1]);
+        const key = segmentKey(cam, start, length);
+
+        if (fileEntry.isFile() && old.has(key)) {
+          // Reuse the cached entry (and its size) for an unchanged file.
+          next.set(key, old.get(key) as Segment);
+        } else {
+          pending.push({
+            start,
+            length,
+            key,
+            full: path.join(cameraDir, fileEntry.name),
+          });
+          if (pending.length >= STAT_BATCH) await flush();
+        }
+      }
+    } catch {
+      // A read error part-way through keeps whatever was already seen.
+    } finally {
+      try {
+        await dir.close();
+      } catch {
+        // already closed
+      }
     }
-  }
+    await flush();
+  };
+
+  // A little concurrency keeps a scan fast when there are many cameras, while
+  // staying low enough that the open-directory and Dirent peaks stay small.
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const i = cursor++;
+      if (i >= cameraNames.length) return;
+      await scanCamera(cameraNames[i]);
+    }
+  };
+  const workers = Math.min(16, cameraNames.length);
+  await Promise.all(Array.from({ length: workers }, () => worker()));
 
   index = next;
   indexTime = performance.now();
@@ -310,7 +365,7 @@ function validatePolicyBody(value: unknown): Policy | null {
   const body = value as Record<string, unknown>;
 
   const reserve = body.reserve;
-  if (!Number.isSafeInteger(reserve) || (reserve as number) < 0) return null;
+  if (!isWholeNumber(reserve) || (reserve as number) < 0) return null;
 
   const cameras = body.cameras;
   if (!isPlainObject(cameras)) return null;
@@ -325,7 +380,7 @@ function validatePolicyBody(value: unknown): Policy | null {
     const entry = raw as Record<string, unknown>;
     const min = entry.min;
     const max = entry.max;
-    if (!Number.isSafeInteger(min) || !Number.isSafeInteger(max)) return null;
+    if (!isWholeNumber(min) || !isWholeNumber(max)) return null;
     if ((min as number) < 0 || (min as number) > (max as number)) return null;
     out[key] = { min: min as number, max: max as number };
   }
@@ -344,7 +399,7 @@ function validateHoldBody(value: unknown): Hold | null {
 
   if (typeof id !== 'string' || !fullMatch(NAME_RE, id)) return null;
   if (typeof camera !== 'string' || !fullMatch(NAME_RE, camera)) return null;
-  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to)) return null;
+  if (!isWholeNumber(from) || !isWholeNumber(to)) return null;
   if ((from as number) < 0 || (to as number) <= (from as number)) return null;
 
   return {
@@ -361,7 +416,7 @@ function validateLoadedPolicy(value: unknown): Policy | null | undefined {
   const body = value as Record<string, unknown>;
 
   const reserve = body.reserve;
-  if (!Number.isSafeInteger(reserve) || (reserve as number) < 0) return undefined;
+  if (!isWholeNumber(reserve) || (reserve as number) < 0) return undefined;
 
   const cameras = body.cameras;
   if (!isPlainObject(cameras)) return undefined;
@@ -376,7 +431,7 @@ function validateLoadedPolicy(value: unknown): Policy | null | undefined {
     const entry = raw as Record<string, unknown>;
     const min = entry.min;
     const max = entry.max;
-    if (!Number.isSafeInteger(min) || !Number.isSafeInteger(max)) return undefined;
+    if (!isWholeNumber(min) || !isWholeNumber(max)) return undefined;
     if ((min as number) < 0 || (min as number) > (max as number)) return undefined;
     out[key] = { min: min as number, max: max as number };
   }
@@ -398,7 +453,7 @@ function validateLoadedHolds(value: unknown): Hold[] | undefined {
     if (typeof id !== 'string' || !fullMatch(NAME_RE, id)) return undefined;
     if (seen.has(id)) return undefined;
     if (typeof camera !== 'string' || !fullMatch(NAME_RE, camera)) return undefined;
-    if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to)) return undefined;
+    if (!isWholeNumber(from) || !isWholeNumber(to)) return undefined;
     if ((from as number) < 0 || (to as number) <= (from as number)) return undefined;
     seen.add(id);
     out.push({ id, camera, from: from as number, to: to as number });
@@ -449,6 +504,26 @@ function buildPayload(pol: Policy | null, list: Hold[]): string {
   });
 }
 
+// Force the directory entry. Some platforms do not allow fsync on a directory
+// (it returns EINVAL); that is not a storage failure, so errors are ignored.
+function syncStateDir(): void {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(STATE_DIR, 'r');
+    fs.fsyncSync(fd);
+  } catch {
+    // ignore
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 // Returns 0 on success, 507 when the state disk is full, 503 otherwise.
 function writeState(pol: Policy | null, list: Hold[]): number {
   const payload = buildPayload(pol, list);
@@ -464,26 +539,19 @@ function writeState(pol: Policy | null, list: Hold[]): number {
       if (written <= 0) throw new Error('short write');
       offset += written;
     }
-    // Force the record itself before the rename makes it visible.
+    // Force the record itself before the rename makes it visible, then force
+    // the temporary file's directory entry, so a crash cannot leave a rename
+    // pointing at an inode whose entry was never written.
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = undefined;
+    syncStateDir();
 
     fs.renameSync(TMP_FILE, STATE_FILE);
 
-    // Best effort: force the directory entry for the rename. Some platforms
-    // do not support fsync on a directory; that is not a storage failure.
-    try {
-      const dirFd = fs.openSync(STATE_DIR, 'r');
-      try {
-        fs.fsyncSync(dirFd);
-      } catch {
-        // ignore
-      }
-      fs.closeSync(dirFd);
-    } catch {
-      // ignore
-    }
+    // The rename is the commit point. Force the directory so an acknowledged
+    // change survives a power cut even if the filesystem reorders metadata.
+    syncStateDir();
     return 0;
   } catch (error) {
     if (fd !== undefined) {
@@ -630,9 +698,24 @@ async function tick(): Promise<void> {
   if (ticking) return;
   ticking = true;
   try {
-    const scanned = await refreshIndex();
-    // If the video disk cannot be read at all, delete nothing.
-    if (!scanned) return;
+    // Rescan on a steady cadence while a policy is active (age deletion needs
+    // to see new files within 3 s). While the disk is short, rescan every
+    // tick so newly arrived segments are found and being short is put right
+    // within half a second. With no policy the index only feeds /status, so
+    // it can be much older.
+    const active = policy !== null && !damaged;
+    const sinceScan = performance.now() - indexTime;
+    let needScan = sinceScan >= (active ? SCAN_MS : STATUS_MAX_AGE_MS);
+    if (active && !needScan && sinceScan >= TICK_MS) {
+      const pol = policy as Policy;
+      const measured = freeBytes();
+      if (measured !== null && measured < pol.reserve) needScan = true;
+    }
+    if (needScan) {
+      const scanned = await refreshIndex();
+      // If the video disk cannot be read at all, delete nothing.
+      if (!scanned) return;
+    }
 
     await withLock(async () => {
       // Rule 6: before a policy exists, or when records are damaged, nothing
@@ -1065,6 +1148,18 @@ function main(): void {
 
   // Listen immediately so a restart is accepting connections right away;
   // scanning and maintenance happen afterwards.
+  server.on('error', (error: { code?: string }) => {
+    // A process that was just killed may take a moment to release the port.
+    if (error && error.code === 'EADDRINUSE') {
+      setTimeout(() => {
+        try {
+          server.listen(PORT, '127.0.0.1');
+        } catch {
+          // ignore; the next retry or the test's restart will try again
+        }
+      }, 100);
+    }
+  });
   server.listen(PORT, '127.0.0.1');
 
   setTimeout(() => {
