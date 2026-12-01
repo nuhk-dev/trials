@@ -839,14 +839,30 @@ async def _handle_publish(
 # ---------------------------------------------------------------------------
 
 
+def raise_fd_limit() -> None:
+    """Best effort: make room for the 300-client workload."""
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft != resource.RLIM_INFINITY and soft < 4096:
+            target = 4096 if hard == resource.RLIM_INFINITY else min(4096, hard)
+            if target > soft:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    except Exception:  # pragma: no cover - platform dependent
+        pass
+
+
 async def main() -> None:
     port = int(os.environ.get("PORT", "8080"))
+    raise_fd_limit()
     hub = Hub()
 
     server = await asyncio.start_server(
         lambda reader, writer: handle_connection(reader, writer, hub),
         host="127.0.0.1",
         port=port,
+        backlog=1024,
     )
 
     loop = asyncio.get_running_loop()
