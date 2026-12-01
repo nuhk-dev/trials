@@ -63,6 +63,7 @@ let policy: Policy | null = null;
 let holds: Map<string, Hold> = new Map();
 let holdsByCam = new Map<string, Hold[]>();
 let damaged = false;
+let stateHash: string | null = null;   // SHA-256 of the state file we expect
 
 const segments = new Map<string, Seg>();
 
@@ -284,6 +285,7 @@ function persistState(p: Policy | null, h: Map<string, Hold>): boolean {
     closeSync(dfd);
   } catch {}
 
+  stateHash = createHash('sha256').update(buf).digest('hex');
   return true;
 }
 
@@ -300,11 +302,13 @@ function loadState(): void {
       policy = null;
       holds = new Map();
       damaged = false;
+      stateHash = null;
       return;
     }
     policy = null;
     holds = new Map();
     damaged = true;
+    stateHash = null;
     return;
   }
 
@@ -318,11 +322,43 @@ function loadState(): void {
     policy = null;
     holds = new Map();
     damaged = true;
+    stateHash = null;
     return;
   }
   policy = parsed.policy;
-  holds = new Map(parsed.holds.map((h) => [h.id, h]));
+  const loaded = new Map<string, Hold>();
+  for (const h of parsed.holds) loaded.set(h.id, h);
+  holds = loaded;
   damaged = false;
+  stateHash = createHash('sha256').update(buf).digest('hex');
+}
+
+// The state file is written only by us, so any difference from the bytes we
+// last wrote means the records were changed behind our back: stop trusting
+// them, stop deleting, and answer changes 503.
+function checkStateIntegrity(): boolean {
+  if (damaged) return false;
+
+  let buf: Buffer;
+  try {
+    buf = readFileSync(STATE_FILE);
+  } catch (e) {
+    // Before the first successful write there is legitimately no file.
+    if (errCode(e) === 'ENOENT' && stateHash === null) return true;
+    damaged = true;
+    return false;
+  }
+
+  if (stateHash === null) {
+    damaged = true;
+    return false;
+  }
+  const h = createHash('sha256').update(buf).digest('hex');
+  if (h !== stateHash) {
+    damaged = true;
+    return false;
+  }
+  return true;
 }
 
 /* ------------------------------------------------------------------ *
@@ -645,7 +681,7 @@ async function maintain(): Promise<void> {
   if (maintainInFlight) return;
   maintainInFlight = true;
   try {
-    if (damaged) return;
+    if (!checkStateIntegrity()) return;
     if (!scanReady) return;
     const p = policy;
     if (p === null) return;
@@ -753,6 +789,10 @@ async function handlePolicy(req: IncomingMessage, res: ServerResponse): Promise<
     send(res, 503, {});
     return;
   }
+  if (!checkStateIntegrity()) {
+    send(res, 503, {});
+    return;
+  }
   if (!persistState(p, holds)) {
     send(res, 507, {});
     return;
@@ -772,6 +812,10 @@ async function handlePutHold(
     return;
   }
   if (damaged) {
+    send(res, 503, {});
+    return;
+  }
+  if (!checkStateIntegrity()) {
     send(res, 503, {});
     return;
   }
@@ -812,6 +856,10 @@ function handleDeleteHold(res: ServerResponse, rawId: string): void {
     send(res, 503, {});
     return;
   }
+  if (!checkStateIntegrity()) {
+    send(res, 503, {});
+    return;
+  }
   if (!holds.has(id)) {
     send(res, 404, {});
     return;
@@ -835,6 +883,8 @@ function holdsSorted(): Hold[] {
 }
 
 async function handleStatus(res: ServerResponse): Promise<void> {
+  checkStateIntegrity();
+
   // Either finish the scan already in progress or start one if the index has
   // gone stale, so segment/byte figures are never more than a few seconds old.
   if (scanInFlight !== null || performance.now() - lastScanAt > STATUS_MAX_AGE_MS) {
