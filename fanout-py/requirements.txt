@@ -1,0 +1,1 @@
+# No third-party dependencies: this service uses the Python 3.13 standard library only.
