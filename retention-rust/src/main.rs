@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -485,6 +485,49 @@ fn parse_state(bytes: &[u8]) -> Option<State> {
     })
 }
 
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+extern "C" {
+    fn sync() -> std::os::raw::c_int;
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+fn full_sync() {
+    unsafe {
+        let _ = sync();
+    }
+}
+
+#[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios")))))]
+fn full_sync() {}
+
+// Flush a directory so that renames and file creations inside it survive a
+// power cut. Some filesystems (notably macOS) do not support fsync on a
+// directory; there we fall back to a whole-system sync where it is available.
+// A failure here never fails the save.
+fn fsync_dir(p: &Path) {
+    if let Ok(d) = File::open(p) {
+        if d.sync_all().is_ok() {
+            return;
+        }
+    }
+    full_sync();
+}
+
+// Remove a temp file left by a failed save. If it cannot be removed, empty it
+// so that a later start cannot adopt a change that was reported as failed.
+fn discard_tmp(cfg: &Config) {
+    let tmp = cfg.state_dir.join("state.tmp");
+    if fs::remove_file(&tmp).is_ok() {
+        fsync_dir(&cfg.state_dir);
+        return;
+    }
+    if tmp.exists() {
+        if let Ok(f) = OpenOptions::new().write(true).truncate(true).open(&tmp) {
+            let _ = f.sync_all();
+        }
+    }
+}
+
 fn persist(cfg: &Config, st: &State) -> Result<(), ()> {
     let payload = serialize(st);
     if payload.len() > u32::MAX as usize {
@@ -506,68 +549,97 @@ fn persist(cfg: &Config, st: &State) -> Result<(), ()> {
         Ok(())
     })();
     if wrote.is_err() {
-        let _ = fs::remove_file(&tmp);
+        discard_tmp(cfg);
         return Err(());
     }
+    // Make the temp name durable first: if the power goes during the rename or
+    // the directory flush that follows, a complete state still exists.
+    fsync_dir(&cfg.state_dir);
     if fs::rename(&tmp, &dst).is_err() {
-        let _ = fs::remove_file(&tmp);
+        discard_tmp(cfg);
         return Err(());
     }
-    if let Ok(d) = File::open(&cfg.state_dir) {
-        let _ = d.sync_all();
+    // Flush the new name under its own path, then the directory entry that
+    // makes the rename itself survive.
+    if let Ok(f) = File::open(&dst) {
+        let _ = f.sync_all();
     }
+    fsync_dir(&cfg.state_dir);
     Ok(())
 }
 
-fn load(cfg: &Config) -> State {
-    let path = cfg.state_dir.join("state.bin");
-    let md = match fs::symlink_metadata(&path) {
+fn fresh_state() -> State {
+    State {
+        policy: None,
+        holds: BTreeMap::new(),
+        damaged: false,
+    }
+}
+
+fn damaged_state() -> State {
+    State {
+        policy: None,
+        holds: BTreeMap::new(),
+        damaged: true,
+    }
+}
+
+enum Loaded {
+    Missing,
+    Invalid,
+    Valid(State),
+}
+
+fn read_state_file(path: &Path) -> Loaded {
+    let md = match fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return State {
-                policy: None,
-                holds: BTreeMap::new(),
-                damaged: false,
-            }
-        }
-        Err(_) => {
-            return State {
-                policy: None,
-                holds: BTreeMap::new(),
-                damaged: true,
-            }
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Loaded::Missing,
+        Err(_) => return Loaded::Invalid,
     };
     if !md.is_file() {
-        return State {
-            policy: None,
-            holds: BTreeMap::new(),
-            damaged: true,
-        };
+        return Loaded::Invalid;
     }
     // A legitimate state file is small; a much larger one is corrupt and must
     // not be pulled into memory.
     if md.len() > 64 * 1024 * 1024 {
-        return State {
-            policy: None,
-            holds: BTreeMap::new(),
-            damaged: true,
-        };
+        return Loaded::Invalid;
     }
-    match fs::read(&path) {
+    match fs::read(path) {
         Ok(bytes) => match parse_state(&bytes) {
-            Some(s) => s,
-            None => State {
-                policy: None,
-                holds: BTreeMap::new(),
-                damaged: true,
-            },
+            Some(s) => Loaded::Valid(s),
+            None => Loaded::Invalid,
         },
-        Err(_) => State {
-            policy: None,
-            holds: BTreeMap::new(),
-            damaged: true,
-        },
+        Err(_) => Loaded::Invalid,
+    }
+}
+
+fn load(cfg: &Config) -> State {
+    match read_state_file(&cfg.state_dir.join("state.bin")) {
+        Loaded::Valid(s) => s,
+        // The record exists but cannot be read: rule 6, delete nothing and
+        // leave it alone. Never fall back to the temp file here.
+        Loaded::Invalid => damaged_state(),
+        Loaded::Missing => {
+            // A power cut after the temp file was flushed but before the
+            // rename can leave a complete state under the temp name while the
+            // record itself is gone. Recover it; a torn temp is ignored.
+            match read_state_file(&cfg.state_dir.join("state.tmp")) {
+                Loaded::Valid(s) => {
+                    // Promote it to the canonical name now, so the next save
+                    // cannot overwrite our only copy.
+                    let tmp = cfg.state_dir.join("state.tmp");
+                    let dst = cfg.state_dir.join("state.bin");
+                    if fs::rename(&tmp, &dst).is_ok() {
+                        if let Ok(f) = File::open(&dst) {
+                            let _ = f.sync_all();
+                        }
+                        fsync_dir(&cfg.state_dir);
+                    }
+                    s
+                }
+                _ => fresh_state(),
+            }
+        }
     }
 }
 
@@ -1613,7 +1685,17 @@ fn main() {
         }
     };
 
+    // If we have to create the state directory, flush its parent so that the
+    // directory itself survives a power cut.
+    let state_dir_existed = state_dir.exists();
     let _ = fs::create_dir_all(&state_dir);
+    if !state_dir_existed {
+        if let Some(parent) = state_dir.parent() {
+            if !parent.as_os_str().is_empty() {
+                fsync_dir(parent);
+            }
+        }
+    }
     let cfg = Config {
         video_dir,
         state_dir,
