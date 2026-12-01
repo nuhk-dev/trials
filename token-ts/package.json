@@ -1,0 +1,13 @@
+{
+  "name": "token-ts",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Strict JWS token check service",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node app.ts"
+  }
+}
