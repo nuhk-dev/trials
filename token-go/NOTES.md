@@ -1,0 +1,14 @@
+# Notes
+- Only POST /check is served; the body must be exactly the three string fields, and malformed input is rejected before state is touched.
+- JWS must have three canonical base64url parts; Go's Strict decoder rejects padding and non-zero unused bits.
+- A recursive JSON walk rejects duplicate names at any depth, invalid UTF-8, lone surrogate escapes, and trailing data.
+- Header alg/typ/kid are checked; crit is refused; jku/jwk/x5u/x5c are ignored.
+- Keys are validated per kid: RSA >=2048, P-256, Ed25519; key alg/use must agree; duplicate kids are unusable; bad keys are skipped.
+- RS256, ES256 (raw R||S), and EdDSA are verified over the exact encoded header and payload.
+- Claims enforce exact iss, string/string-array aud, non-empty sub, numeric exp/iat/nbf, 30s clock grace, and the 3600s cap.
+- Grants are structurally validated before matching; camera "*" is the only wildcard.
+- The clock file is read on every check and must parse as an int64; failure is 503.
+- JWKS is fetched at start and every 5s; failures keep the last good set and retry each second; 2s timeout, no redirects, 256KB cap.
+- Unknown kids cause one coalesced fetch at most per second; known-kid checks never wait for the key server.
+- After 20s without a good fetch every check is 503; the key map is an immutable RWMutex snapshot, so slow clients/fetches hold no global lock.
+- Nothing is written to disk.
