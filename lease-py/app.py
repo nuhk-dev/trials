@@ -532,7 +532,7 @@ class _LeaseServer(ThreadingHTTPServer):
 def main() -> None:
     port_text = os.environ.get("PORT")
     data_dir = os.environ.get("DATA_DIR")
-    if port_text is None or data_dir is None:
+    if not port_text or not data_dir:
         print("PORT and DATA_DIR must be set", file=sys.stderr)
         raise SystemExit(2)
     try:
