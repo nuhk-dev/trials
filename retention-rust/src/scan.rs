@@ -101,9 +101,11 @@ fn parse_segment_name(name: &str) -> Option<(u128, u128)> {
     Some((start as u128, start as u128 + len as u128))
 }
 
+// Oversized on purpose: we only need the first five 64-bit words, but a
+// larger buffer is safe whatever the platform's struct statvfs size is.
 #[repr(C)]
 struct Statvfs {
-    words: [u64; 16],
+    words: [u64; 32],
 }
 
 extern "C" {
@@ -112,7 +114,7 @@ extern "C" {
 
 pub fn free_bytes(video_dir: &Path) -> Option<u64> {
     let c = CString::new(video_dir.as_os_str().as_bytes()).ok()?;
-    let mut buf = Statvfs { words: [0u64; 16] };
+    let mut buf = Statvfs { words: [0u64; 32] };
     let rc = unsafe { statvfs(c.as_ptr(), &mut buf) };
     if rc != 0 {
         return None;
