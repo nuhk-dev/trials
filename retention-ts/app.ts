@@ -10,7 +10,9 @@ import {
   renameSync,
   unlinkSync,
   lstatSync,
+  statSync,
   statfsSync,
+  mkdirSync,
 } from 'node:fs';
 import { readdir as readdirAsync, lstat as lstatAsync } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -30,11 +32,14 @@ const STATE_FILE = join(STATE_DIR, 'retention.state');
 const STATE_TMP = join(STATE_DIR, 'retention.state.tmp');
 
 const MAX_BODY = 8 << 20;          // generous for a large camera policy
-const SIZE_REFRESH_MS = 1500;      // re-stat a file at most this often
-const SCAN_EVERY_MS = 300;
+const SIZE_REFRESH_MS = 2000;      // re-stat a file at most this often
+const SCAN_EVERY_MS = 500;
 const MAINTAIN_EVERY_MS = 100;
 const STATUS_MAX_AGE_MS = 2500;
 const CLOCK_CLAMP_MS = 600000;     // 10 minutes
+const STAT_CHUNK = 256;            // synchronous stats between event-loop yields
+const NAME_YIELD_EVERY = 2048;     // directory entries between yields
+const INTEGRITY_FULL_EVERY_MS = 2000;
 
 const CAM_RE = /^[a-z0-9-]{1,40}$/;
 const ID_RE = /^[a-z0-9-]{1,40}$/;
@@ -64,10 +69,13 @@ let holds: Map<string, Hold> = new Map();
 let holdsByCam = new Map<string, Hold[]>();
 let damaged = false;
 let stateHash: string | null = null;   // SHA-256 of the state file we expect
+let stateMeta: { size: number; mtimeMs: number; ino: number } | null = null;
+let lastIntegrityFullAt = -Infinity;
 
 const segments = new Map<string, Seg>();
 
 let scanInFlight: Promise<void> | null = null;
+let statsInFlight: Promise<void> | null = null;
 let lastScanAt = -Infinity;
 let scanReady = false;          // true once a full listing has been indexed
 let scanGeneration = 0;
@@ -132,6 +140,21 @@ function parseSegName(name: string): { start: number; length: number } | null {
   const start = Number(m[1]);
   if (!Number.isSafeInteger(start)) return null;
   return { start, length };
+}
+
+function sha256hex(buf: Buffer): string {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+// Remember the state file's identity so the frequent integrity check can
+// notice a change with a single stat instead of re-reading and re-hashing.
+function recordStateMeta(): void {
+  try {
+    const st = statSync(STATE_FILE);
+    stateMeta = { size: st.size, mtimeMs: st.mtimeMs, ino: st.ino };
+  } catch {
+    stateMeta = null;
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -276,17 +299,37 @@ function persistState(p: Policy | null, h: Map<string, Hold>): boolean {
     return false;
   }
 
-  // Make the rename itself durable. Best effort: the data file was fsynced.
+  // The data file was fsynced before the rename; fsyncing the directory is
+  // what makes the rename itself durable. If that cannot be shown, do not
+  // answer 200: a power cut could otherwise lose an answered change. A
+  // filesystem that simply cannot fsync directories is treated as safe.
+  let durable = false;
   try {
     const dfd = openSync(STATE_DIR, 'r');
     try {
       fsyncSync(dfd);
-    } catch {}
-    closeSync(dfd);
-  } catch {}
+      durable = true;
+    } catch (e) {
+      const c = errCode(e);
+      if (c === 'EINVAL' || c === 'ENOTSUP' || c === 'EOPNOTSUPP') durable = true;
+    } finally {
+      try {
+        closeSync(dfd);
+      } catch {}
+    }
+  } catch (e) {
+    const c = errCode(e);
+    if (c === 'EINVAL' || c === 'ENOTSUP' || c === 'EOPNOTSUPP' || c === 'EISDIR') {
+      durable = true;
+    }
+  }
 
-  stateHash = createHash('sha256').update(buf).digest('hex');
-  return true;
+  // Whatever the outcome, the state file now holds these bytes, so keep the
+  // expected checksum in step with what is on disk.
+  stateHash = sha256hex(buf);
+  recordStateMeta();
+  lastIntegrityFullAt = performance.now();
+  return durable;
 }
 
 function loadState(): void {
@@ -298,17 +341,11 @@ function loadState(): void {
   try {
     buf = readFileSync(STATE_FILE);
   } catch (e) {
-    if (errCode(e) === 'ENOENT') {
-      policy = null;
-      holds = new Map();
-      damaged = false;
-      stateHash = null;
-      return;
-    }
     policy = null;
     holds = new Map();
-    damaged = true;
+    damaged = errCode(e) !== 'ENOENT';
     stateHash = null;
+    stateMeta = null;
     return;
   }
 
@@ -323,6 +360,7 @@ function loadState(): void {
     holds = new Map();
     damaged = true;
     stateHash = null;
+    stateMeta = null;
     return;
   }
   policy = parsed.policy;
@@ -330,7 +368,9 @@ function loadState(): void {
   for (const h of parsed.holds) loaded.set(h.id, h);
   holds = loaded;
   damaged = false;
-  stateHash = createHash('sha256').update(buf).digest('hex');
+  stateHash = sha256hex(buf);
+  recordStateMeta();
+  lastIntegrityFullAt = performance.now();
 }
 
 // The state file is written only by us, so any difference from the bytes we
@@ -339,9 +379,9 @@ function loadState(): void {
 function checkStateIntegrity(): boolean {
   if (damaged) return false;
 
-  let buf: Buffer;
+  let st: { size: number; mtimeMs: number; ino: number };
   try {
-    buf = readFileSync(STATE_FILE);
+    st = statSync(STATE_FILE);
   } catch (e) {
     // Before the first successful write there is legitimately no file.
     if (errCode(e) === 'ENOENT' && stateHash === null) return true;
@@ -353,11 +393,32 @@ function checkStateIntegrity(): boolean {
     damaged = true;
     return false;
   }
-  const h = createHash('sha256').update(buf).digest('hex');
-  if (h !== stateHash) {
+
+  const now = performance.now();
+  const metaChanged =
+    stateMeta === null ||
+    stateMeta.size !== st.size ||
+    stateMeta.mtimeMs !== st.mtimeMs ||
+    stateMeta.ino !== st.ino;
+  if (!metaChanged && now - lastIntegrityFullAt < INTEGRITY_FULL_EVERY_MS) {
+    return true;
+  }
+
+  // The file's identity changed, or a periodic full check is due: verify the
+  // bytes themselves so a single changed byte is still caught.
+  let buf: Buffer;
+  try {
+    buf = readFileSync(STATE_FILE);
+  } catch {
     damaged = true;
     return false;
   }
+  lastIntegrityFullAt = now;
+  if (sha256hex(buf) !== stateHash) {
+    damaged = true;
+    return false;
+  }
+  stateMeta = { size: st.size, mtimeMs: st.mtimeMs, ino: st.ino };
   return true;
 }
 
@@ -428,7 +489,37 @@ async function mapLimit<T>(
   await Promise.all(workers);
 }
 
-async function doScan(): Promise<void> {
+// Refresh sizes for the segments a listing collected. This runs detached
+// from the listing so /status and deletion never wait for 60,000 stats.
+// Synchronous lstat in bounded chunks is much cheaper than one promise per
+// file, and the yields keep requests and deletion responsive.
+async function runStats(list: Seg[]): Promise<void> {
+  for (let i = 0; i < list.length; i += STAT_CHUNK) {
+    const end = Math.min(i + STAT_CHUNK, list.length);
+    for (let j = i; j < end; j++) {
+      const s = list[j];
+      if (segments.get(s.key) !== s) continue; // gone or replaced meanwhile
+      let st: { size: number; isFile(): boolean; isSymbolicLink(): boolean };
+      try {
+        st = lstatSync(join(VIDEO_DIR, s.cam, s.name));
+      } catch (e) {
+        // Only a file that is really gone leaves the index; a transient
+        // error keeps it so a later attempt can still delete it.
+        if (errCode(e) === 'ENOENT') segments.delete(s.key);
+        continue;
+      }
+      if (!st.isFile() || st.isSymbolicLink()) {
+        segments.delete(s.key);
+        continue;
+      }
+      s.size = st.size;
+      s.sizeAt = performance.now();
+    }
+    if (end < list.length) await yieldNow();
+  }
+}
+
+async function scanNames(): Promise<void> {
   let top: Dirent[];
   try {
     top = await readdirAsync(VIDEO_DIR, { withFileTypes: true });
@@ -462,7 +553,7 @@ async function doScan(): Promise<void> {
   const toStat: Seg[] = [];
   const started = performance.now();
 
-  await mapLimit(cams, 16, async (cam) => {
+  await mapLimit(cams, 8, async (cam) => {
     const dir = join(VIDEO_DIR, cam);
     let entries: Dirent[];
     try {
@@ -472,7 +563,10 @@ async function doScan(): Promise<void> {
       return;
     }
 
+    let seen = 0;
     for (const e of entries) {
+      if (((++seen) & (NAME_YIELD_EVERY - 1)) === 0) await yieldNow();
+
       const nm = e.name;
       const parsed = parseSegName(nm);
       if (parsed === null) continue;
@@ -516,22 +610,8 @@ async function doScan(): Promise<void> {
   });
 
   // All names are now known, so the global "oldest first" order is
-  // meaningful. Sizes may still be refreshed below without delaying deletion.
+  // meaningful and deletion can start; sizes catch up in the background.
   scanReady = true;
-
-  await mapLimit(toStat, 32, async (s) => {
-    try {
-      const st = await lstatAsync(join(VIDEO_DIR, s.cam, s.name));
-      if (!st.isFile() || st.isSymbolicLink()) {
-        segments.delete(s.key);
-        return;
-      }
-      s.size = st.size;
-      s.sizeAt = performance.now();
-    } catch {
-      segments.delete(s.key);
-    }
-  });
 
   // Entries not seen in this generation are gone. Cameras whose listing
   // failed are left alone; a camera that vanished from the top level is not
@@ -540,11 +620,27 @@ async function doScan(): Promise<void> {
     if (camFailed.has(s.cam)) continue;
     if (s.seenGen !== gen) segments.delete(key);
   }
+
+  if (statsInFlight === null && toStat.length > 0) {
+    // New files first so a just-created segment gets its size promptly.
+    const fresh: Seg[] = [];
+    const stale: Seg[] = [];
+    for (const s of toStat) {
+      if (s.sizeAt < 0) fresh.push(s);
+      else stale.push(s);
+    }
+    const list = fresh.concat(stale);
+    statsInFlight = runStats(list)
+      .catch(() => {})
+      .finally(() => {
+        statsInFlight = null;
+      });
+  }
 }
 
 function scanOnce(): Promise<void> {
   if (scanInFlight !== null) return scanInFlight;
-  const p = doScan()
+  const p = scanNames()
     .catch(() => {})
     .finally(() => {
       lastScanAt = performance.now();
