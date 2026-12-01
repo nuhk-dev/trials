@@ -28,8 +28,9 @@ type KeyEntry = {
 };
 
 let keyMap: Map<string, KeyEntry[]> = new Map();
+let hasSuccess = false;
 let lastSuccess = 0;
-let lastUnknownFetch = 0;
+let lastUnknownFetch = -Infinity;
 let inFlight: Promise<boolean> | null = null;
 let timer: any = null;
 
@@ -400,16 +401,16 @@ function fetchJwks(): Promise<Map<string, KeyEntry[]>> {
         },
         (res: any) => {
           if (res.statusCode !== 200) {
-            res.resume();
             finish(new Error('status'));
+            try { req.destroy(); } catch { /* ignore */ }
             return;
           }
           const cl = res.headers['content-length'];
           if (cl !== undefined) {
             const num = Number(cl);
             if (!Number.isFinite(num) || num > MAX_JWKS) {
-              res.resume();
               finish(new Error('size'));
+              try { req.destroy(); } catch { /* ignore */ }
               return;
             }
           }
@@ -472,13 +473,14 @@ function startFetch(): Promise<boolean> {
     timer = null;
   }
 
-  const started = Date.now();
+  const started = performance.now();
   const p = (async (): Promise<boolean> => {
     let ok = false;
     try {
       const m = await fetchJwks();
       keyMap = m;
-      lastSuccess = Date.now();
+      hasSuccess = true;
+      lastSuccess = performance.now();
       ok = true;
     } catch {
       ok = false;
@@ -490,7 +492,7 @@ function startFetch(): Promise<boolean> {
   p.then(
     (ok) => {
       if (inFlight === p) inFlight = null;
-      const elapsed = Date.now() - started;
+      const elapsed = performance.now() - started;
       schedule(ok ? Math.max(0, REFRESH_MS - elapsed) : RETRY_MS);
     },
     () => {
@@ -509,8 +511,8 @@ async function ensureKid(kid: string): Promise<void> {
     await inFlight;
     if (keyMap.has(kid)) return;
   }
-  const now = Date.now();
-  if (lastUnknownFetch !== 0 && now - lastUnknownFetch < UNKNOWN_FETCH_MS) return;
+  const now = performance.now();
+  if (now - lastUnknownFetch < UNKNOWN_FETCH_MS) return;
   lastUnknownFetch = now;
   await startFetch();
 }
@@ -577,7 +579,7 @@ async function checkToken(
   let list = keyMap.get(kid);
   if (list === undefined) {
     await ensureKid(kid);
-    if (lastSuccess === 0 || Date.now() - lastSuccess >= STALE_MS) return { status: 503 };
+    if (!hasSuccess || performance.now() - lastSuccess >= STALE_MS) return { status: 503 };
     list = keyMap.get(kid);
     if (list === undefined) return { status: 401 };
   }
@@ -654,7 +656,7 @@ async function readClock(): Promise<number> {
   const t = s.trim();
   if (!/^[0-9]+$/.test(t)) throw new Error('clock');
   const n = Number(t);
-  if (!Number.isSafeInteger(n)) throw new Error('clock');
+  if (!Number.isInteger(n)) throw new Error('clock');
   return n;
 }
 
@@ -714,14 +716,9 @@ function readBody(req: any): Promise<Buffer> {
 }
 
 async function handle(req: any, res: any): Promise<void> {
-  let pathname: string;
-  try {
-    pathname = new URL(String(req.url || '/'), 'http://127.0.0.1').pathname;
-  } catch {
-    sendJson(res, 404, {});
-    try { req.resume(); } catch { /* ignore */ }
-    return;
-  }
+  const raw = String(req.url || '/');
+  const q = raw.indexOf('?');
+  const pathname = q === -1 ? raw : raw.slice(0, q);
 
   if (pathname !== '/check') {
     sendJson(res, 404, {});
@@ -777,7 +774,7 @@ async function handle(req: any, res: any): Promise<void> {
     return;
   }
 
-  if (lastSuccess === 0 || Date.now() - lastSuccess >= STALE_MS) {
+  if (!hasSuccess || performance.now() - lastSuccess >= STALE_MS) {
     sendJson(res, 503, {});
     return;
   }
