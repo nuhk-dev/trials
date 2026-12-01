@@ -240,7 +240,6 @@ type parsedKey struct {
 type fetchCall struct {
 	done    chan struct{}
 	started time.Time
-	ok      bool
 }
 
 type KeyManager struct {
@@ -255,6 +254,7 @@ type KeyManager struct {
 	fetchMu     sync.Mutex
 	inFlight    *fetchCall
 	lastAttempt time.Time
+	lastOK      bool
 	lastUnknown time.Time
 }
 
@@ -283,9 +283,23 @@ func newKeyManager(url string) *KeyManager {
 
 func (km *KeyManager) run() {
 	for {
-		start := time.Now()
-
 		km.fetchMu.Lock()
+		// Wait out the cadence before starting a scheduled fetch. Any fetch,
+		// including one an unknown kid triggered, refreshes the set, so a
+		// recent fetch defers the poll instead of adding to it. This keeps
+		// the set at most five seconds old while never exceeding the
+		// one-fetch-a-second ceiling during an unknown-kid burst.
+		if !km.lastAttempt.IsZero() {
+			interval := fetchEvery
+			if !km.lastOK {
+				interval = retryEvery
+			}
+			if d := interval - time.Since(km.lastAttempt); d > 0 {
+				km.fetchMu.Unlock()
+				time.Sleep(d)
+				continue
+			}
+		}
 		call := km.inFlight
 		if call == nil {
 			call = km.startFetchLocked()
@@ -293,14 +307,6 @@ func (km *KeyManager) run() {
 		km.fetchMu.Unlock()
 
 		<-call.done
-		if call.ok {
-			// Keep poll start-to-start at five seconds.
-			if elapsed := time.Since(start); elapsed < fetchEvery {
-				time.Sleep(fetchEvery - elapsed)
-			}
-		} else {
-			time.Sleep(retryEvery)
-		}
 	}
 }
 
@@ -334,7 +340,7 @@ func (km *KeyManager) doFetch(call *fetchCall) {
 	km.mu.Unlock()
 
 	km.fetchMu.Lock()
-	call.ok = err == nil
+	km.lastOK = err == nil
 	km.inFlight = nil
 	close(call.done)
 	km.fetchMu.Unlock()
