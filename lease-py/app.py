@@ -420,9 +420,14 @@ class _LeaseHandler(BaseHTTPRequestHandler):
     # -- body and response helpers ----------------------------------
 
     def _read_body(self) -> bytes:
-        if self.headers.get("Transfer-Encoding") is not None:
-            raise _BadBody()
+        transfer = self.headers.get("Transfer-Encoding")
         lengths = self.headers.get_all("Content-Length")
+        if transfer is not None:
+            # Chunked is the only supported coding; Content-Length together
+            # with Transfer-Encoding is a request-smuggling hazard.
+            if lengths is not None or transfer.strip().lower() != "chunked":
+                raise _BadBody()
+            return self._read_chunked()
         if lengths is None:
             return b""
         if len(lengths) != 1:
@@ -442,6 +447,39 @@ class _LeaseHandler(BaseHTTPRequestHandler):
         if len(data) != length:
             raise _BadBody()
         return data
+
+    def _read_chunked(self) -> bytes:
+        body = bytearray()
+        while True:
+            line = self.rfile.readline(65537)
+            if not line or len(line) > 65536 or not line.endswith(b"\n"):
+                raise _BadBody()
+            size_text = line.split(b";", 1)[0].strip()
+            try:
+                size = int(size_text, 16)
+            except ValueError:
+                raise _BadBody() from None
+            if size < 0:
+                raise _BadBody()
+            if size == 0:
+                trailer_bytes = 0
+                while True:
+                    trailer = self.rfile.readline(65537)
+                    if not trailer or not trailer.endswith(b"\n"):
+                        raise _BadBody()
+                    trailer_bytes += len(trailer)
+                    if trailer_bytes > MAX_BODY_BYTES:
+                        raise _BodyTooLarge()
+                    if trailer in (b"\r\n", b"\n"):
+                        return bytes(body)
+            if len(body) + size > MAX_BODY_BYTES:
+                raise _BodyTooLarge()
+            chunk = self.rfile.read(size)
+            if len(chunk) != size:
+                raise _BadBody()
+            body.extend(chunk)
+            if self.rfile.read(2) != b"\r\n":
+                raise _BadBody()
 
     def _reply(self, status: int, body: dict[str, Any], close: bool = False) -> None:
         data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode(
