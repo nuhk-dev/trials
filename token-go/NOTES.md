@@ -1,7 +1,7 @@
 # Notes
 
 - One goroutine owns JWKS fetching; every check reads an immutable snapshot.
-- A fetch is good only on HTTP 200 with a parseable JWKS of <=256 KB within 2 s; redirects are not followed.
+- A fetch is good only on HTTP 200 with a valid JWK Set (object, keys array of objects) <=256 KB within 2 s; redirects are not followed.
 - Good fetches replace the set atomically; failures keep the last good set and retry after 1 s; success refreshes after 5 s.
 - A check with no good fetch in 20 s (or ever) is 503.
 - The clock file is read on every request; anything but a whole number is 503.

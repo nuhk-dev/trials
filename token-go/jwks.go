@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -240,6 +241,9 @@ func (m *keyManager) fetchKeySet() (*keySet, error) {
 }
 
 func parseKeySet(body []byte) (*keySet, error) {
+	if !utf8.Valid(body) {
+		return nil, errors.New("jwks is not valid UTF-8")
+	}
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return nil, err
@@ -262,7 +266,16 @@ func parseKeySet(body []byte) (*keySet, error) {
 
 	ks := &keySet{byKid: make(map[string][]*parsedJWK)}
 	for _, raw := range raws {
-		key := parseJWK(raw)
+		elem := bytes.TrimSpace(raw)
+		// RFC 7517: "keys" is an array of JWK objects. An element that is
+		// not a JSON object makes the whole document an invalid key set, so
+		// the caller must keep the previous good set. A malformed object is
+		// a bad key only; it is recorded (or skipped) without invalidating
+		// the rest of the set.
+		if len(elem) == 0 || elem[0] != '{' {
+			return nil, errors.New("jwks key is not an object")
+		}
+		key := parseJWK(elem)
 		if key == nil {
 			continue
 		}
