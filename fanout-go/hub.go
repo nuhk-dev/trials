@@ -90,7 +90,7 @@ func (h *Hub) publish(topic, data string) uint64 {
 
 	t := h.topics[topic]
 	if t == nil {
-		t = &topicState{subs: make(map[*Client]struct{})}
+		t = &topicState{}
 		h.topics[topic] = t
 	}
 	t.last++
@@ -120,7 +120,7 @@ func (h *Hub) subscribe(c *Client, topic string) bool {
 
 	t := h.topics[topic]
 	if t == nil {
-		t = &topicState{subs: make(map[*Client]struct{})}
+		t = &topicState{}
 		h.topics[topic] = t
 	}
 	if _, ok := c.subs[topic]; !ok {
@@ -149,6 +149,9 @@ func (h *Hub) unsubscribe(c *Client, topic string) {
 		delete(c.subs, topic)
 		if t := h.topics[topic]; t != nil {
 			delete(t.subs, c)
+			if len(t.subs) == 0 {
+				t.subs = nil
+			}
 		}
 	}
 	payload, _ := json.Marshal(unsubAck{Unsub: topic})
@@ -212,6 +215,9 @@ func (h *Hub) removeClientLocked(c *Client) {
 	for topic := range c.subs {
 		if t := h.topics[topic]; t != nil {
 			delete(t.subs, c)
+			if len(t.subs) == 0 {
+				t.subs = nil
+			}
 		}
 	}
 	c.subs = nil
