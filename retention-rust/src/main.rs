@@ -487,13 +487,14 @@ fn parse_state(bytes: &[u8]) -> Option<State> {
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
 extern "C" {
-    fn sync() -> std::os::raw::c_int;
+    // POSIX: void sync(void)
+    fn sync();
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
 fn full_sync() {
     unsafe {
-        let _ = sync();
+        sync();
     }
 }
 
