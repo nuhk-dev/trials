@@ -1,0 +1,13 @@
+{
+  "name": "token-ts",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Token check service",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node app.ts"
+  }
+}
