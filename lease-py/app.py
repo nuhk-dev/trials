@@ -524,9 +524,9 @@ class _LeaseServer(ThreadingHTTPServer):
         # HTTPServer.server_bind() calls socket.getfqdn(), which can block on
         # reverse DNS.  Nothing here needs the FQDN, and startup must be fast.
         TCPServer.server_bind(self)
-        host, port = self.server_address[:2]
-        self.server_name = str(host)
-        self.server_port = port
+        address = self.server_address
+        self.server_name = str(address[0])
+        self.server_port = int(address[1])
 
 
 def main() -> None:
