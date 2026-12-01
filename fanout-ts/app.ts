@@ -21,29 +21,41 @@ const clients = new Set();
 let dropped = 0;
 let shuttingDown = false;
 
+function headerLength(len) {
+  if (len < 126) return 2;
+  if (len < 65536) return 4;
+  return 10;
+}
+
+function writeHeader(out, opcode, len) {
+  out[0] = 0x80 | opcode;
+  if (len < 126) {
+    out[1] = len;
+  } else if (len < 65536) {
+    out[1] = 126;
+    out.writeUInt16BE(len, 2);
+  } else {
+    out[1] = 127;
+    out.writeBigUInt64BE(BigInt(len), 2);
+  }
+}
+
 function makeFrame(opcode, payload) {
   const len = payload.length;
-  let header;
-  if (len < 126) {
-    header = Buffer.allocUnsafe(2);
-    header[0] = 0x80 | opcode;
-    header[1] = len;
-  } else if (len < 65536) {
-    header = Buffer.allocUnsafe(4);
-    header[0] = 0x80 | opcode;
-    header[1] = 126;
-    header.writeUInt16BE(len, 2);
-  } else {
-    header = Buffer.allocUnsafe(10);
-    header[0] = 0x80 | opcode;
-    header[1] = 127;
-    header.writeBigUInt64BE(BigInt(len), 2);
-  }
-  return Buffer.concat([header, payload], header.length + len);
+  const start = headerLength(len);
+  const out = Buffer.allocUnsafe(start + len);
+  writeHeader(out, opcode, len);
+  payload.copy(out, start);
+  return out;
 }
 
 function textFrame(text) {
-  return makeFrame(1, Buffer.from(text, 'utf8'));
+  const len = Buffer.byteLength(text, 'utf8');
+  const start = headerLength(len);
+  const out = Buffer.allocUnsafe(start + len);
+  writeHeader(out, 1, len);
+  out.write(text, start, len, 'utf8');
+  return out;
 }
 
 function closePayload(code, reason) {
@@ -120,6 +132,17 @@ const STATUS_TEXT = {
   405: 'Method Not Allowed',
 };
 
+function destroyLater(socket, ms) {
+  const timer = setTimeout(() => {
+    try {
+      if (!socket.destroyed) socket.destroy();
+    } catch {
+      // Already gone.
+    }
+  }, ms);
+  if (typeof timer.unref === 'function') timer.unref();
+}
+
 function rejectSocket(socket, status, extraHeader) {
   if (socket.destroyed) return;
   const text = STATUS_TEXT[status] || 'Error';
@@ -132,6 +155,9 @@ function rejectSocket(socket, status, extraHeader) {
   ];
   if (extraHeader) lines.push(extraHeader);
   lines.push('', body);
+  // The socket timeout was disabled for the upgrade path, so a peer that
+  // never closes its side must still be destroyed or it lingers forever.
+  destroyLater(socket, 1000);
   try {
     socket.end(lines.join('\r\n'));
   } catch {
@@ -170,20 +196,27 @@ class WsClient {
       return;
     }
 
-    socket.on('data', (chunk) => {
+    this.onData = (chunk) => {
       if (this.closing || this.closed) return;
       this.lastRecv = Date.now();
       this.feed(chunk);
-    });
-    socket.on('drain', () => this.pump());
-    socket.on('end', () => {
+    };
+    this.onDrain = () => this.pump();
+    this.onEnd = () => {
       if (!this.closing && !this.closed) this.closeWith(1001, 'peer ended');
-    });
-    socket.on('error', () => this.destroyNow());
-    socket.on('close', () => this.cleanup());
+    };
+    this.onError = () => this.destroyNow();
+    this.onClose = () => this.cleanup();
+
+    socket.on('data', this.onData);
+    socket.on('drain', this.onDrain);
+    socket.on('end', this.onEnd);
+    socket.on('error', this.onError);
+    socket.on('close', this.onClose);
 
     clients.add(this);
-    this.enqueue(textFrame(JSON.stringify({ hello: PROCESS_ID })), 0, false);
+    const hello = textFrame(JSON.stringify({ hello: PROCESS_ID }));
+    this.enqueue(hello, hello.length, false);
   }
 
   cleanup() {
@@ -198,21 +231,37 @@ class WsClient {
     this.waitingMsgs = 0;
     this.waitingBytes = 0;
     this.buf = Buffer.alloc(0);
-    this.fragChunks = [];
+    this.fragChunks.length = 0;
     this.fragLen = 0;
+    this.fragOpcode = 0;
     if (this.closeTimer) {
       clearTimeout(this.closeTimer);
       this.closeTimer = null;
     }
+    // Break both directions of the socket <-> client reference so a dead
+    // client can be collected even while Node still holds the socket.
+    const s = this.socket;
+    if (s) {
+      s.removeListener('data', this.onData);
+      s.removeListener('drain', this.onDrain);
+      s.removeListener('end', this.onEnd);
+      s.removeListener('error', this.onError);
+      s.removeListener('close', this.onClose);
+    }
+    this.socket = null;
   }
 
   destroyNow() {
     this.closing = true;
+    const s = this.socket;
     try {
-      this.socket.destroy();
+      if (s && !s.destroyed) s.destroy();
     } catch {
       // The close event will clean up if it is still delivered.
     }
+    // Free every global reference immediately, even if the close event is
+    // never delivered for a vanished peer.
+    this.cleanup();
   }
 
   enqueue(frame, bytes, isMessage) {
@@ -464,7 +513,8 @@ class WsClient {
         set.add(this);
       }
       const last = topicCounts.get(topic) || 0;
-      this.enqueue(textFrame(JSON.stringify({ sub: topic, last })), 0, false);
+      const ack = textFrame(JSON.stringify({ sub: topic, last }));
+      this.enqueue(ack, ack.length, false);
     } else if (key === 'unsub') {
       const topic = msg.unsub;
       if (!validTopic(topic)) {
@@ -472,7 +522,8 @@ class WsClient {
         return;
       }
       this.unsubscribe(topic);
-      this.enqueue(textFrame(JSON.stringify({ unsub: topic })), 0, false);
+      const ack = textFrame(JSON.stringify({ unsub: topic }));
+      this.enqueue(ack, ack.length, false);
     } else {
       this.closeWith(1008, 'unknown key');
     }
@@ -528,22 +579,36 @@ class WsClient {
     clients.delete(this);
     this.removeAllSubs();
     this.clearQueue();
-    const frame = makeFrame(8, payload);
-    try {
-      this.socket.write(frame);
-      this.socket.end();
-    } catch {
-      this.destroyNow();
-      return;
-    }
+    this.buf = Buffer.alloc(0);
+    this.fragChunks.length = 0;
+    this.fragLen = 0;
+    this.fragOpcode = 0;
+
+    // Arm the fallback destroy before the final writes so that cleanup can
+    // always cancel it, even if the peer is already gone.
     this.closeTimer = setTimeout(() => {
+      this.closeTimer = null;
+      const s = this.socket;
       try {
-        this.socket.destroy();
+        if (s && !s.destroyed) s.destroy();
       } catch {
         // Already gone.
       }
+      this.cleanup();
     }, CLOSE_GRACE_MS);
     if (typeof this.closeTimer.unref === 'function') this.closeTimer.unref();
+
+    const frame = makeFrame(8, payload);
+    try {
+      if (!this.socket.destroyed) {
+        this.socket.write(frame);
+        this.socket.end();
+      } else {
+        this.destroyNow();
+      }
+    } catch {
+      this.destroyNow();
+    }
   }
 }
 
@@ -565,10 +630,16 @@ function readBody(req, res, onObject) {
     chunks.push(chunk);
   });
 
+  const release = () => {
+    finished = true;
+    chunks.length = 0;
+  };
+
   req.on('end', () => {
     if (finished) return;
     finished = true;
     const body = Buffer.concat(chunks);
+    chunks.length = 0;
     if (!isUtf8(body)) {
       sendJson(res, 400, { error: 'bad request' });
       return;
@@ -583,11 +654,12 @@ function readBody(req, res, onObject) {
     onObject(obj);
   });
 
-  req.on('error', () => {
-    finished = true;
-  });
-  req.on('aborted', () => {
-    finished = true;
+  req.on('error', release);
+  req.on('aborted', release);
+  // 'close' also follows a normal 'end'; only drop the buffered chunks so a
+  // completed request is still handled.
+  req.on('close', () => {
+    chunks.length = 0;
   });
 }
 
@@ -618,10 +690,12 @@ function handlePublish(obj, res) {
 
   const n = (topicCounts.get(topic) || 0) + 1;
   topicCounts.set(topic, n);
-  const frame = textFrame(JSON.stringify({ topic, n, data }));
-  const bytes = Buffer.byteLength(data, 'utf8');
   const subs = topicSubs.get(topic);
-  if (subs) {
+  // Build the frame only when someone is listening. Once every client is gone
+  // the publish path must not allocate per-message payload memory.
+  if (subs && subs.size > 0) {
+    const frame = textFrame(JSON.stringify({ topic, n, data }));
+    const bytes = Buffer.byteLength(data, 'utf8');
     for (const client of subs) {
       client.enqueue(frame, bytes, true);
     }
@@ -747,6 +821,11 @@ function handleUpgrade(req, socket, head) {
   }
 
   const client = new WsClient(socket);
+  if (socket.destroyed) {
+    // The peer vanished between the 101 and listener setup; do not keep it.
+    client.destroyNow();
+    return;
+  }
   if (head && head.length > 0) client.feed(head);
 }
 
@@ -765,6 +844,7 @@ server.on('clientError', (err, socket) => {
     socket.destroy();
     return;
   }
+  destroyLater(socket, 1000);
   try {
     socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
   } catch {
