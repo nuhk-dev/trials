@@ -8,7 +8,7 @@
   oldest-first, then the rest, stopping when free >= reserve.
 - Time comes only from $CLOCK_FILE, capped 10 min past the newest segment end;
   an unreadable clock disables age/min deletion.
-- State is magic+SHA-256+length+body+end, written temp, fsynced, renamed, dir
-  fsynced before answering. Any damage means stopped, 503 changes, file intact.
+- State is magic+SHA-256+length+body+end, temp+fsync+rename+dir-fsync before
+  answering; a failed fsync is never 200. Damage means stopped, 503, file intact.
 - ENOSPC/EDQUOT is 507 with memory unchanged; deleting continues and retries.
 - Status uses a snapshot refreshed every 2 s; free is read live.

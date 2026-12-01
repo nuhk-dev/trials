@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import bisect
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -45,6 +46,31 @@ SNAPSHOT_MAX_AGE = 2.0
 _FULL_ERRNOS: set[int] = {errno.ENOSPC}
 if hasattr(errno, "EDQUOT"):
     _FULL_ERRNOS.add(errno.EDQUOT)
+
+# Some filesystems (and some virtual ones) refuse fsync on a directory with
+# EINVAL/ENOTSUP.  Anything else -- EIO after the power was cut, for instance --
+# means the rename may not have reached stable storage and must not be
+# answered as success.
+_FSYNC_UNSUPPORTED: set[int] = {errno.EINVAL, errno.ENOTSUP}
+if hasattr(errno, "EOPNOTSUPP"):
+    _FSYNC_UNSUPPORTED.add(errno.EOPNOTSUPP)
+
+
+def _force_fd(fd: int) -> None:
+    """Force a file descriptor's contents to stable storage."""
+    os.fsync(fd)
+    # On macOS fsync(2) only reaches the drive cache; F_FULLFSYNC is what the
+    # brief means by "forced to the disk".  It does not exist on Linux.
+    full = getattr(fcntl, "F_FULLFSYNC", None)
+    if full is not None:
+        try:
+            fcntl.fcntl(fd, full)
+        except OSError as exc:
+            # fsync already succeeded; F_FULLFSYNC is the extra drive-cache
+            # flush macOS needs.  Only a real I/O or space failure matters.
+            if exc.errno in _FULL_ERRNOS or exc.errno == errno.EIO:
+                raise
+
 
 _ERROR_TEXT: dict[int, str] = {
     400: "bad request",
@@ -366,6 +392,7 @@ class RetentionService:
             os.makedirs(state_dir, exist_ok=True)
         except OSError:
             pass
+        self._fsync_parent_dir()
         self._remove_stale_temps()
 
         policy, holds, damaged = self._load_state()
@@ -430,18 +457,63 @@ class RetentionService:
 
     # -- persistence --------------------------------------------------------
 
+    @staticmethod
+    def _sync_fd(fd: int, *, directory: bool) -> None:
+        if directory:
+            try:
+                os.fsync(fd)
+            except OSError as exc:
+                if exc.errno in _FSYNC_UNSUPPORTED:
+                    return
+                raise
+        else:
+            _force_fd(fd)
+
     def _fsync_state_dir(self) -> None:
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        dir_fd = os.open(self.state_dir, flags)
         try:
-            dir_fd = os.open(self.state_dir, os.O_RDONLY)
+            self._sync_fd(dir_fd, directory=True)
+        finally:
+            os.close(dir_fd)
+
+    def _fsync_state_file(self) -> None:
+        """Sync the state file again under its final name.
+
+        The data was already forced through the temporary file before the
+        rename; doing it once more is cheap and leaves no doubt that the path
+        the next start will open points at durable bytes.
+        """
+        fd = os.open(self.state_path, os.O_RDONLY)
+        try:
+            try:
+                os.fsync(fd)
+            except OSError as exc:
+                if exc.errno not in _FSYNC_UNSUPPORTED:
+                    raise
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _fsync_parent_dir(self) -> None:
+        """Best effort: make a state directory we just created durable."""
+        parent = os.path.dirname(os.path.abspath(self.state_dir)) or "/"
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        try:
+            dir_fd = os.open(parent, flags)
         except OSError:
             return
         try:
+            self._sync_fd(dir_fd, directory=True)
+        except OSError:
+            pass
+        finally:
             try:
-                os.fsync(dir_fd)
+                os.close(dir_fd)
             except OSError:
                 pass
-        finally:
-            os.close(dir_fd)
 
     def _persist_locked(
         self, policy: Policy | None, holds: dict[str, Hold]
@@ -453,6 +525,7 @@ class RetentionService:
 
         fd = -1
         tmp_path: str | None = None
+        renamed = False
         try:
             fd, tmp_path = tempfile.mkstemp(
                 prefix=".state-tmp-", dir=self.state_dir
@@ -461,9 +534,14 @@ class RetentionService:
                 fd = -1
                 handle.write(data)
                 handle.flush()
-                os.fsync(handle.fileno())
+                _force_fd(handle.fileno())
             os.replace(tmp_path, self.state_path)
             tmp_path = None
+            renamed = True
+            # The rename is only durable once the directory is synced.  A
+            # failure here (EIO after the power was cut) must not be reported
+            # as an answered change, so it propagates.
+            self._fsync_state_file()
             self._fsync_state_dir()
         except OSError as exc:
             if fd >= 0:
@@ -476,7 +554,9 @@ class RetentionService:
                     os.unlink(tmp_path)
                 except OSError:
                     pass
-            if exc.errno in _FULL_ERRNOS:
+            # Only a failure before the rename can honestly be "the state disk
+            # is full and nothing changed"; afterwards the outcome is unknown.
+            if exc.errno in _FULL_ERRNOS and not renamed:
                 raise StateDiskFull() from exc
             raise
 
