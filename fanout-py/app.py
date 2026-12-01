@@ -34,7 +34,8 @@ MAX_WS_MESSAGE: Final[int] = 4096
 MAX_PENDING_BYTES: Final[int] = 1024 * 1024
 MAX_PENDING_MESSAGES: Final[int] = 1000
 
-PING_INTERVAL: Final[float] = 2.0       # must be <= 3 s
+PING_INTERVAL: Final[float] = 1.0       # must be <= 3 s
+PING_EVERY_MESSAGES: Final[int] = 100   # extra ping so readers keep credit
 IDLE_TIMEOUT: Final[float] = 10.0       # close after this much silence
 IDLE_CHECK: Final[float] = 0.5          # how often the timeout is checked
 HTTP_TIMEOUT: Final[float] = 10.0
@@ -83,8 +84,8 @@ def ws_pong_frame(payload: bytes) -> bytes:
     return ws_frame(0xA, payload)
 
 
-def ws_ping_frame() -> bytes:
-    return ws_frame(0x9, b"")
+def ws_ping_frame(payload: bytes) -> bytes:
+    return ws_frame(0x9, payload)
 
 
 def unmask(data: bytes, mask: bytes) -> bytes:
@@ -224,6 +225,11 @@ class Client:
         "subs",
         "pending_bytes",
         "pending_messages",
+        "pending_items",
+        "data_seq",
+        "ping_seq",
+        "ping_id",
+        "last_ping_seq",
         "last_recv",
         "last_ping",
         "closed",
@@ -245,6 +251,15 @@ class Client:
         self.subs: set[str] = set()
         self.pending_bytes: int = 0
         self.pending_messages: int = 0
+        # Data messages enqueued but not yet proven read by the peer, in
+        # order.  A message is credited only by a pong, never by drain():
+        # handing bytes to the kernel says nothing about the client reading.
+        self.pending_items: deque[int] = deque()
+        self.data_seq: int = 0
+        # (ping id, data_seq at the moment the ping was enqueued).
+        self.ping_seq: deque[tuple[int, int]] = deque()
+        self.ping_id: int = 0
+        self.last_ping_seq: int = 0
         self.last_recv: float = time.monotonic()
         self.last_ping: float = 0.0
         self.closed: bool = False
@@ -262,14 +277,13 @@ class Client:
     def enqueue_message(self, frame: bytes) -> None:
         if self.closed:
             return
+        self.data_seq += 1
         self.pending_bytes += len(frame)
         self.pending_messages += 1
+        self.pending_items.append(self.data_seq)
         self.out.put((frame, True))
-        if (
-            self.pending_bytes > MAX_PENDING_BYTES
-            or self.pending_messages > MAX_PENDING_MESSAGES
-        ):
-            self.mark_slow()
+        self._maybe_ping()
+        self._check_slow()
 
     def enqueue_control(self, frame: bytes) -> None:
         if self.closed:
@@ -278,6 +292,53 @@ class Client:
         self.out.put((frame, False))
         if self.pending_bytes > MAX_PENDING_BYTES:
             self.mark_slow()
+
+    def _check_slow(self) -> None:
+        if (
+            self.pending_bytes > MAX_PENDING_BYTES
+            or self.pending_messages > MAX_PENDING_MESSAGES
+        ):
+            self.mark_slow()
+
+    def _credit(self, seq: int) -> None:
+        """The peer has read everything up to data message ``seq``."""
+        items = self.pending_items
+        while items and items[0] <= seq:
+            items.popleft()
+            if self.pending_messages > 0:
+                self.pending_messages -= 1
+
+    def _send_ping(self) -> None:
+        if self.closed:
+            return
+        pid = self.ping_id
+        self.ping_id += 1
+        self.last_ping_seq = self.data_seq
+        self.ping_seq.append((pid, self.data_seq))
+        while len(self.ping_seq) > 64:
+            self.ping_seq.popleft()
+        self.enqueue_control(ws_ping_frame(struct.pack(">Q", pid)))
+
+    def _maybe_ping(self) -> None:
+        if self.data_seq - self.last_ping_seq >= PING_EVERY_MESSAGES:
+            self._send_ping()
+
+    def _on_pong(self, payload: bytes) -> None:
+        if not self.ping_seq:
+            return
+        if len(payload) == 8:
+            pid = struct.unpack(">Q", payload)[0]
+            for index, (known, _) in enumerate(self.ping_seq):
+                if known == pid:
+                    seq = self.ping_seq[index][1]
+                    for _ in range(index + 1):
+                        self.ping_seq.popleft()
+                    self._credit(seq)
+                    return
+        # A pong whose payload we cannot match still answers the oldest
+        # ping we have not yet accounted for.
+        seq = self.ping_seq.popleft()[1]
+        self._credit(seq)
 
     def mark_slow(self) -> None:
         """Count a slow close and arrange it.  Never blocks the caller."""
@@ -292,12 +353,12 @@ class Client:
     async def _writer_loop(self) -> None:
         try:
             while True:
-                frame, is_message = await self.out.get()
+                frame, _is_message = await self.out.get()
                 self.writer.write(frame)
                 await self.writer.drain()
+                # Only bytes are retired here; the message count is retired
+                # by a pong, because drain() only proves the kernel took it.
                 self.pending_bytes -= len(frame)
-                if is_message:
-                    self.pending_messages -= 1
         except asyncio.CancelledError:
             return
         except (ConnectionError, OSError, RuntimeError):
@@ -321,7 +382,7 @@ class Client:
                     return
                 if now - self.last_ping >= PING_INTERVAL:
                     self.last_ping = now
-                    self.enqueue_control(ws_ping_frame())
+                    self._send_ping()
         except asyncio.CancelledError:
             return
         except Exception:  # pragma: no cover - defensive
@@ -456,6 +517,7 @@ class Client:
                 self.enqueue_control(ws_pong_frame(payload))
                 continue
             if opcode == 0xA:  # pong
+                self._on_pong(payload)
                 continue
 
             if opcode == 0x1:
