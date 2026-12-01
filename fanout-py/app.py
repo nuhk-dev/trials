@@ -672,7 +672,7 @@ async def handle_connection(
     if sock is not None:
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except OSError:
+        except Exception:  # pragma: no cover - platform dependent
             pass
 
     req: Request | None = None
