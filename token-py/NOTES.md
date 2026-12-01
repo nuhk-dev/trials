@@ -1,0 +1,13 @@
+# Notes
+- Strict JWS parsing: exactly three canonical base64url segments, <=8192 chars, strict UTF-8 JSON objects, duplicate names rejected at every depth.
+- Header rules: alg in {RS256,ES256,EdDSA}, typ at+jwt case-insensitive, non-empty kid, crit refused; header jku/jwk/x5u/x5c ignored.
+- JWKS keys are parsed one by one; bad keys are skipped, duplicate kids are unusable, and RSA/EC/OKP type, curve, size, alg and use are checked.
+- Signatures are verified with cryptography using PKCS#1 v1.5, raw R||S ECDSA, or Ed25519; claims are checked only after a valid signature.
+- Claims: exact iss, aud string/array, non-empty sub, finite non-negative exp/iat/nbf, 30s skew, exp <= iat+3600, exact grants shape.
+- The clock file is reopened and parsed for every check; an invalid value returns 503.
+- A background thread fetches JWKS at startup and every 5s, with a 2s deadline, 256KB cap, no redirects, and 1s retries; the last good set is kept.
+- Unknown kids trigger at most one synchronous fetch per second and wait for it; known-kid checks never wait on the network.
+- Checks return 503 while no good JWKS fetch has completed within 20s; stale keys cannot be used indefinitely.
+- The HTTP server is threaded per connection, so slow clients do not block others.
+- Request handling takes only brief key-set snapshots; network I/O and JWKS parsing happen outside the lock.
+- No state is written to disk; the only persistent input is the operator-supplied clock file and JWKS URL.
