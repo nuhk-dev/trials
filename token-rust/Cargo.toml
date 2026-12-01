@@ -1,0 +1,11 @@
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+base64 = "0.22"
+ring = "0.17"
+serde = "1"
+serde_json = "1"
+ureq = { version = "2.10", default-features = false }
