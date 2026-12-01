@@ -311,6 +311,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version: str = "LeaseService/1.0"
     sys_version: str = ""
     timeout: int | None = 30
+    disable_nagle_algorithm: bool = True
 
     @property
     def _store(self) -> Store:
@@ -571,7 +572,7 @@ class LeaseServer(ThreadingHTTPServer):
     daemon_threads: bool = True
     allow_reuse_address: bool = True
     block_on_close: bool = False
-    request_queue_size: int = 128
+    request_queue_size: int = 512
 
     store: Store
 
