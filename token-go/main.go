@@ -26,29 +26,33 @@ import (
 )
 
 const (
-	maxTokenLen = 8192
-	maxJWKS     = 256 * 1024
-	maxBody     = 1 << 20
+	maxTokenLen  = 8192
+	maxJWKS      = 256 * 1024
+	maxBody      = 1 << 20
+	maxJSONDepth = 512
+
 	fetchEvery  = 5 * time.Second
 	retryEvery  = time.Second
 	fetchLimit  = 2 * time.Second
 	keyMaxAge   = 20 * time.Second
-	skew        = 30.0
-	maxExpIat   = 3600.0
+	initialWait = 500 * time.Millisecond
+
+	skew      = 30.0
+	maxExpIat = 3600.0
 )
 
 var (
-	errBad  = errors.New("invalid")
-	b64url  = base64.RawURLEncoding.Strict()
-	emptyJS = map[string]string{}
+	errBad = errors.New("invalid")
+	b64url = base64.RawURLEncoding.Strict()
 )
 
 // ---------------------------------------------------------------------------
-// Strict JSON: UTF-8, valid JSON, top-level value, no repeated object names.
+// Strict JSON: UTF-8, valid JSON, one top-level value, no repeated object
+// names at any depth, and no unpaired surrogate escapes.
 // ---------------------------------------------------------------------------
 
 func parseStrictJSON(data []byte) (any, error) {
-	if !utf8.Valid(data) {
+	if !utf8.Valid(data) || hasLoneSurrogate(data) {
 		return nil, errBad
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -72,7 +76,7 @@ func parseValue(dec *json.Decoder, depth int) (any, error) {
 }
 
 func parseValueToken(dec *json.Decoder, tok json.Token, depth int) (any, error) {
-	if depth > 512 {
+	if depth > maxJSONDepth {
 		return nil, errBad
 	}
 	switch t := tok.(type) {
@@ -133,11 +137,8 @@ func parseArray(dec *json.Decoder, depth int) (any, error) {
 		if err != nil {
 			return nil, errBad
 		}
-		if d, ok := tok.(json.Delim); ok {
-			if d == ']' {
-				return a, nil
-			}
-			return nil, errBad
+		if d, ok := tok.(json.Delim); ok && d == ']' {
+			return a, nil
 		}
 		v, err := parseValueToken(dec, tok, depth)
 		if err != nil {
@@ -147,8 +148,67 @@ func parseArray(dec *json.Decoder, depth int) (any, error) {
 	}
 }
 
+// hasLoneSurrogate reports whether the raw JSON bytes contain a \u escape for
+// an unpaired surrogate. The JSON decoder would otherwise turn it into U+FFFD.
+func hasLoneSurrogate(b []byte) bool {
+	for i := 0; i < len(b); i++ {
+		if b[i] != '\\' {
+			continue
+		}
+		if i+1 >= len(b) {
+			return true
+		}
+		if b[i+1] != 'u' {
+			i++ // skip the escaped character
+			continue
+		}
+		if i+5 >= len(b) {
+			return true
+		}
+		h := hex4(b[i+2 : i+6])
+		i += 5
+		if h < 0 {
+			return true
+		}
+		if h >= 0xD800 && h <= 0xDBFF {
+			if i+6 >= len(b) || b[i+1] != '\\' || b[i+2] != 'u' {
+				return true
+			}
+			l := hex4(b[i+3 : i+7])
+			if l < 0xDC00 || l > 0xDFFF {
+				return true
+			}
+			i += 6
+		} else if h >= 0xDC00 && h <= 0xDFFF {
+			return true
+		}
+	}
+	return false
+}
+
+func hex4(b []byte) int {
+	if len(b) != 4 {
+		return -1
+	}
+	v := 0
+	for _, c := range b {
+		v <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			v |= int(c - '0')
+		case c >= 'a' && c <= 'f':
+			v |= int(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			v |= int(c-'A') + 10
+		default:
+			return -1
+		}
+	}
+	return v
+}
+
 // ---------------------------------------------------------------------------
-// base64url
+// Canonical unpadded base64url.
 // ---------------------------------------------------------------------------
 
 func decodeB64(s string) ([]byte, error) {
@@ -178,8 +238,9 @@ type parsedKey struct {
 }
 
 type fetchCall struct {
-	done chan struct{}
-	ok   bool
+	done    chan struct{}
+	started time.Time
+	ok      bool
 }
 
 type KeyManager struct {
@@ -193,6 +254,7 @@ type KeyManager struct {
 
 	fetchMu     sync.Mutex
 	inFlight    *fetchCall
+	lastAttempt time.Time
 	lastUnknown time.Time
 }
 
@@ -203,6 +265,7 @@ func newKeyManager(url string) *KeyManager {
 		MaxIdleConns:          4,
 		IdleConnTimeout:       30 * time.Second,
 		ResponseHeaderTimeout: fetchLimit,
+		ExpectContinueTimeout: time.Second,
 	}
 	return &KeyManager{
 		url: url,
@@ -223,17 +286,15 @@ func (km *KeyManager) run() {
 		start := time.Now()
 
 		km.fetchMu.Lock()
-		var call *fetchCall
-		if km.inFlight != nil {
-			call = km.inFlight
-		} else {
+		call := km.inFlight
+		if call == nil {
 			call = km.startFetchLocked()
 		}
 		km.fetchMu.Unlock()
 
 		<-call.done
 		if call.ok {
-			// Keep the poll start-to-start at five seconds.
+			// Keep poll start-to-start at five seconds.
 			if elapsed := time.Since(start); elapsed < fetchEvery {
 				time.Sleep(fetchEvery - elapsed)
 			}
@@ -244,14 +305,25 @@ func (km *KeyManager) run() {
 }
 
 func (km *KeyManager) startFetchLocked() *fetchCall {
-	call := &fetchCall{done: make(chan struct{})}
+	call := &fetchCall{done: make(chan struct{}), started: time.Now()}
 	km.inFlight = call
+	km.lastAttempt = call.started
 	go km.doFetch(call)
 	return call
 }
 
 func (km *KeyManager) doFetch(call *fetchCall) {
-	usable, present, err := km.fetchKeys()
+	var usable map[string]*parsedKey
+	var present map[string]bool
+	var err error
+	func() {
+		defer func() {
+			if recover() != nil {
+				usable, present, err = nil, nil, errBad
+			}
+		}()
+		usable, present, err = km.fetchKeys()
+	}()
 
 	km.mu.Lock()
 	if err == nil {
@@ -333,6 +405,7 @@ func parseKeySet(body []byte) (map[string]*parsedKey, map[string]bool, error) {
 		kid := kids[i]
 		present[kid] = true
 		if counts[kid] != 1 {
+			// Two keys with one kid make that kid unusable.
 			continue
 		}
 		v, err := parseStrictJSON(r)
@@ -425,50 +498,50 @@ func parseJWK(m map[string]any, kid string) (*parsedKey, bool) {
 		pk.pub = &rsa.PublicKey{N: nVal, E: eInt}
 
 	case "EC":
-		crvEC, okCrv := m["crv"].(string)
-		if !okCrv || crvEC != "P-256" {
+		crv, okCrv := m["crv"].(string)
+		if !okCrv || crv != "P-256" {
 			return nil, false
 		}
-		xStrEC, okX := m["x"].(string)
+		xStr, okX := m["x"].(string)
 		if !okX {
 			return nil, false
 		}
-		yStrEC, okY := m["y"].(string)
+		yStr, okY := m["y"].(string)
 		if !okY {
 			return nil, false
 		}
-		xBytesEC, errX := decodeB64(xStrEC)
-		if errX != nil || len(xBytesEC) != 32 {
+		xBytes, errX := decodeB64(xStr)
+		if errX != nil || len(xBytes) != 32 {
 			return nil, false
 		}
-		yBytesEC, errY := decodeB64(yStrEC)
-		if errY != nil || len(yBytesEC) != 32 {
+		yBytes, errY := decodeB64(yStr)
+		if errY != nil || len(yBytes) != 32 {
 			return nil, false
 		}
-		xEC := new(big.Int).SetBytes(xBytesEC)
-		yEC := new(big.Int).SetBytes(yBytesEC)
-		curveEC := elliptic.P256()
-		if !curveEC.IsOnCurve(xEC, yEC) {
+		x := new(big.Int).SetBytes(xBytes)
+		y := new(big.Int).SetBytes(yBytes)
+		curve := elliptic.P256()
+		if !curve.IsOnCurve(x, y) {
 			return nil, false
 		}
-		pk.crv = crvEC
-		pk.pub = &ecdsa.PublicKey{Curve: curveEC, X: xEC, Y: yEC}
+		pk.crv = crv
+		pk.pub = &ecdsa.PublicKey{Curve: curve, X: x, Y: y}
 
 	case "OKP":
-		crvOKP, okCrv := m["crv"].(string)
-		if !okCrv || crvOKP != "Ed25519" {
+		crv, okCrv := m["crv"].(string)
+		if !okCrv || crv != "Ed25519" {
 			return nil, false
 		}
-		xStrOKP, okX := m["x"].(string)
+		xStr, okX := m["x"].(string)
 		if !okX {
 			return nil, false
 		}
-		xBytesOKP, errX := decodeB64(xStrOKP)
-		if errX != nil || len(xBytesOKP) != ed25519.PublicKeySize {
+		xBytes, errX := decodeB64(xStr)
+		if errX != nil || len(xBytes) != ed25519.PublicKeySize {
 			return nil, false
 		}
-		pk.crv = crvOKP
-		pk.pub = ed25519.PublicKey(xBytesOKP)
+		pk.crv = crv
+		pk.pub = ed25519.PublicKey(xBytes)
 
 	default:
 		return nil, false
@@ -477,7 +550,7 @@ func parseJWK(m map[string]any, kid string) (*parsedKey, bool) {
 }
 
 // ---------------------------------------------------------------------------
-// Key lookup / freshness
+// Key freshness and lookup
 // ---------------------------------------------------------------------------
 
 func (km *KeyManager) isFresh() bool {
@@ -487,8 +560,8 @@ func (km *KeyManager) isFresh() bool {
 	return !last.IsZero() && time.Since(last) < keyMaxAge
 }
 
-// ensureFresh waits only for the very first fetch; later staleness is
-// answered immediately with 503 as required.
+// ensureFresh makes sure there is a recent good fetch. It never waits on a
+// stale set: after twenty seconds without a good fetch every check is 503.
 func (km *KeyManager) ensureFresh() bool {
 	km.mu.RLock()
 	last := km.lastGood
@@ -497,52 +570,78 @@ func (km *KeyManager) ensureFresh() bool {
 	if last.IsZero() {
 		km.fetchMu.Lock()
 		call := km.inFlight
-		km.fetchMu.Unlock()
-		if call != nil {
-			<-call.done
+		if call == nil && (km.lastAttempt.IsZero() || time.Since(km.lastAttempt) >= retryEvery) {
+			call = km.startFetchLocked()
 		}
+		km.fetchMu.Unlock()
+
+		if call != nil {
+			timer := time.NewTimer(initialWait)
+			select {
+			case <-call.done:
+			case <-timer.C:
+			}
+			timer.Stop()
+		}
+
 		km.mu.RLock()
 		last = km.lastGood
 		km.mu.RUnlock()
 	}
+
 	return !last.IsZero() && time.Since(last) < keyMaxAge
 }
 
-// getKey returns the usable key for kid. If the kid is absent it triggers a
-// coalesced, rate-limited fetch and waits for it.
+// getKey returns the usable key for kid. An unknown kid triggers a fetch and
+// waits for it. A fetch that was already running when the lookup began might
+// predate a very recent key addition, so in that one case one more fetch is
+// made. Unknown-kid fetches are rate limited to one per second overall.
 func (km *KeyManager) getKey(kid string) *parsedKey {
-	km.mu.RLock()
-	present := km.present[kid]
-	pk := km.usable[kid]
-	km.mu.RUnlock()
-	if present {
-		return pk
+	t0 := time.Now()
+	for i := 0; i < 2; i++ {
+		km.mu.RLock()
+		present := km.present[kid]
+		pk := km.usable[kid]
+		km.mu.RUnlock()
+		if present {
+			return pk
+		}
+		started := km.fetchUnknown()
+		if !started.Before(t0) {
+			break
+		}
 	}
-
-	km.triggerUnknownFetch()
-
 	km.mu.RLock()
-	pk = km.usable[kid]
+	pk := km.usable[kid]
 	km.mu.RUnlock()
 	return pk
 }
 
-func (km *KeyManager) triggerUnknownFetch() {
-	km.fetchMu.Lock()
-	if km.inFlight != nil {
-		call := km.inFlight
+// fetchUnknown waits for an in-flight fetch, or starts one as soon as the
+// one-per-second unknown-kid budget allows, and returns its start time.
+func (km *KeyManager) fetchUnknown() time.Time {
+	for {
+		km.fetchMu.Lock()
+		if call := km.inFlight; call != nil {
+			started := call.started
+			km.fetchMu.Unlock()
+			<-call.done
+			return started
+		}
+		now := time.Now()
+		if !km.lastUnknown.IsZero() {
+			if d := time.Second - now.Sub(km.lastUnknown); d > 0 {
+				km.fetchMu.Unlock()
+				time.Sleep(d)
+				continue
+			}
+		}
+		km.lastUnknown = now
+		call := km.startFetchLocked()
 		km.fetchMu.Unlock()
 		<-call.done
-		return
+		return call.started
 	}
-	if !km.lastUnknown.IsZero() && time.Since(km.lastUnknown) < time.Second {
-		km.fetchMu.Unlock()
-		return
-	}
-	km.lastUnknown = time.Now()
-	call := km.startFetchLocked()
-	km.fetchMu.Unlock()
-	<-call.done
 }
 
 // ---------------------------------------------------------------------------
@@ -634,30 +733,22 @@ func parseToken(token, issuer, audience string, now int64) (*parsedToken, bool) 
 		return nil, false
 	}
 
-	expV, ok := claims["exp"]
+	exp, ok := numVal(claims["exp"])
 	if !ok {
 		return nil, false
 	}
-	exp, ok := numVal(expV)
+	iat, ok := numVal(claims["iat"])
 	if !ok {
 		return nil, false
 	}
-	iatV, ok := claims["iat"]
-	if !ok {
-		return nil, false
-	}
-	iat, ok := numVal(iatV)
-	if !ok {
-		return nil, false
-	}
-	hasNbf := false
 	var nbf float64
-	if nbfV, has := claims["nbf"]; has {
-		hasNbf = true
-		nbf, ok = numVal(nbfV)
+	hasNbf := false
+	if v, has := claims["nbf"]; has {
+		nbf, ok = numVal(v)
 		if !ok {
 			return nil, false
 		}
+		hasNbf = true
 	}
 
 	nowF := float64(now)
@@ -765,8 +856,8 @@ func verifySignature(pk *parsedKey, alg, signingInput string, sig []byte) bool {
 		if !ok {
 			return false
 		}
-		rsaSum := sha256.Sum256([]byte(signingInput))
-		return rsa.VerifyPKCS1v15(rsaPub, crypto.SHA256, rsaSum[:], sig) == nil
+		sum := sha256.Sum256([]byte(signingInput))
+		return rsa.VerifyPKCS1v15(rsaPub, crypto.SHA256, sum[:], sig) == nil
 
 	case "ES256":
 		ecPub, ok := pk.pub.(*ecdsa.PublicKey)
@@ -782,8 +873,8 @@ func verifySignature(pk *parsedKey, alg, signingInput string, sig []byte) bool {
 		if r.Sign() <= 0 || s.Sign() <= 0 || r.Cmp(order) >= 0 || s.Cmp(order) >= 0 {
 			return false
 		}
-		ecSum := sha256.Sum256([]byte(signingInput))
-		return ecdsa.Verify(ecPub, ecSum[:], r, s)
+		sum := sha256.Sum256([]byte(signingInput))
+		return ecdsa.Verify(ecPub, sum[:], r, s)
 
 	case "EdDSA":
 		edPub, ok := pk.pub.(ed25519.PublicKey)
@@ -806,6 +897,10 @@ type checkRequest struct {
 	token  string
 	action string
 	camera string
+}
+
+type subResponse struct {
+	Sub string `json:"sub"`
 }
 
 func parseCheckRequest(body []byte) (*checkRequest, bool) {
@@ -874,65 +969,84 @@ type server struct {
 
 func (s *server) handle(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/check" {
-		writeJSON(w, http.StatusNotFound, emptyJS)
+		writeJSON(w, http.StatusNotFound, struct{}{})
 		return
 	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
-		writeJSON(w, http.StatusMethodNotAllowed, emptyJS)
+		writeJSON(w, http.StatusMethodNotAllowed, struct{}{})
 		return
 	}
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 	if err != nil || len(body) > maxBody {
-		writeJSON(w, http.StatusBadRequest, emptyJS)
+		writeJSON(w, http.StatusBadRequest, struct{}{})
 		return
 	}
 	req, ok := parseCheckRequest(body)
 	if !ok {
-		writeJSON(w, http.StatusBadRequest, emptyJS)
+		writeJSON(w, http.StatusBadRequest, struct{}{})
 		return
 	}
 
 	now, ok := readClock(s.clockFile)
 	if !ok {
-		writeJSON(w, http.StatusServiceUnavailable, emptyJS)
+		writeJSON(w, http.StatusServiceUnavailable, struct{}{})
 		return
 	}
 	if !s.km.ensureFresh() {
-		writeJSON(w, http.StatusServiceUnavailable, emptyJS)
+		writeJSON(w, http.StatusServiceUnavailable, struct{}{})
 		return
 	}
 
 	pt, ok := parseToken(req.token, s.issuer, s.audience, now)
 	if !ok {
-		writeJSON(w, http.StatusUnauthorized, emptyJS)
+		writeJSON(w, http.StatusUnauthorized, struct{}{})
 		return
 	}
 
 	pk := s.km.getKey(pt.kid)
 	if !s.km.isFresh() {
-		writeJSON(w, http.StatusServiceUnavailable, emptyJS)
+		writeJSON(w, http.StatusServiceUnavailable, struct{}{})
 		return
 	}
 	if pk == nil {
-		writeJSON(w, http.StatusUnauthorized, emptyJS)
+		writeJSON(w, http.StatusUnauthorized, struct{}{})
 		return
 	}
 	if pk.hasAlg && pk.alg != pt.alg {
-		writeJSON(w, http.StatusUnauthorized, emptyJS)
+		writeJSON(w, http.StatusUnauthorized, struct{}{})
 		return
 	}
 	if !verifySignature(pk, pt.alg, pt.signingInput, pt.sig) {
-		writeJSON(w, http.StatusUnauthorized, emptyJS)
+		writeJSON(w, http.StatusUnauthorized, struct{}{})
 		return
 	}
 	if !allowed(pt.grants, req.action, req.camera) {
-		writeJSON(w, http.StatusForbidden, emptyJS)
+		writeJSON(w, http.StatusForbidden, struct{}{})
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]string{"sub": pt.sub})
+	writeJSON(w, http.StatusOK, subResponse{Sub: pt.sub})
+}
+
+func listenAddr(port string) string {
+	p := strings.TrimSpace(port)
+	if p == "" {
+		return "127.0.0.1:8080"
+	}
+	if strings.HasPrefix(p, ":") {
+		return "127.0.0.1" + p
+	}
+	if !strings.Contains(p, ":") {
+		return "127.0.0.1:" + p
+	}
+	// A full address was supplied; pin localhost to IPv4 so a client using
+	// 127.0.0.1 reaches us even where localhost resolves to ::1 first.
+	if strings.HasPrefix(p, "localhost:") {
+		return "127.0.0.1:" + strings.TrimPrefix(p, "localhost:")
+	}
+	return p
 }
 
 func main() {
@@ -947,12 +1061,12 @@ func main() {
 	}
 
 	srv := &http.Server{
-		Addr:              "127.0.0.1:" + os.Getenv("PORT"),
+		Addr:              listenAddr(os.Getenv("PORT")),
 		Handler:           http.HandlerFunc(s.handle),
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      10 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	ln, err := net.Listen("tcp", srv.Addr)
