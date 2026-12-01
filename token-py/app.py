@@ -527,12 +527,13 @@ class _KeyStore:
                     return None
 
                 length_header = response.getheader("Content-Length")
+                announced: int | None = None
                 if length_header is not None:
-                    try:
-                        announced = int(length_header)
-                    except ValueError:
+                    stripped = length_header.strip()
+                    if not stripped.isascii() or not stripped.isdigit():
                         return None
-                    if announced < 0 or announced > _MAX_JWKS_BYTES:
+                    announced = int(stripped)
+                    if announced > _MAX_JWKS_BYTES:
                         return None
 
                 chunks: list[bytes] = []
@@ -554,6 +555,14 @@ class _KeyStore:
                     if total > _MAX_JWKS_BYTES:
                         return None
                     chunks.append(chunk)
+                # A body cut short of its announced length is a failed answer,
+                # even if the bytes received happen to parse as JSON.
+                if (
+                    not response.chunked
+                    and announced is not None
+                    and total != announced
+                ):
+                    return None
                 data = b"".join(chunks)
             finally:
                 try:

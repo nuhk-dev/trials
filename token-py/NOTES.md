@@ -2,7 +2,7 @@
 
 - Standard-library HTTP (thread per connection) plus pinned `cryptography`; nothing is written to disk.
 - The listener binds before the first JWKS fetch, so it accepts immediately even when keys are down.
-- JWKS fetch: 2 s deadline, no redirects, 256 KiB cap; any bad response keeps the last good set.
+- JWKS fetch: 2 s deadline, no redirects, 256 KiB cap; a body shorter than its Content-Length is a failed answer, and any bad response keeps the last good set.
 - Fetch loop: every 5 s after success, every 1 s after failure; unknown kids request an immediate fetch, coalesced and throttled to one per second.
 - Checks take a short lock only to copy a key snapshot; network I/O never holds it, so known kids never wait.
 - Every check is 503 when the clock is unreadable or the last good fetch is 20 s old or older.
