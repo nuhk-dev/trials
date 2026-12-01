@@ -212,9 +212,88 @@ fn lock_state(state: &Arc<Mutex<State>>) -> MutexGuard<'_, State> {
     }
 }
 
+// A temp name unique to this process and this save. A fixed name is unsafe if
+// a restarted instance overlaps a dying one: both would open the same inode
+// and interleave writes, producing a torn snapshot.
+fn temp_path(dir: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!("state.tmp.{}.{}", std::process::id(), n))
+}
+
+// On Darwin a plain fsync() only reaches the drive's write cache; a real
+// power cut needs F_FULLFSYNC (fcntl command 51). It is not available
+// everywhere, so failure is ignored -- the fsync above still happened.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn full_fsync(f: &std::fs::File) {
+    use std::os::unix::io::AsRawFd;
+    const F_FULLFSYNC: libc::c_int = 51;
+    unsafe {
+        libc::fcntl(f.as_raw_fd(), F_FULLFSYNC, 0);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn full_fsync(_f: &std::fs::File) {}
+
+// `fsync` and `rename` can be interrupted by a signal; retry rather than
+// reporting a storage failure for a change that is actually fine.
+fn sync_all_retry(f: &std::fs::File) -> std::io::Result<()> {
+    loop {
+        match f.sync_all() {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    full_fsync(f);
+    Ok(())
+}
+
+// Make the rename durable by flushing the directory that holds it. A
+// filesystem that cannot flush directories (EINVAL/ENOTSUP/ENOSYS) is not
+// reporting a storage failure, so that is treated as success; a real I/O
+// error is returned so the change is not answered 200 when it may be lost.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    let d = match std::fs::File::open(dir) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    loop {
+        match d.sync_all() {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(e.raw_os_error(), Some(c)
+                    if c == libc::EINVAL
+                        || c == libc::ENOTSUP
+                        || c == libc::EOPNOTSUPP
+                        || c == libc::ENOSYS) =>
+            {
+                return Ok(())
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    full_fsync(&d);
+    Ok(())
+}
+
+fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn write_state(dir: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
-    let tmp = dir.join("state.tmp");
+    let tmp = temp_path(dir);
     let final_path = dir.join("state");
     let result = (|| -> std::io::Result<()> {
         {
@@ -226,15 +305,12 @@ fn write_state(dir: &Path, data: &[u8]) -> std::io::Result<()> {
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(&tmp)?;
             f.write_all(data)?;
-            f.sync_all()?;
+            sync_all_retry(&f)?;
         }
-        std::fs::rename(&tmp, &final_path)?;
-        // Force the directory entry (the rename) to disk too. Best effort:
-        // some platforms reject fsync on a directory, and failing the change
-        // there would be worse than a weaker durability barrier.
-        if let Ok(d) = std::fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
+        rename_retry(&tmp, &final_path)?;
+        // Force the directory entry (the rename) to disk. Only then is the
+        // change durable, so a failure here must not be answered 200.
+        sync_dir(dir)?;
         Ok(())
     })();
     if result.is_err() {
@@ -245,8 +321,19 @@ fn write_state(dir: &Path, data: &[u8]) -> std::io::Result<()> {
 
 fn load_state(dir: &Path) -> (Option<Policy>, BTreeMap<String, Hold>, bool) {
     let _ = std::fs::create_dir_all(dir);
-    let tmp = dir.join("state.tmp");
-    let _ = std::fs::remove_file(&tmp);
+    // Remove scratch snapshots left by an interrupted save. They are not the
+    // records: the committed snapshot is always the atomically renamed
+    // `state`, so discarding these never loses an answered change.
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            if let Some(n) = name.to_str() {
+                if n.starts_with("state.tmp") {
+                    let _ = std::fs::remove_file(ent.path());
+                }
+            }
+        }
+    }
     let path = dir.join("state");
     // lstat, so a symlink here is treated as foreign/damaged rather than
     // followed to a record file outside the state directory.
@@ -1579,10 +1666,67 @@ fn route(
 // Entry point
 // ---------------------------------------------------------------------------
 
+// Bind 127.0.0.1:port with SO_REUSEADDR. After an abrupt death the accepted
+// connections from the old instance can linger in TIME_WAIT; without this the
+// bind fails for a minute, far beyond the 10 s restart budget.
+fn bind_listener(port: u16) -> std::io::Result<TcpListener> {
+    use std::os::unix::io::FromRawFd;
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let one: libc::c_int = 1;
+        let rc = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            &one as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        if rc != 0 {
+            let e = std::io::Error::last_os_error();
+            libc::close(fd);
+            return Err(e);
+        }
+        let mut sa: libc::sockaddr_in = std::mem::zeroed();
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            sa.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+        }
+        sa.sin_family = libc::AF_INET as libc::sa_family_t;
+        sa.sin_port = port.to_be();
+        sa.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+        let rc = libc::bind(
+            fd,
+            &sa as *const libc::sockaddr_in as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        );
+        if rc != 0 {
+            let e = std::io::Error::last_os_error();
+            libc::close(fd);
+            return Err(e);
+        }
+        if libc::listen(fd, 1024) != 0 {
+            let e = std::io::Error::last_os_error();
+            libc::close(fd);
+            return Err(e);
+        }
+        Ok(TcpListener::from_raw_fd(fd))
+    }
+}
+
 fn main() {
     let port: u16 = std::env::var("PORT")
         .ok()
-        .and_then(|v| v.parse().ok())
+        .and_then(|v| v.trim().parse().ok())
         .unwrap_or(8080);
     let video_dir = PathBuf::from(
         std::env::var("VIDEO_DIR").unwrap_or_else(|_| ".".to_string()),
@@ -1594,15 +1738,18 @@ fn main() {
         std::env::var("CLOCK_FILE").unwrap_or_else(|_| "clock".to_string()),
     );
 
-    let (policy, holds, damaged) = load_state(&state_dir);
-    let hold_index = HoldIndex::build(&holds);
-
-    let addr = format!("127.0.0.1:{}", port);
-    // If a previous instance is still releasing the port, keep trying for up
-    // to ~10s (the restart budget) instead of exiting immediately.
+    // Bind before touching the state disk. The kernel queues connections as
+    // soon as we listen, so a restart is reachable even while a large state
+    // file is being read. If a previous instance is still releasing the port,
+    // keep trying for up to ~10s (the restart budget) instead of exiting.
     let mut bind_attempts: u32 = 0;
     let listener = loop {
-        match TcpListener::bind(addr.as_str()) {
+        if let Ok(l) = bind_listener(port) {
+            break l;
+        }
+        // Fall back to the standard binder in case a raw-socket step is not
+        // supported here; both set up a blocking 127.0.0.1 listener.
+        match TcpListener::bind(("127.0.0.1", port)) {
             Ok(l) => break l,
             Err(_) if bind_attempts < 200 => {
                 bind_attempts += 1;
@@ -1611,6 +1758,9 @@ fn main() {
             Err(_) => return,
         }
     };
+
+    let (policy, holds, damaged) = load_state(&state_dir);
+    let hold_index = HoldIndex::build(&holds);
 
     // Build a first status before serving so early requests see real numbers.
     let free = free_bytes(&video_dir).unwrap_or(0);
