@@ -11,9 +11,10 @@ import { createHash } from 'node:crypto';
 type CameraRule = { min: number; max: number };
 type Policy = { reserve: number; cameras: Record<string, CameraRule> };
 type Hold = { id: string; camera: string; from: number; to: number };
-type Seg = { camera: string; start: number; end: number; name: string; size: number };
-type Snap = { segs: Seg[]; newestEnd: number; at: number };
+type Seg = { camera: string; start: number; end: number; name: string; size: number; gen: number };
+type HoldIndex = { froms: number[]; maxTo: number[] };
 type BodyResult = { ok: true; value: unknown } | { ok: false };
+type StoredState = { policy: Policy | null; holds: Hold[] };
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -35,8 +36,13 @@ const MAX_BODY = 1_000_000;
 const MAX_STATE_BYTES = 32 * 1024 * 1024;
 const TEN_MINUTES = 600_000;
 const TICK_MS = 100;
-const FAST_TTL_MS = 500;
-const FULL_TTL_MS = 500;
+// While the disk is short the list must be re-read often enough to start
+// correcting within half a second. When it is not short, a slower refresh is
+// plenty for the three-second age rule and keeps allocation churn down.
+const SCAN_SHORT_MS = 300;
+const SCAN_IDLE_MS = 800;
+const STATUS_SCAN_MS = 1500;
+const STATUS_SIZE_MS = 1500;
 const O_NOFOLLOW = (fs.constants as any).O_NOFOLLOW ?? 0;
 
 // ---------------------------------------------------------------------------
@@ -46,13 +52,20 @@ const O_NOFOLLOW = (fs.constants as any).O_NOFOLLOW ?? 0;
 let damaged = false;
 let policy: Policy | null = null;
 let holds: Map<string, Hold> = new Map();
-let holdByCamera: Map<string, Hold[]> = new Map();
+let holdIndex: Map<string, HoldIndex> = new Map();
 let policyVersion = 0;
 
-let fastSnap: Snap = { segs: [], newestEnd: Number.NEGATIVE_INFINITY, at: Number.NEGATIVE_INFINITY };
-let fullSnap: Snap = { segs: [], newestEnd: Number.NEGATIVE_INFINITY, at: Number.NEGATIVE_INFINITY };
-let fastScanPromise: Promise<void> | null = null;
-let fullScanPromise: Promise<void> | null = null;
+// One snapshot serves both space and age enforcement. Segment objects are
+// reused across scans so a steady tree of 60k files does not allocate 60k new
+// objects every pass.
+let segs: Seg[] = [];
+let byCamera: Map<string, Map<string, Seg>> = new Map();
+let segGen = 0;
+let segEpoch = 0;
+let scanAt = Number.NEGATIVE_INFINITY;
+let sizesAt = Number.NEGATIVE_INFINITY;
+let scanPromise: Promise<void> | null = null;
+let sizePromise: Promise<void> | null = null;
 
 let lastFree: number | null = null;
 let ticking = false;
@@ -72,6 +85,10 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 
 function lstatSafe(p: string): Promise<any> {
   return fsp.lstat(p).then((s) => s, () => null);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
 
 function parseSegName(name: string): { start: number; length: number } | null {
@@ -165,7 +182,11 @@ function parseHold(v: unknown): Hold | null {
 //   sha256(payload) (32) | trailer (8)
 //
 // Exact length + digest means a truncation, an appended byte, an emptied file
-// or any edited byte is detected.
+// or any edited byte is detected. A save writes a temporary file, fsyncs it,
+// makes its directory entry durable, renames it over the record, then fsyncs
+// the directory again before answering. A power cut can therefore leave
+// either the old record or the new one, never a torn record. A temporary left
+// by an unacknowledged save is ignored on the next start.
 // ---------------------------------------------------------------------------
 
 function stateFilePath(): string {
@@ -174,6 +195,32 @@ function stateFilePath(): string {
 
 function stateTempPath(): string {
   return path.join(STATE_DIR, 'state.tmp');
+}
+
+function fsyncDir(): void {
+  try {
+    const dfd = fs.openSync(STATE_DIR, 'r');
+    try {
+      fs.fsyncSync(dfd);
+    } finally {
+      fs.closeSync(dfd);
+    }
+  } catch {
+    // Best effort: some platforms refuse fsync on a directory.
+  }
+}
+
+function fsyncFile(p: string): void {
+  try {
+    const fd = fs.openSync(p, 'r');
+    try {
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    // Best effort.
+  }
 }
 
 function encodeState(p: Policy | null, hs: Hold[]): Buffer {
@@ -185,7 +232,7 @@ function encodeState(p: Policy | null, hs: Hold[]): Buffer {
   return Buffer.concat([header, payload, digest, TRAILER]);
 }
 
-function decodeState(buf: Buffer): { policy: Policy | null; holds: Hold[] } | null {
+function decodeState(buf: Buffer): StoredState | null {
   if (buf.length < FIXED) return null;
   if (!buf.subarray(0, 8).equals(MAGIC)) return null;
   if (!buf.subarray(buf.length - 8).equals(TRAILER)) return null;
@@ -232,6 +279,25 @@ function decodeState(buf: Buffer): { policy: Policy | null; holds: Hold[] } | nu
   return { policy: p, holds: out };
 }
 
+function readStateFile(p: string): { exists: boolean; state: StoredState | null } {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(p);
+  } catch (e) {
+    const code = (e as { code?: unknown }).code;
+    if (code === 'ENOENT') return { exists: false, state: null };
+    return { exists: true, state: null };
+  }
+  if (!st.isFile() || st.size > MAX_STATE_BYTES) return { exists: true, state: null };
+  let buf: Buffer;
+  try {
+    buf = fs.readFileSync(p);
+  } catch {
+    return { exists: true, state: null };
+  }
+  return { exists: true, state: decodeState(buf) };
+}
+
 function persistState(p: Policy | null, hs: Hold[]): boolean {
   if (STATE_DIR === '') return false;
   const tmp = stateTempPath();
@@ -248,17 +314,13 @@ function persistState(p: Policy | null, hs: Hold[]): boolean {
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = -1;
+    // Make the temporary file's directory entry durable before the rename.
+    // The rename then only has to change a name, and the directory fsync
+    // after it makes the committed record durable.
+    fsyncDir();
     fs.renameSync(tmp, dest);
-    try {
-      const dfd = fs.openSync(STATE_DIR, 'r');
-      try {
-        fs.fsyncSync(dfd);
-      } finally {
-        fs.closeSync(dfd);
-      }
-    } catch {
-      // Directory fsync is best effort; the rename itself already happened.
-    }
+    fsyncDir();
+    fsyncFile(dest);
     return true;
   } catch {
     if (fd >= 0) {
@@ -285,31 +347,26 @@ function loadState(): void {
 
   if (STATE_DIR === '') return;
 
+  // Only the committed record is authoritative. A temporary file is a save
+  // that was never acknowledged; it is ignored, so an interrupted change can
+  // never remove a hold or tighten a policy that was already answered 200.
   const dest = stateFilePath();
-  let buf: Buffer;
-  try {
-    const st = fs.lstatSync(dest);
-    if (!st.isFile() || st.size > MAX_STATE_BYTES) {
-      damaged = true;
-      return;
-    }
-    buf = fs.readFileSync(dest);
-  } catch (e) {
-    const code = (e as { code?: unknown }).code;
-    if (code === 'ENOENT') return; // first run: no policy, no holds
+  const destR = readStateFile(dest);
+
+  if (!destR.exists) {
+    // First run, or a first save that was interrupted before its rename.
+    return;
+  }
+  if (destR.state === null) {
+    // The committed record exists but cannot be read: delete nothing and
+    // leave it exactly as it is.
     damaged = true;
     return;
   }
 
-  const decoded = decodeState(buf);
-  if (decoded === null) {
-    damaged = true;
-    return;
-  }
-
-  policy = decoded.policy;
+  policy = destR.state.policy;
   holds = new Map();
-  for (const h of decoded.holds) holds.set(h.id, h);
+  for (const h of destR.state.holds) holds.set(h.id, h);
   rebuildHoldIndex();
 }
 
@@ -323,39 +380,54 @@ function sortHoldList(it: Iterable<Hold>): Hold[] {
   return arr;
 }
 
+// For each camera, holds sorted by `from` plus a prefix maximum of `to`.
+// A segment overlaps a hold when some hold has from < seg.end and
+// to > seg.start; the prefix maximum answers that with a binary search.
 function rebuildHoldIndex(): void {
-  const m = new Map<string, Hold[]>();
+  const groups = new Map<string, Hold[]>();
   for (const h of holds.values()) {
-    let arr = m.get(h.camera);
+    let arr = groups.get(h.camera);
     if (arr === undefined) {
       arr = [];
-      m.set(h.camera, arr);
+      groups.set(h.camera, arr);
     }
     arr.push(h);
   }
-  holdByCamera = m;
+
+  const idx = new Map<string, HoldIndex>();
+  for (const [camera, arr] of groups) {
+    arr.sort((a, b) => a.from - b.from);
+    const froms: number[] = new Array(arr.length);
+    const maxTo: number[] = new Array(arr.length);
+    let m = Number.NEGATIVE_INFINITY;
+    for (let i = 0; i < arr.length; i++) {
+      froms[i] = arr[i].from;
+      if (arr[i].to > m) m = arr[i].to;
+      maxTo[i] = m;
+    }
+    idx.set(camera, { froms, maxTo });
+  }
+  holdIndex = idx;
 }
 
 function isHeld(seg: Seg): boolean {
-  const arr = holdByCamera.get(seg.camera);
-  if (arr === undefined) return false;
-  for (const h of arr) {
-    if (seg.start < h.to && h.from < seg.end) return true;
+  const h = holdIndex.get(seg.camera);
+  if (h === undefined) return false;
+  const froms = h.froms;
+  let lo = 0;
+  let hi = froms.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (froms[mid] < seg.end) lo = mid + 1;
+    else hi = mid;
   }
-  return false;
+  if (lo === 0) return false;
+  return h.maxTo[lo - 1] > seg.start;
 }
 
 // ---------------------------------------------------------------------------
 // Video scanning
 // ---------------------------------------------------------------------------
-
-function makeSnap(segs: Seg[]): Snap {
-  let newest = Number.NEGATIVE_INFINITY;
-  for (const s of segs) {
-    if (s.end > newest) newest = s.end;
-  }
-  return { segs, newestEnd: newest, at: performance.now() };
-}
 
 function compareSegs(a: Seg, b: Seg): number {
   if (a.start !== b.start) return a.start - b.start;
@@ -364,144 +436,229 @@ function compareSegs(a: Seg, b: Seg): number {
   return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
 }
 
-async function fillSizes(segs: Seg[]): Promise<void> {
+async function mapLimit<T>(items: T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
   let next = 0;
+  const count = Math.min(limit, items.length);
   const workers: Promise<void>[] = [];
-  const count = Math.min(64, segs.length);
   for (let w = 0; w < count; w++) {
     workers.push(
       (async () => {
         while (true) {
           const i = next;
           next = next + 1;
-          if (i >= segs.length) return;
-          const s = segs[i];
-          const st = await lstatSafe(path.join(VIDEO_DIR, s.camera, s.name));
-          if (st !== null && st.isFile()) {
-            s.size = st.size;
-          } else {
-            s.size = -1;
-          }
+          if (i >= items.length) return;
+          await fn(items[i]);
         }
       })(),
     );
   }
   await Promise.all(workers);
-
-  let write = 0;
-  for (let i = 0; i < segs.length; i++) {
-    if (segs[i].size >= 0) {
-      segs[write] = segs[i];
-      write = write + 1;
-    }
-  }
-  segs.length = write;
 }
 
-async function scanSegments(withSizes: boolean): Promise<Seg[]> {
-  let root: any[];
+// Stream entries instead of materialising a Dirent array, so one camera with
+// tens of thousands of files does not spike memory.
+async function eachEntry(dirPath: string, cb: (e: any) => Promise<void>): Promise<void> {
+  let dir: any;
+  try {
+    dir = await fsp.opendir(dirPath);
+  } catch {
+    return;
+  }
+  try {
+    for await (const e of dir) {
+      await cb(e);
+    }
+  } catch {
+    // Stop reading this camera on error; its already-seen entries stay.
+  } finally {
+    try {
+      await dir.close();
+    } catch {
+      // already closed
+    }
+  }
+}
+
+function isDirEntry(d: any): boolean | null {
+  if (d.isDirectory()) return true;
+  if (
+    d.isSymbolicLink() ||
+    d.isFile() ||
+    d.isFIFO() ||
+    d.isSocket() ||
+    d.isBlockDevice() ||
+    d.isCharacterDevice()
+  ) {
+    return false;
+  }
+  return null; // unknown type: decide with lstat
+}
+
+function isFileEntry(e: any): boolean | null {
+  if (e.isFile()) return true;
+  if (
+    e.isSymbolicLink() ||
+    e.isDirectory() ||
+    e.isFIFO() ||
+    e.isSocket() ||
+    e.isBlockDevice() ||
+    e.isCharacterDevice()
+  ) {
+    return false;
+  }
+  return null; // unknown type: decide with lstat
+}
+
+async function scanOnce(): Promise<void> {
+  const gen = segGen + 1;
+  const oldSegs = segs;
+  segGen = gen;
+
+  const out: Seg[] = [];
+  const seenCameras = new Set<string>();
+  let created = 0;
+
+  let root: any[] | null = null;
   try {
     root = await fsp.readdir(VIDEO_DIR, { withFileTypes: true });
   } catch {
-    return [];
+    root = null;
   }
 
-  const segs: Seg[] = [];
+  if (root === null) {
+    // The video tree cannot be read; report nothing rather than acting on
+    // stale paths.
+    segs = [];
+    byCamera = new Map();
+    scanAt = performance.now();
+    return;
+  }
+
+  const cameras: { name: string; entry: any }[] = [];
   for (const d of root) {
-    const camera = d.name;
-    if (!CAMERA_RE.test(camera)) continue;
-    // Skip things we know are not directories; for an unknown Dirent type the
-    // lstat below decides. Symlinks are never followed.
-    if (
-      d.isSymbolicLink() ||
-      d.isFile() ||
-      d.isFIFO() ||
-      d.isSocket() ||
-      d.isBlockDevice() ||
-      d.isCharacterDevice()
-    ) {
-      continue;
-    }
-
-    const dirPath = path.join(VIDEO_DIR, camera);
-    const dst = await lstatSafe(dirPath);
-    if (dst === null || !dst.isDirectory()) continue;
-
-    let entries: any[];
-    try {
-      entries = await fsp.readdir(dirPath, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-
-    for (const e of entries) {
-      const parsed = parseSegName(e.name);
-      if (parsed === null) continue;
-      if (!e.isFile()) {
-        if (
-          e.isSymbolicLink() ||
-          e.isDirectory() ||
-          e.isFIFO() ||
-          e.isSocket() ||
-          e.isBlockDevice() ||
-          e.isCharacterDevice()
-        ) {
-          continue;
-        }
-        const est = await lstatSafe(path.join(dirPath, e.name));
-        if (est === null || !est.isFile()) continue;
-      }
-      segs.push({
-        camera,
-        start: parsed.start,
-        end: parsed.start + parsed.length,
-        name: e.name,
-        size: withSizes ? -1 : 0,
-      });
-    }
+    const name = d.name;
+    if (!CAMERA_RE.test(name)) continue;
+    cameras.push({ name, entry: d });
   }
 
-  if (withSizes) await fillSizes(segs);
-  segs.sort(compareSegs);
-  return segs;
-}
-
-function refreshFast(): Promise<void> {
-  if (fastScanPromise !== null) return fastScanPromise;
-  const p = (async () => {
-    try {
-      fastSnap = makeSnap(await scanSegments(false));
-    } catch {
-      // keep the previous snapshot
+  await mapLimit(cameras, 16, async (c) => {
+    let isDir = isDirEntry(c.entry);
+    if (isDir === null) {
+      const st = await lstatSafe(path.join(VIDEO_DIR, c.name));
+      isDir = st !== null && st.isDirectory();
     }
-  })();
-  fastScanPromise = p.finally(() => {
-    fastScanPromise = null;
-  });
-  return fastScanPromise;
-}
+    if (!isDir) return;
 
-function refreshFull(): Promise<void> {
-  if (fullScanPromise !== null) return fullScanPromise;
-  const p = (async () => {
-    try {
-      fullSnap = makeSnap(await scanSegments(true));
-    } catch {
-      // keep the previous snapshot
+    seenCameras.add(c.name);
+    let map = byCamera.get(c.name);
+    if (map === undefined) {
+      map = new Map<string, Seg>();
+      byCamera.set(c.name, map);
     }
-  })();
-  fullScanPromise = p.finally(() => {
-    fullScanPromise = null;
+    const camMap = map;
+
+    await eachEntry(path.join(VIDEO_DIR, c.name), async (e) => {
+      const parsed = parseSegName(e.name);
+      if (parsed === null) return;
+
+      let isFile = isFileEntry(e);
+      if (isFile === null) {
+        const st = await lstatSafe(path.join(VIDEO_DIR, c.name, e.name));
+        isFile = st !== null && st.isFile();
+      }
+      if (!isFile) return;
+
+      const end = parsed.start + parsed.length;
+      let s = camMap.get(e.name);
+      if (s !== undefined && s.start === parsed.start && s.end === end) {
+        s.gen = gen;
+      } else {
+        s = { camera: c.name, start: parsed.start, end, name: e.name, size: -1, gen };
+        camMap.set(e.name, s);
+        created = created + 1;
+      }
+      out.push(s);
+    });
   });
-  return fullScanPromise;
+
+  // Drop segments that are no longer present (and their camera maps). Only
+  // remove the map entry if it still points at the stale object, so a segment
+  // that reappeared under the same name is not thrown away.
+  for (const s of oldSegs) {
+    if (s.gen !== gen) {
+      const m = byCamera.get(s.camera);
+      if (m !== undefined && m.get(s.name) === s) m.delete(s.name);
+    }
+  }
+  for (const cam of byCamera.keys()) {
+    if (!seenCameras.has(cam)) byCamera.delete(cam);
+  }
+
+  out.sort(compareSegs);
+  segs = out;
+  if (created > 0) {
+    segEpoch = segEpoch + 1;
+    sizesAt = Number.NEGATIVE_INFINITY;
+  }
+  scanAt = performance.now();
 }
 
-async function refreshFastIfStale(ms: number): Promise<void> {
-  if (performance.now() - fastSnap.at > ms) await refreshFast();
+async function ensureScan(maxAge: number): Promise<void> {
+  if (performance.now() - scanAt <= maxAge) return;
+  if (scanPromise !== null) {
+    await scanPromise;
+    return;
+  }
+  scanPromise = scanOnce()
+    .catch(() => {
+      // Keep the previous snapshot; retry on the next pass.
+    })
+    .finally(() => {
+      scanPromise = null;
+    });
+  await scanPromise;
 }
 
-async function refreshFullIfStale(ms: number): Promise<void> {
-  if (performance.now() - fullSnap.at > ms) await refreshFull();
+async function updateSizes(): Promise<void> {
+  const list = segs;
+  const epoch = segEpoch;
+  let next = 0;
+  const count = Math.min(64, list.length);
+  const workers: Promise<void>[] = [];
+  for (let w = 0; w < count; w++) {
+    workers.push(
+      (async () => {
+        while (true) {
+          const i = next;
+          next = next + 1;
+          if (i >= list.length) return;
+          const s = list[i];
+          const st = await lstatSafe(path.join(VIDEO_DIR, s.camera, s.name));
+          s.size = st !== null && st.isFile() ? st.size : 0;
+        }
+      })(),
+    );
+  }
+  await Promise.all(workers);
+  // A scan that added segments during this pass invalidated the sizes we
+  // just collected; leave sizesAt stale so they are refreshed again.
+  if (segEpoch === epoch) sizesAt = performance.now();
+}
+
+async function ensureSizes(maxAge: number): Promise<void> {
+  if (performance.now() - sizesAt <= maxAge) return;
+  if (sizePromise !== null) {
+    await sizePromise;
+    return;
+  }
+  sizePromise = updateSizes()
+    .catch(() => {
+      // keep whatever sizes are known
+    })
+    .finally(() => {
+      sizePromise = null;
+    });
+  await sizePromise;
 }
 
 // ---------------------------------------------------------------------------
@@ -576,8 +733,8 @@ async function settleDeletes(): Promise<void> {
 
 async function runLimited<T>(items: T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
   let next = 0;
-  const workers: Promise<void>[] = [];
   const count = Math.min(limit, items.length);
+  const workers: Promise<void>[] = [];
   for (let w = 0; w < count; w++) {
     workers.push(
       (async () => {
@@ -593,14 +750,15 @@ async function runLimited<T>(items: T[], limit: number, fn: (item: T) => Promise
   await Promise.all(workers);
 }
 
-async function runAge(p: Policy, snap: Snap, effNow: number): Promise<void> {
+async function runAge(p: Policy, snap: Seg[], effNow: number): Promise<void> {
   const version = policyVersion;
   const expired: Seg[] = [];
-  for (const seg of snap.segs) {
+  for (const seg of snap) {
     if (isHeld(seg)) continue;
     const r = ruleFor(p, seg.camera);
     if (effNow - seg.end > r.max * 1000) expired.push(seg);
   }
+  if (expired.length === 0) return;
 
   await runLimited(expired, 8, async (seg) => {
     if (policyVersion !== version || damaged) return;
@@ -624,26 +782,22 @@ async function runSpace(
   let free = initialFree;
   if (free >= p.reserve) return;
 
-  const first: Seg[] = [];
-  const rest: Seg[] = [];
-  for (const seg of fastSnap.segs) {
-    let eligible = false;
-    if (clockValid && effNow !== null) {
-      const r = ruleFor(p, seg.camera);
-      eligible = effNow - seg.end > r.min * 1000;
-    }
-    if (eligible) first.push(seg);
-    else rest.push(seg);
-  }
-
-  const lists: Seg[][] = [first, rest];
-  for (const list of lists) {
-    for (const seg of list) {
+  const snap = segs;
+  // Phase 0: segments that ended more than their camera's min ago, oldest
+  // first. Phase 1: everything left, also oldest first.
+  for (let phase = 0; phase < 2; phase++) {
+    for (const seg of snap) {
       if (policyVersion !== version || damaged) return;
       const cp = policy;
       if (cp === null) return;
       if (free >= cp.reserve) return;
       if (isHeld(seg)) continue;
+
+      if (phase === 0) {
+        if (!clockValid || effNow === null) continue;
+        const r = ruleFor(cp, seg.camera);
+        if (!(effNow - seg.end > r.min * 1000)) continue;
+      }
 
       const ok = await deleteOne(seg, () => {
         if (policyVersion !== version || damaged) return false;
@@ -670,39 +824,40 @@ async function tick(): Promise<void> {
   try {
     if (damaged || policy === null) return;
 
+    const free0 = await getFree();
+    let short = false;
+    if (free0 !== null && policy !== null) short = free0 < policy.reserve;
+
     // Space first: start correcting within the half-second budget even if a
     // directory scan happens to be slow.
-    if (fastSnap.at === Number.NEGATIVE_INFINITY) await refreshFast();
+    await ensureScan(short ? SCAN_SHORT_MS : SCAN_IDLE_MS);
     if (damaged || policy === null) return;
 
-    const free0 = await getFree();
-    const p0 = policy;
-    if (free0 !== null && free0 < p0.reserve) {
-      const clock0 = readClock();
-      let eff0: number | null = null;
-      if (clock0 !== null && fastSnap.segs.length > 0) {
-        const cap0 = fastSnap.newestEnd + TEN_MINUTES;
-        eff0 = clock0 < cap0 ? clock0 : cap0;
-      }
-      await runSpace(p0, clock0 !== null && eff0 !== null, eff0, free0);
-    }
-
-    if (damaged || policy === null) return;
-    await refreshFastIfStale(FAST_TTL_MS);
-
-    if (damaged || policy === null) return;
     const p = policy;
-    const snap = fastSnap;
+    const snap = segs;
     const clock = readClock();
 
     let effNow: number | null = null;
-    if (clock !== null && snap.segs.length > 0) {
-      const cap = snap.newestEnd + TEN_MINUTES;
+    if (clock !== null && snap.length > 0) {
+      let newest = Number.NEGATIVE_INFINITY;
+      for (const s of snap) {
+        if (s.end > newest) newest = s.end;
+      }
+      const cap = newest + TEN_MINUTES;
       effNow = clock < cap ? clock : cap;
     }
 
+    if (short) {
+      const f = await getFree();
+      if (f !== null && f < p.reserve) {
+        await runSpace(p, clock !== null && effNow !== null, effNow, f);
+      }
+    }
+
+    if (damaged || policy === null) return;
     if (clock !== null && effNow !== null) {
-      await runAge(p, snap, effNow);
+      const pAge = policy;
+      if (pAge !== null) await runAge(pAge, snap, effNow);
     }
   } catch {
     // One bad tick must not stop enforcement.
@@ -718,7 +873,7 @@ async function loop(): Promise<void> {
     } catch {
       // ignore
     }
-    await new Promise<void>((resolve) => setTimeout(resolve, TICK_MS));
+    await sleep(TICK_MS);
   }
 }
 
@@ -726,15 +881,24 @@ async function loop(): Promise<void> {
 // Status
 // ---------------------------------------------------------------------------
 
-async function buildStatus(): Promise<{ state: string; free: number; segments: number; bytes: number; held: number }> {
-  await refreshFullIfStale(FULL_TTL_MS);
-  const snap = fullSnap;
+async function buildStatus(): Promise<{
+  state: string;
+  free: number;
+  segments: number;
+  bytes: number;
+  held: number;
+}> {
+  await ensureScan(STATUS_SCAN_MS);
+  await ensureSizes(STATUS_SIZE_MS);
+  const snap = segs;
 
   let bytes = 0;
-  for (const s of snap.segs) bytes = bytes + s.size;
+  for (const s of snap) {
+    if (s.size > 0) bytes = bytes + s.size;
+  }
 
   let held = 0;
-  for (const s of snap.segs) {
+  for (const s of snap) {
     if (isHeld(s)) held = held + 1;
   }
 
@@ -742,11 +906,12 @@ async function buildStatus(): Promise<{ state: string; free: number; segments: n
   const free = fresh === null ? (lastFree === null ? 0 : lastFree) : fresh;
 
   let state = 'stopped';
-  if (!damaged && policy !== null) {
-    state = free < policy.reserve ? 'short' : 'ok';
+  const p = policy;
+  if (!damaged && p !== null) {
+    state = free < p.reserve ? 'short' : 'ok';
   }
 
-  return { state, free, segments: snap.segs.length, bytes, held };
+  return { state, free, segments: snap.length, bytes, held };
 }
 
 // ---------------------------------------------------------------------------
@@ -948,6 +1113,33 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
 // Startup
 // ---------------------------------------------------------------------------
 
+// The port may still be held briefly by the process that was just killed;
+// retry for a while so a restart always ends up listening.
+async function listen(server: http.Server, port: number): Promise<void> {
+  const deadline = performance.now() + 9000;
+  while (true) {
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (err: Error) => {
+          server.off('listening', onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          server.off('error', onError);
+          resolve();
+        };
+        server.once('error', onError);
+        server.once('listening', onListening);
+        server.listen(port, '127.0.0.1');
+      });
+      return;
+    } catch (e) {
+      if (performance.now() >= deadline) throw e;
+      await sleep(50);
+    }
+  }
+}
+
 async function main(): Promise<void> {
   if (STATE_DIR !== '') {
     try {
@@ -993,10 +1185,7 @@ async function main(): Promise<void> {
     }
   });
 
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(PORT, '127.0.0.1', () => resolve());
-  });
+  await listen(server, PORT);
 
   void loop();
 }
