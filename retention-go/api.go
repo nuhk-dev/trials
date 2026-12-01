@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 const maxBody = 4 << 20
@@ -65,52 +68,16 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-type cameraRuleRequest struct {
-	Min *int64 `json:"min"`
-	Max *int64 `json:"max"`
-}
-
-type policyRequest struct {
-	Reserve *int64                       `json:"reserve"`
-	Cameras map[string]cameraRuleRequest `json:"cameras"`
-}
-
-type holdRequest struct {
-	ID     *string `json:"id"`
-	Camera *string `json:"camera"`
-	From   *int64  `json:"from"`
-	To     *int64  `json:"to"`
-}
-
 func (s *Service) handlePolicy(w http.ResponseWriter, r *http.Request) {
-	var req policyRequest
-	if !readJSON(r, &req) {
+	body, ok := readBody(r)
+	if !ok {
 		badRequest(w)
 		return
 	}
-	if req.Reserve == nil || req.Cameras == nil || *req.Reserve < 0 {
+	pol, ok := parsePolicyRequest(body)
+	if !ok {
 		badRequest(w)
 		return
-	}
-	cams := req.Cameras
-	if _, ok := cams["*"]; !ok {
-		badRequest(w)
-		return
-	}
-	pol := &Policy{
-		Reserve: *req.Reserve,
-		Cameras: make(map[string]CameraRule, len(cams)),
-	}
-	for name, cr := range cams {
-		if name != "*" && !cameraRe.MatchString(name) {
-			badRequest(w)
-			return
-		}
-		if cr.Min == nil || cr.Max == nil || *cr.Min < 0 || *cr.Max < *cr.Min {
-			badRequest(w)
-			return
-		}
-		pol.Cameras[name] = CameraRule{Min: *cr.Min, Max: *cr.Max}
 	}
 
 	s.mu.Lock()
@@ -131,25 +98,16 @@ func (s *Service) handlePolicy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handlePutHold(w http.ResponseWriter, r *http.Request) {
-	var req holdRequest
-	if !readJSON(r, &req) {
+	body, ok := readBody(r)
+	if !ok {
 		badRequest(w)
 		return
 	}
-	if req.ID == nil || req.Camera == nil || req.From == nil || req.To == nil {
+	h, ok := parseHoldRequest(body)
+	if !ok {
 		badRequest(w)
 		return
 	}
-	id, camera, from, to := *req.ID, *req.Camera, *req.From, *req.To
-	if !idRe.MatchString(id) {
-		badRequest(w)
-		return
-	}
-	if from < 0 || to < 0 || from >= to {
-		badRequest(w)
-		return
-	}
-	h := Hold{ID: id, Camera: camera, From: from, To: to}
 
 	s.mu.Lock()
 	if s.damaged {
@@ -157,9 +115,9 @@ func (s *Service) handlePutHold(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, struct{}{})
 		return
 	}
-	if old, exists := s.holds[id]; exists {
+	if old, exists := s.holds[h.ID]; exists {
 		s.mu.Unlock()
-		if old == h {
+		if old == *h {
 			writeJSON(w, http.StatusOK, struct{}{})
 		} else {
 			writeJSON(w, http.StatusConflict, struct{}{})
@@ -170,7 +128,7 @@ func (s *Service) handlePutHold(w http.ResponseWriter, r *http.Request) {
 	for k, v := range s.holds {
 		next[k] = v
 	}
-	next[id] = h
+	next[h.ID] = *h
 	if err := s.persistHolds(next); err != nil {
 		s.mu.Unlock()
 		writeStoreError(w, err)
@@ -249,12 +207,229 @@ func (s *Service) handleStatus(w http.ResponseWriter) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func readJSON(r *http.Request, v any) bool {
+// readBody reads a bounded request body and insists on a single, valid,
+// well-formed UTF-8 JSON value. Duplicate object keys are rejected by
+// strictJSON, so the typed decode below cannot silently pick a winner.
+func readBody(r *http.Request) ([]byte, bool) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 	if err != nil || len(body) == 0 || len(body) > maxBody {
+		return nil, false
+	}
+	if !utf8.Valid(body) || !strictJSON(body) {
+		return nil, false
+	}
+	return body, true
+}
+
+// strictJSON walks the whole document once, rejecting duplicate object keys,
+// stray tokens and trailing data. Types and value ranges are checked later.
+func strictJSON(data []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := walkJSON(dec); err != nil {
 		return false
 	}
-	return json.Unmarshal(body, v) == nil
+	if _, err := dec.Token(); err != io.EOF {
+		return false
+	}
+	return true
+}
+
+func walkJSON(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	d, isDelim := tok.(json.Delim)
+	if !isDelim {
+		switch tok.(type) {
+		case string, json.Number, float64, bool, nil:
+			return nil
+		default:
+			return errors.New("unexpected token")
+		}
+	}
+	switch d {
+	case '{':
+		seen := make(map[string]struct{})
+		for dec.More() {
+			kt, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := kt.(string)
+			if !ok {
+				return errors.New("object key is not a string")
+			}
+			if _, dup := seen[key]; dup {
+				return errors.New("duplicate object key")
+			}
+			seen[key] = struct{}{}
+			if err := walkJSON(dec); err != nil {
+				return err
+			}
+		}
+		end, err := dec.Token()
+		if err != nil || end != json.Delim('}') {
+			return errors.New("unterminated object")
+		}
+		return nil
+	case '[':
+		for dec.More() {
+			if err := walkJSON(dec); err != nil {
+				return err
+			}
+		}
+		end, err := dec.Token()
+		if err != nil || end != json.Delim(']') {
+			return errors.New("unterminated array")
+		}
+		return nil
+	default:
+		return errors.New("unexpected delimiter")
+	}
+}
+
+func decodeObject(raw []byte) (map[string]json.RawMessage, bool) {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
+		return nil, false
+	}
+	return m, true
+}
+
+// onlyKeys enforces the exact, case-sensitive schema: no unknown fields and
+// no case-insensitive aliases.
+func onlyKeys(m map[string]json.RawMessage, allowed ...string) bool {
+	for k := range m {
+		found := false
+		for _, a := range allowed {
+			if k == a {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func decodeString(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 {
+		return "", false
+	}
+	var v *string
+	if err := json.Unmarshal(raw, &v); err != nil || v == nil {
+		return "", false
+	}
+	return *v, true
+}
+
+func decodeInt(raw json.RawMessage) (int64, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	var v *int64
+	if err := json.Unmarshal(raw, &v); err != nil || v == nil {
+		return 0, false
+	}
+	return *v, true
+}
+
+func parsePolicyRequest(body []byte) (*Policy, bool) {
+	top, ok := decodeObject(body)
+	if !ok || !onlyKeys(top, "reserve", "cameras") {
+		return nil, false
+	}
+	rawReserve, ok := top["reserve"]
+	if !ok {
+		return nil, false
+	}
+	reserve, ok := decodeInt(rawReserve)
+	if !ok || reserve < 0 {
+		return nil, false
+	}
+	rawCams, ok := top["cameras"]
+	if !ok {
+		return nil, false
+	}
+	cams, ok := decodeObject(rawCams)
+	if !ok {
+		return nil, false
+	}
+	if _, ok := cams["*"]; !ok {
+		return nil, false
+	}
+	pol := &Policy{Reserve: reserve, Cameras: make(map[string]CameraRule, len(cams))}
+	for name, raw := range cams {
+		if name != "*" && !cameraRe.MatchString(name) {
+			return nil, false
+		}
+		rule, ok := decodeObject(raw)
+		if !ok || !onlyKeys(rule, "min", "max") {
+			return nil, false
+		}
+		rawMin, ok := rule["min"]
+		if !ok {
+			return nil, false
+		}
+		rawMax, ok := rule["max"]
+		if !ok {
+			return nil, false
+		}
+		min, ok := decodeInt(rawMin)
+		if !ok || min < 0 {
+			return nil, false
+		}
+		max, ok := decodeInt(rawMax)
+		if !ok || max < min {
+			return nil, false
+		}
+		pol.Cameras[name] = CameraRule{Min: min, Max: max}
+	}
+	return pol, true
+}
+
+func parseHoldRequest(body []byte) (*Hold, bool) {
+	top, ok := decodeObject(body)
+	if !ok || !onlyKeys(top, "id", "camera", "from", "to") {
+		return nil, false
+	}
+	rawID, ok := top["id"]
+	if !ok {
+		return nil, false
+	}
+	id, ok := decodeString(rawID)
+	if !ok || !idRe.MatchString(id) {
+		return nil, false
+	}
+	rawCamera, ok := top["camera"]
+	if !ok {
+		return nil, false
+	}
+	camera, ok := decodeString(rawCamera)
+	if !ok || !cameraRe.MatchString(camera) {
+		return nil, false
+	}
+	rawFrom, ok := top["from"]
+	if !ok {
+		return nil, false
+	}
+	from, ok := decodeInt(rawFrom)
+	if !ok || from < 0 {
+		return nil, false
+	}
+	rawTo, ok := top["to"]
+	if !ok {
+		return nil, false
+	}
+	to, ok := decodeInt(rawTo)
+	if !ok || to < 0 || from >= to {
+		return nil, false
+	}
+	return &Hold{ID: id, Camera: camera, From: from, To: to}, true
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

@@ -1,5 +1,6 @@
 # Retention — how it stays correct
 
+- Requests are parsed strictly: valid UTF-8, one JSON value, no duplicate or unknown keys, exact case, exact types and ranges; anything else is 400 before any state is touched.
 - Policy and holds live in two checksummed records (magic, exact length, SHA-256); any changed byte, truncation or empty file marks state damaged, so nothing is deleted and changes return 503 without touching the records.
 - Each change is written to a temp file, fsynced, renamed and the directory fsynced before 200; ENOSPC/EDQUOT returns 507 and leaves memory unchanged, and a later attempt retries.
 - Holds are copy-on-write maps. Deletion re-checks the live hold set and file type under the same mutex that a hold PUT holds through its fsync, so a segment existing when a hold is answered 200 cannot be removed afterwards.

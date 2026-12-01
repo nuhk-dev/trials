@@ -152,6 +152,9 @@ func parseHoldsPayload(p []byte) (map[string]Hold, bool) {
 		if !idRe.MatchString(h.ID) {
 			return nil, false
 		}
+		if !cameraRe.MatchString(h.Camera) {
+			return nil, false
+		}
 		if h.From < 0 || h.To <= h.From {
 			return nil, false
 		}
