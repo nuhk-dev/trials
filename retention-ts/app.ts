@@ -308,7 +308,12 @@ function loadState(): void {
     return;
   }
 
-  const parsed = decodeState(buf);
+  let parsed: { policy: Policy | null; holds: Hold[] } | null;
+  try {
+    parsed = decodeState(buf);
+  } catch {
+    parsed = null;
+  }
   if (parsed === null) {
     policy = null;
     holds = new Map();
@@ -615,7 +620,6 @@ async function deleteAged(
   if (!eff.valid) return;
 
   let lastYield = performance.now();
-  let n = 0;
   const snapshot = Array.from(segments.values());
 
   for (const s of snapshot) {
@@ -629,16 +633,10 @@ async function deleteAged(
       if (r !== 'failed') segments.delete(s.key);
     }
 
-    n++;
-    if ((n & 63) === 0) {
-      if (performance.now() - lastYield > 15) {
-        await yieldNow();
-        lastYield = performance.now();
-        if (policy !== p || damaged) return;
-      }
-      // Space takes priority: let the next sweep start freeing space first.
-      const f = diskFree();
-      if (f !== null && f < p.reserve) return;
+    if (performance.now() - lastYield > 15) {
+      await yieldNow();
+      lastYield = performance.now();
+      if (policy !== p || damaged) return;
     }
   }
 }
