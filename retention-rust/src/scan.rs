@@ -129,6 +129,12 @@ pub fn free_bytes(video_dir: &Path) -> Option<u64> {
 }
 
 pub fn read_clock(clock_file: &Path) -> Option<u128> {
+    // Only read a regular file: reading a FIFO or device could block the
+    // worker. A missing or unusual clock file means "unreadable".
+    let md = fs::metadata(clock_file).ok()?;
+    if !md.file_type().is_file() {
+        return None;
+    }
     let s = fs::read_to_string(clock_file).ok()?;
     let t = s.trim();
     if t.is_empty() || !t.bytes().all(|c| c.is_ascii_digit()) {
