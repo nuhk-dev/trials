@@ -310,6 +310,20 @@ function sendJson(res: any, status: number, value: unknown): void {
   }
 }
 
+function sendJsonClose(res: any, status: number, value: unknown): void {
+  const body = Buffer.from(JSON.stringify(value), 'utf8');
+  try {
+    res.writeHead(status, {
+      'Content-Type': 'application/json',
+      'Content-Length': String(body.length),
+      Connection: 'close',
+    });
+    res.end(body);
+  } catch (e) {
+    // response already gone
+  }
+}
+
 function readBody(req: any, cb: (body: Buffer, tooLarge: boolean) => void): void {
   let done = false;
   let tooLarge = false;
@@ -472,12 +486,14 @@ const server = http.createServer(
     }
 
     if (pathname === '/ws') {
+      // A plain request that never attempted an upgrade is a wrong method if
+      // it is not GET; anything else here is simply not a valid upgrade.
       if (req.method !== 'GET') {
         res.setHeader('Allow', 'GET');
-        sendJson(res, 405, { error: 'method not allowed' });
+        sendJsonClose(res, 405, { error: 'method not allowed' });
         return;
       }
-      sendJson(res, 400, { error: 'websocket upgrade required' });
+      sendJsonClose(res, 400, { error: 'websocket upgrade required' });
       return;
     }
 
@@ -537,6 +553,44 @@ function rawResponse(socket: any, status: number, reason: string): void {
   }
 }
 
+// Validate an RFC 6455 opening handshake. `ws` accepts a few things RFC 6455
+// does not (HTTP/1.0, Sec-WebSocket-Version 8), and Node's request path turns
+// a non-GET into 405, so check everything ourselves and answer 400 otherwise.
+function invalidUpgrade(req: any): { status: number; reason: string } | null {
+  const bad = { status: 400, reason: 'Bad Request' };
+
+  if (req.method !== 'GET') return bad;
+
+  const major =
+    typeof req.httpVersionMajor === 'number' ? req.httpVersionMajor : 1;
+  const minor =
+    typeof req.httpVersionMinor === 'number' ? req.httpVersionMinor : 1;
+  if (major < 1 || (major === 1 && minor < 1)) return bad;
+
+  const upgrade = String(req.headers.upgrade ?? '').trim().toLowerCase();
+  if (upgrade !== 'websocket') return bad;
+
+  const connection = String(req.headers.connection ?? '').toLowerCase();
+  let hasUpgradeToken = false;
+  for (const token of connection.split(',')) {
+    if (token.trim() === 'upgrade') {
+      hasUpgradeToken = true;
+      break;
+    }
+  }
+  if (!hasUpgradeToken) return bad;
+
+  const version = String(req.headers['sec-websocket-version'] ?? '').trim();
+  if (version !== '13') return bad;
+
+  const key = req.headers['sec-websocket-key'];
+  if (typeof key !== 'string' || !/^[+/0-9A-Za-z]{22}==$/.test(key.trim())) {
+    return bad;
+  }
+
+  return null;
+}
+
 const wss = new WebSocketServer({
   noServer: true,
   maxPayload: MAX_PAYLOAD,
@@ -581,15 +635,9 @@ server.on('upgrade', (req: any, socket: any, head: Buffer) => {
     return;
   }
 
-  if (req.method !== 'GET') {
-    rawResponse(socket, 405, 'Method Not Allowed');
-    return;
-  }
-
-  const upgradeHeader = String(req.headers.upgrade ?? '').toLowerCase();
-  const connectionHeader = String(req.headers.connection ?? '').toLowerCase();
-  if (upgradeHeader !== 'websocket' || connectionHeader.indexOf('upgrade') === -1) {
-    rawResponse(socket, 400, 'Bad Request');
+  const bad = invalidUpgrade(req);
+  if (bad !== null) {
+    rawResponse(socket, bad.status, bad.reason);
     return;
   }
 
@@ -604,6 +652,11 @@ server.on('upgrade', (req: any, socket: any, head: Buffer) => {
       // already gone
     }
   }
+});
+
+// CONNECT is never a valid WebSocket upgrade either.
+server.on('connect', (req: any, socket: any) => {
+  rawResponse(socket, 400, 'Bad Request');
 });
 
 wss.on('connection', (ws: any, req: any) => {
