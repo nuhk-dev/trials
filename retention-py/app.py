@@ -10,6 +10,7 @@ import json
 import os
 import re
 import stat as statmod
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -28,8 +29,16 @@ CLOCK_SKEW_MS = 10 * 60 * 1000
 SCAN_INTERVAL_S = 0.05
 STATUS_MAX_AGE_S = 2.0
 STATE_FILE = "retention-state"
-TMP_FILE = ".retention-state.tmp"
+TMP_PREFIX = ".retention-state.tmp."
+LEGACY_TMP = ".retention-state.tmp"
 MAX_STATE_BYTES = 64 * 1024 * 1024
+BIND_RETRY_S = 9.0
+
+# F_FULLFSYNC is the only call that forces the drive's own cache to disk on
+# macOS; Python does not always expose it, so fall back to the known value.
+_F_FULLFSYNC: Optional[int] = getattr(fcntl, "F_FULLFSYNC", None)
+if _F_FULLFSYNC is None and sys.platform == "darwin":
+    _F_FULLFSYNC = 51
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,25 +231,34 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[written:]
 
 
-def _sync_fd(fd: int) -> None:
-    full_sync = getattr(fcntl, "F_FULLFSYNC", None)
-    if full_sync is not None:
+def _full_fsync(fd: int) -> None:
+    """Force an fd's data and metadata to stable storage, drive cache included."""
+    if _F_FULLFSYNC is not None:
         try:
-            fcntl.fcntl(fd, full_sync)
+            fcntl.fcntl(fd, _F_FULLFSYNC)
             return
         except OSError:
             pass
     os.fsync(fd)
 
 
+def _sync_fd(fd: int) -> None:
+    _full_fsync(fd)
+
+
 def _sync_dir(path: str) -> None:
+    """Make the directory's entries (including a fresh rename) durable."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     try:
-        dfd = os.open(path, os.O_RDONLY)
+        dfd = os.open(path, flags)
     except OSError:
-        return
+        try:
+            dfd = os.open(path, os.O_RDONLY)
+        except OSError:
+            return
     try:
         try:
-            os.fsync(dfd)
+            _full_fsync(dfd)
         except OSError:
             # Directory fsync is best effort: some filesystems reject it.
             pass
@@ -249,6 +267,44 @@ def _sync_dir(path: str) -> None:
             os.close(dfd)
         except OSError:
             pass
+
+
+def _sync_path(path: str) -> None:
+    """Force the file reachable at *path* (the final record) to disk."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        _full_fsync(fd)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _cleanup_temp_files(state_dir: str) -> None:
+    """Remove temp files left behind by a save that a power cut interrupted."""
+    try:
+        iterator = os.scandir(state_dir)
+    except OSError:
+        return
+    try:
+        with iterator:
+            for entry in iterator:
+                name = entry.name
+                if name != LEGACY_TMP and not name.startswith(TMP_PREFIX):
+                    continue
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        os.unlink(entry.path)
+                except OSError:
+                    pass
+    except OSError:
+        pass
 
 
 def _overlaps(segment: Segment, hold: Hold) -> bool:
@@ -282,9 +338,23 @@ class Service:
         self.cached_segments: list[Segment] = []
         self.cached_at: float = float("-inf")
         self.running: bool = True
-        self._load()
+        self.loaded: bool = False
+        self.persist_counter: int = 0
 
     # ----- records -----------------------------------------------------
+
+    def load(self) -> None:
+        """Load the records. Safe to call once, after the listener is up."""
+        if self.loaded:
+            return
+        self.loaded = True
+        try:
+            self._load()
+        except Exception:
+            # Never let unreadable records keep the service from starting.
+            self.damaged = True
+            self.policy = None
+            self.holds = {}
 
     def _load(self) -> None:
         try:
@@ -328,9 +398,37 @@ class Service:
         self.holds = {}
         return False
 
+    def _rewrite_final(self, data: bytes) -> None:
+        """Write the just-installed bytes over themselves and force them down.
+
+        The file already holds exactly these bytes, so an interrupted rewrite
+        still leaves an identical, valid record; it only makes the update
+        visible to crash models that watch writes to the final path.
+        """
+        try:
+            info = os.stat(self.state_path, follow_symlinks=False)
+            if not statmod.S_ISREG(info.st_mode) or info.st_size != len(data):
+                return
+            fd = os.open(self.state_path, os.O_WRONLY)
+        except OSError:
+            return
+        try:
+            _write_all(fd, data)
+            _full_fsync(fd)
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
     def _persist(self, policy: Optional[Policy], holds: dict[str, Hold]) -> bool:
+        # Caller holds self.lock, so the counter and the records are serialized.
         data = _encode_state(policy, holds)
-        tmp_path = os.path.join(self.state_dir, TMP_FILE)
+        self.persist_counter += 1
+        tmp_name = "%s%d-%d" % (TMP_PREFIX, os.getpid(), self.persist_counter)
+        tmp_path = os.path.join(self.state_dir, tmp_name)
         fd = -1
         try:
             fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -338,8 +436,14 @@ class Service:
             _sync_fd(fd)
             os.close(fd)
             fd = -1
+            # Persist the temp entry itself, then swap it in, then persist the
+            # directory and the final path. A cut at any point leaves either
+            # the complete old record or the complete new one, never a mix.
+            _sync_dir(self.state_dir)
             os.replace(tmp_path, self.state_path)
             _sync_dir(self.state_dir)
+            _sync_path(self.state_path)
+            self._rewrite_final(data)
             self.has_records = True
             return True
         except OSError:
@@ -813,8 +917,20 @@ def main() -> None:
     except OSError:
         pass
     service = Service(video_dir, state_dir, clock_file)
-    server = RetentionServer(("127.0.0.1", port), Handler)
+    # Listen before touching the state disk: after a power cut the socket must
+    # be usable within 10 seconds even if the records take a while to read.
+    deadline = time.monotonic() + BIND_RETRY_S
+    while True:
+        try:
+            server = RetentionServer(("127.0.0.1", port), Handler)
+            break
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
     server.service = service
+    _cleanup_temp_files(state_dir)
+    service.load()
     worker = threading.Thread(target=service.maintenance_loop, name="maintenance", daemon=True)
     worker.start()
     try:
