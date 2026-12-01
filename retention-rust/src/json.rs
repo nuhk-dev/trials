@@ -11,7 +11,11 @@ pub enum J {
 }
 
 pub fn parse(input: &[u8]) -> Result<J, ()> {
-    let mut p = Parser { b: input, i: 0 };
+    let mut p = Parser {
+        b: input,
+        i: 0,
+        depth: 0,
+    };
     p.skip_ws();
     let v = p.value()?;
     p.skip_ws();
@@ -24,6 +28,7 @@ pub fn parse(input: &[u8]) -> Result<J, ()> {
 struct Parser<'a> {
     b: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -50,8 +55,18 @@ impl<'a> Parser<'a> {
     fn value(&mut self) -> Result<J, ()> {
         self.skip_ws();
         match self.peek().ok_or(())? {
-            b'{' => self.object(),
-            b'[' => self.array(),
+            b'{' => {
+                self.enter()?;
+                let r = self.object();
+                self.depth -= 1;
+                r
+            }
+            b'[' => {
+                self.enter()?;
+                let r = self.array();
+                self.depth -= 1;
+                r
+            }
             b'"' => Ok(J::Str(self.string()?)),
             b't' => {
                 self.lit(b"true")?;
@@ -67,6 +82,15 @@ impl<'a> Parser<'a> {
             }
             b'-' | b'0'..=b'9' => self.number(),
             _ => Err(()),
+        }
+    }
+
+    fn enter(&mut self) -> Result<(), ()> {
+        self.depth += 1;
+        if self.depth > 128 {
+            Err(())
+        } else {
+            Ok(())
         }
     }
 
