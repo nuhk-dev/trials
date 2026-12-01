@@ -119,7 +119,6 @@ function hashIdString(s: string): { h: number; fp: number } {
 
 class KeyTable {
   cap = TABLE_INITIAL;
-  mask = TABLE_INITIAL - 1;
   hashes = new Uint32Array(TABLE_INITIAL);
   vals = new Uint32Array(TABLE_INITIAL); // record number, 0 means empty
   size = 0;
@@ -128,16 +127,21 @@ class KeyTable {
     const oldH = this.hashes;
     const oldV = this.vals;
     const oldCap = this.cap;
-    this.cap = oldCap * 2;
-    this.mask = this.cap - 1;
+    // Grow by 1.25x rather than 2x. Doubling leaves almost half the slots
+    // empty just above each power of two, which is the peak-memory cliff;
+    // 1.25x keeps the load between about 0.75 and 0.94 instead.
+    this.cap = Math.ceil(oldCap * 1.25);
     this.hashes = new Uint32Array(this.cap);
     this.vals = new Uint32Array(this.cap);
     for (let i = 0; i < oldCap; i++) {
       const v = oldV[i];
       if (v !== 0) {
         const h = oldH[i];
-        let j = h & this.mask;
-        while (this.vals[j] !== 0) j = (j + 1) & this.mask;
+        let j = h % this.cap;
+        while (this.vals[j] !== 0) {
+          j++;
+          if (j === this.cap) j = 0;
+        }
         this.hashes[j] = h;
         this.vals[j] = v;
       }
@@ -145,11 +149,14 @@ class KeyTable {
   }
 
   insert(hash: number, n: number): void {
-    // Fill to 15/16 before doubling: fewer, larger tables keep peak memory
+    // Fill to 15/16 before growing: fewer, larger tables keep peak memory
     // down, and the probe chains stay short enough at this load.
     if (this.size + 1 > this.cap - (this.cap >> 4)) this.grow();
-    let j = hash & this.mask;
-    while (this.vals[j] !== 0) j = (j + 1) & this.mask;
+    let j = hash % this.cap;
+    while (this.vals[j] !== 0) {
+      j++;
+      if (j === this.cap) j = 0;
+    }
     this.hashes[j] = hash;
     this.vals[j] = n;
     this.size++;
@@ -157,10 +164,11 @@ class KeyTable {
 
   candidates(hash: number): number[] {
     const out: number[] = [];
-    let j = hash & this.mask;
+    let j = hash % this.cap;
     while (this.vals[j] !== 0) {
       if (this.hashes[j] === hash) out.push(this.vals[j]);
-      j = (j + 1) & this.mask;
+      j++;
+      if (j === this.cap) j = 0;
     }
     return out;
   }
@@ -168,7 +176,6 @@ class KeyTable {
 
 class IdTable {
   cap = TABLE_INITIAL;
-  mask = TABLE_INITIAL - 1;
   hashes = new Uint32Array(TABLE_INITIAL);
   fps = new Uint16Array(TABLE_INITIAL);
   ns = new Uint32Array(TABLE_INITIAL); // record number, 0 means empty
@@ -179,8 +186,7 @@ class IdTable {
     const oldF = this.fps;
     const oldN = this.ns;
     const oldCap = this.cap;
-    this.cap = oldCap * 2;
-    this.mask = this.cap - 1;
+    this.cap = Math.ceil(oldCap * 1.25);
     this.hashes = new Uint32Array(this.cap);
     this.fps = new Uint16Array(this.cap);
     this.ns = new Uint32Array(this.cap);
@@ -188,8 +194,11 @@ class IdTable {
       const n = oldN[i];
       if (n !== 0) {
         const h = oldH[i];
-        let j = h & this.mask;
-        while (this.ns[j] !== 0) j = (j + 1) & this.mask;
+        let j = h % this.cap;
+        while (this.ns[j] !== 0) {
+          j++;
+          if (j === this.cap) j = 0;
+        }
         this.hashes[j] = h;
         this.fps[j] = oldF[i];
         this.ns[j] = n;
@@ -199,10 +208,11 @@ class IdTable {
 
   // Returns the slot for this exact (hash, fingerprint), or -1.
   find(hash: number, fp: number): number {
-    let j = hash & this.mask;
+    let j = hash % this.cap;
     while (this.ns[j] !== 0) {
       if (this.hashes[j] === hash && this.fps[j] === fp) return j;
-      j = (j + 1) & this.mask;
+      j++;
+      if (j === this.cap) j = 0;
     }
     return -1;
   }
@@ -215,13 +225,14 @@ class IdTable {
   // Records the latest record number for an id. The record itself says
   // whether that latest change was a put or a remove.
   set(hash: number, fp: number, n: number): void {
-    let j = hash & this.mask;
+    let j = hash % this.cap;
     while (this.ns[j] !== 0) {
       if (this.hashes[j] === hash && this.fps[j] === fp) {
         this.ns[j] = n;
         return;
       }
-      j = (j + 1) & this.mask;
+      j++;
+      if (j === this.cap) j = 0;
     }
     if (this.size + 1 > this.cap - (this.cap >> 4)) {
       this.grow();
