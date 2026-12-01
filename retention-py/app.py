@@ -184,7 +184,7 @@ def _decode_state(data: bytes) -> Optional[tuple[Optional[Policy], dict[str, Hol
         return None
     try:
         obj = json.loads(payload.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return None
     if not isinstance(obj, dict):
         return None
@@ -245,7 +245,10 @@ def _sync_dir(path: str) -> None:
             # Directory fsync is best effort: some filesystems reject it.
             pass
     finally:
-        os.close(dfd)
+        try:
+            os.close(dfd)
+        except OSError:
+            pass
 
 
 def _overlaps(segment: Segment, hold: Hold) -> bool:
@@ -265,19 +268,20 @@ def _held(segment: Segment, holds: tuple[Hold, ...]) -> bool:
 
 class Service:
     def __init__(self, video_dir: str, state_dir: str, clock_file: str) -> None:
-        self.video_dir = video_dir
-        self.state_dir = state_dir
-        self.clock_file = clock_file
-        self.state_path = os.path.join(state_dir, STATE_FILE)
-        self.lock = threading.Lock()
-        self.cache_lock = threading.Lock()
+        self.video_dir: str = video_dir
+        self.state_dir: str = state_dir
+        self.clock_file: str = clock_file
+        self.state_path: str = os.path.join(state_dir, STATE_FILE)
+        self.lock: threading.Lock = threading.Lock()
+        self.cache_lock: threading.Lock = threading.Lock()
+        self.scan_lock: threading.Lock = threading.Lock()
         self.policy: Optional[Policy] = None
         self.holds: dict[str, Hold] = {}
-        self.damaged = False
-        self.has_records = False
+        self.damaged: bool = False
+        self.has_records: bool = False
         self.cached_segments: list[Segment] = []
         self.cached_at: float = float("-inf")
-        self.running = True
+        self.running: bool = True
         self._load()
 
     # ----- records -----------------------------------------------------
@@ -487,13 +491,16 @@ class Service:
             age = time.monotonic() - self.cached_at
         if age <= STATUS_MAX_AGE_S:
             return segments
-        fresh = self.scan()
-        now = time.monotonic()
-        with self.cache_lock:
-            if now - self.cached_at > STATUS_MAX_AGE_S:
+        with self.scan_lock:
+            with self.cache_lock:
+                if time.monotonic() - self.cached_at <= STATUS_MAX_AGE_S:
+                    return self.cached_segments
+            started = time.monotonic()
+            fresh = self.scan()
+            with self.cache_lock:
                 self.cached_segments = fresh
-                self.cached_at = now
-            return self.cached_segments
+                self.cached_at = started
+            return fresh
 
     def free_bytes(self) -> int:
         try:
@@ -506,11 +513,13 @@ class Service:
     def read_clock(self) -> Optional[int]:
         try:
             with open(self.clock_file, "r", encoding="utf-8") as handle:
-                text = handle.read()
+                text = handle.read(65)
         except (OSError, UnicodeError):
             return None
+        if len(text) > 64:
+            return None
         stripped = text.strip()
-        if CLOCK_RE.fullmatch(stripped) is None:
+        if CLOCK_RE.fullmatch(stripped) is None or len(stripped) > 32:
             return None
         try:
             return int(stripped)
@@ -552,11 +561,12 @@ class Service:
             time.sleep(SCAN_INTERVAL_S)
 
     def maintenance_cycle(self) -> None:
-        segments = self.scan()
-        now = time.monotonic()
+        with self.scan_lock:
+            started = time.monotonic()
+            segments = self.scan()
         with self.cache_lock:
             self.cached_segments = segments
-            self.cached_at = now
+            self.cached_at = started
         with self.lock:
             if not self._ensure_intact_locked():
                 return
@@ -575,10 +585,8 @@ class Service:
         else:
             effective = min(clock, newest_end + CLOCK_SKEW_MS)
 
-        ordered = sorted(segments, key=lambda segment: (segment.start, segment.camera, segment.name))
-
         if effective is not None:
-            for segment in ordered:
+            for segment in segments:
                 if _held(segment, holds):
                     continue
                 rule = policy.rule_for(segment.camera)
@@ -588,6 +596,8 @@ class Service:
         free = self.free_bytes()
         if free >= policy.reserve:
             return
+
+        ordered = sorted(segments, key=lambda segment: (segment.start, segment.camera, segment.name))
 
         if effective is not None:
             for segment in ordered:
@@ -616,7 +626,7 @@ class RetentionServer(ThreadingHTTPServer):
     service: Service
 
 
-_ERROR_TEXT = {
+_ERROR_TEXT: dict[int, str] = {
     400: "malformed",
     404: "not found",
     405: "method not allowed",
@@ -629,7 +639,7 @@ _ERROR_TEXT = {
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "Retention/1.0"
-    _is_head = False
+    _is_head: bool = False
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -662,6 +672,8 @@ class Handler(BaseHTTPRequestHandler):
         self._handle("CONNECT")
 
     def _read_json_body(self) -> tuple[bool, Any]:
+        if self.headers.get("Transfer-Encoding") is not None:
+            return False, None
         raw = self.headers.get("Content-Length")
         if raw is None:
             return False, None
@@ -676,10 +688,12 @@ class Handler(BaseHTTPRequestHandler):
             return False, None
         try:
             return True, json.loads(data.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             return False, None
 
     def _discard_body(self) -> bool:
+        if self.headers.get("Transfer-Encoding") is not None:
+            return False
         raw = self.headers.get("Content-Length")
         if raw is None:
             return True
@@ -716,7 +730,12 @@ class Handler(BaseHTTPRequestHandler):
         self._is_head = method == "HEAD"
         server = cast(RetentionServer, self.server)
         service = server.service
-        path = urlsplit(self.path).path
+        try:
+            path = urlsplit(self.path).path
+        except ValueError:
+            self.close_connection = True
+            self._send(400, {"error": _ERROR_TEXT[400]})
+            return
 
         hold_id: Optional[str] = None
         kind: Optional[str] = None
@@ -756,6 +775,7 @@ class Handler(BaseHTTPRequestHandler):
         if method == "PUT":
             ok, body = self._read_json_body()
             if not ok:
+                self.close_connection = True
                 self._send(400, {"error": _ERROR_TEXT[400]})
                 return
         else:
@@ -793,10 +813,10 @@ def main() -> None:
     except OSError:
         pass
     service = Service(video_dir, state_dir, clock_file)
-    worker = threading.Thread(target=service.maintenance_loop, name="maintenance", daemon=True)
-    worker.start()
     server = RetentionServer(("127.0.0.1", port), Handler)
     server.service = service
+    worker = threading.Thread(target=service.maintenance_loop, name="maintenance", daemon=True)
+    worker.start()
     try:
         server.serve_forever(poll_interval=0.1)
     except KeyboardInterrupt:

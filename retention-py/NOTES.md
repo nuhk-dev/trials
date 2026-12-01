@@ -12,4 +12,4 @@
   hold's segments cannot be unlinked; per-file errors never abort a pass.
 - Time comes only from `$CLOCK_FILE`; unparseable means no age/min pass, and the
   effective time is capped at newest segment end + 10 minutes.
-- A 200 ms loop enforces age then space, oldest start first, stopping at reserve.
+- A 50 ms loop enforces age then space, oldest start first, stopping at reserve.
