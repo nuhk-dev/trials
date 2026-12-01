@@ -615,7 +615,7 @@ async fn heartbeat_loop(client: Arc<Client>) {
     }
 }
 
-async fn handle_ws(app: Arc<App>, stream: TcpStream) {
+async fn handle_ws(app: Arc<App>, mut stream: TcpStream) {
     let read_stream = match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
