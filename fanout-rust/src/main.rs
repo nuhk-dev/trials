@@ -782,7 +782,7 @@ impl<'de> Deserialize<'de> for ClientCommand {
     {
         struct CommandVisitor;
 
-        impl<'de> Visitor<'de> for CommandVisitor {
+        impl<'a> Visitor<'a> for CommandVisitor {
             type Value = ClientCommand;
 
             fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
@@ -791,7 +791,7 @@ impl<'de> Deserialize<'de> for ClientCommand {
 
             fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
             where
-                A: MapAccess<'de>,
+                A: MapAccess<'a>,
             {
                 let mut command: Option<ClientCommand> = None;
                 while let Some(key) = map.next_key::<String>()? {
@@ -802,7 +802,7 @@ impl<'de> Deserialize<'de> for ClientCommand {
                         "sub" => ClientCommand::Sub(map.next_value::<String>()?),
                         "unsub" => ClientCommand::Unsub(map.next_value::<String>()?),
                         _ => {
-                            return Err(de::Error::unknown_field(&key, &["sub", "unsub"]));
+                            return Err(de::Error::unknown_field(key.as_str(), &["sub", "unsub"]));
                         }
                     });
                 }
@@ -1065,7 +1065,7 @@ async fn reader_task(
                 if header.fin {
                     match std::str::from_utf8(&payload) {
                         Ok(text) => {
-                            if !handle_client_text(&app, &client, text) {
+                            if !handle_client_text(app.as_ref(), client.as_ref(), text) {
                                 break;
                             }
                         }
@@ -1098,7 +1098,7 @@ async fn reader_task(
                 if header.fin {
                     match std::str::from_utf8(&message) {
                         Ok(text) => {
-                            if !handle_client_text(&app, &client, text) {
+                            if !handle_client_text(app.as_ref(), client.as_ref(), text) {
                                 break;
                             }
                         }
@@ -1206,7 +1206,7 @@ async fn writer_task(
                     let _ = write_close(&mut write, 1001, b"").await;
                     break;
                 }
-                if last_ping.elapsed() >= Duration::from_secs(3) {
+                if last_ping.elapsed() >= Duration::from_secs(2) {
                     if write_frame(&mut write, 0x9, b"").await.is_err() {
                         break;
                     }
