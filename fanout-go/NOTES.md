@@ -8,6 +8,6 @@
 - Unsub acks and subscribe acks go through the same FIFO as messages, giving exact ordering.
 - Client frames are parsed in one reader goroutine: masking, RSV, opcodes, fragmentation, control sizes, UTF-8, and the 4096-byte cap are enforced there.
 - Oversized data frames are rejected from the length header without reading the payload.
-- A watchdog pings every 2 s and closes clients silent for 10 s; every write has a deadline so no client can pin a goroutine.
+- The writer pings every 2 s; a watchdog closes clients silent for 10 s, and every write has a deadline so no client can pin a goroutine.
 - Detach removes the client from all topics and the stats count exactly once; queues are cleared on close.
 - SIGTERM marks every client with close 1001, closes the listener, waits briefly, then exits 0.

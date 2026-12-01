@@ -158,6 +158,12 @@ func readClientFrame(br *bufio.Reader, fragActive bool, budget int) (bool, byte,
 				return false, 0, nil, err
 			}
 			n = uint64(binary.BigEndian.Uint16(ext[:]))
+			if n > uint64(budget) {
+				return false, 0, nil, &wsErr{1009, "message too big"}
+			}
+			if n < 126 {
+				return false, 0, nil, &wsErr{1002, "non-minimal payload length"}
+			}
 		case 127:
 			var ext [8]byte
 			if _, err := io.ReadFull(br, ext[:]); err != nil {
@@ -166,6 +172,12 @@ func readClientFrame(br *bufio.Reader, fragActive bool, budget int) (bool, byte,
 			n = binary.BigEndian.Uint64(ext[:])
 			if n&(1<<63) != 0 {
 				return false, 0, nil, &wsErr{1002, "invalid payload length"}
+			}
+			if n > uint64(budget) {
+				return false, 0, nil, &wsErr{1009, "message too big"}
+			}
+			if n <= 65535 {
+				return false, 0, nil, &wsErr{1002, "non-minimal payload length"}
 			}
 		}
 		if n > uint64(budget) {

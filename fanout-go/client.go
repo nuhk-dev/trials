@@ -59,9 +59,11 @@ func (c *Client) enqueueRaw(frame []byte) bool {
 		return false
 	}
 	c.queue = append(c.queue, outItem{frame: frame})
+	c.qCount++
+	over := c.qCount > maxQueueMessages
 	c.qmu.Unlock()
 	c.signal()
-	return true
+	return !over
 }
 
 // enqueueMessage reports false only when this message pushes the client over
@@ -107,8 +109,8 @@ func (c *Client) next() (outItem, bool, bool) {
 	item := c.queue[0]
 	c.queue[0] = outItem{}
 	c.queue = c.queue[1:]
+	c.qCount--
 	if item.isMessage {
-		c.qCount--
 		c.qBytes -= item.dataLen
 	}
 	if len(c.queue) == 0 {
@@ -166,6 +168,12 @@ func (c *Client) writeLoop() {
 			return
 		}
 		if ok {
+			if time.Since(lastPing) >= 2*time.Second {
+				if err := c.writeFrame(wsPing, time.Second); err != nil {
+					return
+				}
+				lastPing = time.Now()
+			}
 			if err := c.writeFrame(item.frame, time.Second); err != nil {
 				return
 			}
@@ -261,6 +269,9 @@ func (c *Client) readLoop() {
 			return
 		case 9:
 			if !c.enqueueRaw(pongFrame(payload)) {
+				if !c.isClosing() {
+					c.hub.dropSlow(c)
+				}
 				return
 			}
 		case 10:

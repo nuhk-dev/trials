@@ -35,6 +35,9 @@ func main() {
 		port = "8080"
 	}
 
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
+
 	h := newHub()
 	srv := &http.Server{
 		Addr:              "127.0.0.1:" + port,
@@ -53,12 +56,11 @@ func main() {
 		_ = srv.Serve(listener)
 	}()
 
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 	<-sig
 
 	h.shutdown()
 	_ = srv.Close()
+	_ = listener.Close()
 	h.wait(2500 * time.Millisecond)
 	os.Exit(0)
 }
@@ -113,7 +115,12 @@ func (h *Hub) handlePublish(w http.ResponseWriter, r *http.Request) {
 
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF {
-		http.Error(w, "bad request", http.StatusBadRequest)
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, "bad request", http.StatusBadRequest)
+		}
 		return
 	}
 
@@ -132,17 +139,17 @@ func (h *Hub) handlePublish(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
+	key, ok := upgradeKey(r)
+	if !ok {
+		http.Error(w, "bad websocket upgrade", http.StatusBadRequest)
+		return
+	}
+
 	h.mu.Lock()
 	shuttingDown := h.shuttingDown
 	h.mu.Unlock()
 	if shuttingDown {
 		http.Error(w, "shutting down", http.StatusServiceUnavailable)
-		return
-	}
-
-	key, ok := upgradeKey(r)
-	if !ok {
-		http.Error(w, "bad websocket upgrade", http.StatusBadRequest)
 		return
 	}
 
@@ -155,6 +162,8 @@ func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	_ = conn.SetDeadline(time.Time{})
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 
 	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
 		"Upgrade: websocket\r\n" +
@@ -168,7 +177,7 @@ func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
 		_ = conn.Close()
 		return
 	}
-	_ = conn.SetDeadline(time.Time{})
+	_ = conn.SetWriteDeadline(time.Time{})
 
 	h.newClient(conn, brw.Reader)
 }

@@ -132,7 +132,9 @@ func (h *Hub) subscribe(c *Client, topic string) bool {
 	}
 
 	payload, _ := json.Marshal(subAck{Sub: topic, Last: t.last})
-	c.enqueueRaw(textFrame(payload))
+	if !c.enqueueRaw(textFrame(payload)) && !c.isClosing() && !c.detached {
+		h.dropSlowLocked(c)
+	}
 	return true
 }
 
@@ -150,7 +152,9 @@ func (h *Hub) unsubscribe(c *Client, topic string) {
 		}
 	}
 	payload, _ := json.Marshal(unsubAck{Unsub: topic})
-	c.enqueueRaw(textFrame(payload))
+	if !c.enqueueRaw(textFrame(payload)) && !c.isClosing() && !c.detached {
+		h.dropSlowLocked(c)
+	}
 }
 
 func (h *Hub) stats() (int, uint64) {
@@ -190,6 +194,12 @@ func (h *Hub) newClient(conn net.Conn, br *bufio.Reader) {
 func (h *Hub) detach(c *Client) {
 	h.mu.Lock()
 	h.removeClientLocked(c)
+	h.mu.Unlock()
+}
+
+func (h *Hub) dropSlow(c *Client) {
+	h.mu.Lock()
+	h.dropSlowLocked(c)
 	h.mu.Unlock()
 }
 
