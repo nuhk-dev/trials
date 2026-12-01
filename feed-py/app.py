@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import queue
+import socketserver
 import sqlite3
 import threading
 import time
@@ -528,6 +529,12 @@ class FeedHTTPServer(ThreadingHTTPServer):
     def __init__(self, server_address: tuple[str, int], store: FeedStore) -> None:
         self.store = store
         super().__init__(server_address, FeedHandler)
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
 
 
 class FeedHandler(BaseHTTPRequestHandler):
