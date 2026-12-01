@@ -2,12 +2,14 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"time"
@@ -25,7 +27,10 @@ const (
 	maxWaitMS    = 30000
 )
 
-var errTooLarge = errors.New("body too large")
+var (
+	errTooLarge = errors.New("body too large")
+	errBadBody  = errors.New("malformed body")
+)
 
 type app struct {
 	st *store
@@ -71,30 +76,44 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) handlePut(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		methodNotAllowed(w, "POST")
+		methodNotAllowed(w, http.MethodPost)
 		return
 	}
-	var req struct {
-		ID   *string `json:"id"`
-		Data *string `json:"data"`
-		Key  *string `json:"key"`
-	}
-	if err := decodeJSON(w, r, &req); err != nil {
+	body, err := readBody(w, r)
+	if err != nil {
 		if errors.Is(err, errTooLarge) {
-			writeError(w, http.StatusRequestEntityTooLarge, "data too long")
+			writeError(w, http.StatusRequestEntityTooLarge, "body too large")
 			return
 		}
 		writeError(w, http.StatusBadRequest, "malformed request")
 		return
 	}
-	if req.ID == nil || req.Key == nil {
-		writeError(w, http.StatusBadRequest, "missing id or key")
+	obj, err := decodeObject(body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "malformed request")
 		return
 	}
-	id, key := *req.ID, *req.Key
-	data := ""
-	if req.Data != nil {
-		data = *req.Data
+	idRaw, okID := obj["id"]
+	keyRaw, okKey := obj["key"]
+	dataRaw, okData := obj["data"]
+	if !okID || !okKey || !okData {
+		writeError(w, http.StatusBadRequest, "missing field")
+		return
+	}
+	id, ok := jsonString(idRaw)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	key, ok := jsonString(keyRaw)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid key")
+		return
+	}
+	data, ok := jsonString(dataRaw)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid data")
+		return
 	}
 	if id == "" || key == "" ||
 		utf8.RuneCountInString(id) > maxIDChars ||
@@ -132,26 +151,36 @@ func (a *app) handlePut(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) handleRemove(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		methodNotAllowed(w, "POST")
+		methodNotAllowed(w, http.MethodPost)
 		return
 	}
-	var req struct {
-		ID  *string `json:"id"`
-		Key *string `json:"key"`
-	}
-	if err := decodeJSON(w, r, &req); err != nil {
-		if errors.Is(err, errTooLarge) {
-			writeError(w, http.StatusRequestEntityTooLarge, "body too large")
-			return
-		}
+	body, err := readBody(w, r)
+	if err != nil {
+		// A remove has no data-size rule, so any unreadable body is malformed.
 		writeError(w, http.StatusBadRequest, "malformed request")
 		return
 	}
-	if req.ID == nil || req.Key == nil {
-		writeError(w, http.StatusBadRequest, "missing id or key")
+	obj, err := decodeObject(body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "malformed request")
 		return
 	}
-	id, key := *req.ID, *req.Key
+	idRaw, okID := obj["id"]
+	keyRaw, okKey := obj["key"]
+	if !okID || !okKey {
+		writeError(w, http.StatusBadRequest, "missing field")
+		return
+	}
+	id, ok := jsonString(idRaw)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	key, ok := jsonString(keyRaw)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid key")
+		return
+	}
 	if id == "" || key == "" ||
 		utf8.RuneCountInString(id) > maxIDChars ||
 		utf8.RuneCountInString(key) > maxKeyChars {
@@ -185,13 +214,32 @@ func (a *app) handleRemove(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) handleSince(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		methodNotAllowed(w, "GET")
+		methodNotAllowed(w, http.MethodGet)
 		return
 	}
-	q := r.URL.Query()
+
+	// Parse the raw query ourselves so malformed escapes and duplicate or
+	// unknown parameters are rejected instead of silently ignored.
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "malformed query")
+		return
+	}
+	for k, v := range q {
+		switch k {
+		case "n", "limit", "wait_ms":
+			if len(v) != 1 {
+				writeError(w, http.StatusBadRequest, "duplicate parameter")
+				return
+			}
+		default:
+			writeError(w, http.StatusBadRequest, "unknown parameter")
+			return
+		}
+	}
 
 	nv, ok := q["n"]
-	if !ok || len(nv) == 0 {
+	if !ok {
 		writeError(w, http.StatusBadRequest, "n is required")
 		return
 	}
@@ -203,10 +251,6 @@ func (a *app) handleSince(w http.ResponseWriter, r *http.Request) {
 
 	limit := defaultLimit
 	if lv, ok := q["limit"]; ok {
-		if len(lv) == 0 {
-			writeError(w, http.StatusBadRequest, "invalid limit")
-			return
-		}
 		l, err := strconv.Atoi(lv[0])
 		if err != nil || l < 1 || l > maxLimit {
 			writeError(w, http.StatusBadRequest, "invalid limit")
@@ -217,10 +261,6 @@ func (a *app) handleSince(w http.ResponseWriter, r *http.Request) {
 
 	waitMS := 0
 	if wv, ok := q["wait_ms"]; ok {
-		if len(wv) == 0 {
-			writeError(w, http.StatusBadRequest, "invalid wait_ms")
-			return
-		}
 		ms, err := strconv.Atoi(wv[0])
 		if err != nil || ms < 0 || ms > maxWaitMS {
 			writeError(w, http.StatusBadRequest, "invalid wait_ms")
@@ -308,21 +348,56 @@ func (a *app) handleSince(w http.ResponseWriter, r *http.Request) {
 	_ = bw.Flush()
 }
 
-func decodeJSON(w http.ResponseWriter, r *http.Request, v any) error {
+// readBody reads the whole request body, rejecting anything over the limit or
+// that is not valid UTF-8 (JSON text must be UTF-8; Go's decoder would
+// otherwise silently replace invalid bytes with U+FFFD and accept them).
+func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	if r.ContentLength > maxBodyBytes {
+		w.Header().Set("Connection", "close")
+		return nil, errTooLarge
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
-	dec := json.NewDecoder(r.Body)
-	if err := dec.Decode(v); err != nil {
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
-			return errTooLarge
+			w.Header().Set("Connection", "close")
+			return nil, errTooLarge
 		}
-		return err
+		return nil, errBadBody
+	}
+	if !utf8.Valid(data) {
+		return nil, errBadBody
+	}
+	return data, nil
+}
+
+// decodeObject requires exactly one JSON object with no trailing data.
+func decodeObject(data []byte) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	var obj map[string]json.RawMessage
+	if err := dec.Decode(&obj); err != nil {
+		return nil, errBadBody
 	}
 	var extra json.RawMessage
 	if err := dec.Decode(&extra); err != io.EOF {
-		return errors.New("trailing data")
+		return nil, errBadBody
 	}
-	return nil
+	if obj == nil {
+		return nil, errBadBody
+	}
+	return obj, nil
+}
+
+// jsonString returns the value only if raw is a JSON string. A JSON null,
+// number, boolean, array or object is rejected (null unmarshals into *string
+// as nil rather than failing).
+func jsonString(raw json.RawMessage) (string, bool) {
+	var p *string
+	if err := json.Unmarshal(raw, &p); err != nil || p == nil {
+		return "", false
+	}
+	return *p, true
 }
 
 func methodNotAllowed(w http.ResponseWriter, allow string) {
