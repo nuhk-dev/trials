@@ -1,0 +1,12 @@
+{
+  "name": "fanout-ts",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node app.ts"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}
