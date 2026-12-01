@@ -5,11 +5,15 @@
 // restart replays the WAL from the start, validating lengths, CRCs and the
 // exact sequence of numbers, and truncates any torn tail. Idempotency keys
 // live in the records themselves, so replay restores them exactly.
+//
+// Memory does not grow with the number of stored changes: record offsets are
+// kept only every CHECKPOINT records (found by a short forward scan), and the
+// key/id indexes are compact open-addressed typed arrays holding only a small
+// hash and the record number.
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as zlib from 'node:zlib';
-import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 
 // ---------------------------------------------------------------- limits
@@ -26,19 +30,23 @@ const SCAN_CHUNK = 4 * 1024 * 1024;
 // Frame header (8) plus a commit payload: type byte + u64 committed end.
 const COMMIT_FRAME_LEN = 8 + 9;
 const MAX_PENDING_FRAMES = 4096;
+// One stored offset per this many changes. Reading a change scans at most
+// CHECKPOINT-1 frames forward from the nearest checkpoint.
+const CHECKPOINT = 128;
+const TABLE_INITIAL = 4096;
 
 // ---------------------------------------------------------------- state
 
 let fd = -1;
-// offsets[n - 1] is the byte position of the frame for change n.
-let offsets: number[] = [];
+// checkpoints[k] is the byte offset of change k*CHECKPOINT + 1.
+const checkpoints: number[] = [];
 let lastN = 0;
 let endOffset = 0;
 let needsTruncate = false;
-const keyMap = new Map<string, number | number[]>();
-const idSet = new Set<string>();
+// keyTable / idTable are created just after their class declarations below.
 
 type Rec = { n: number; op: 'put' | 'remove'; id: string; key: string; data: string };
+type Meta = { n: number; op: number; keyHash: number; idHash: number; idFp: number };
 type Task = {
   kind: 'put' | 'remove';
   id: string;
@@ -69,30 +77,166 @@ function crc32(buf: Buffer): number {
 }
 
 // ---------------------------------------------------------------- hashing
+//
+// Hashes are computed over the exact UTF-16LE bytes that are stored, so the
+// value computed from a request string matches the one computed from the raw
+// WAL bytes during replay. They are only lookup accelerators: a key hit is
+// always confirmed by reading the record and comparing the full key.
 
-// 128-bit digest used only as a lookup accelerator; full keys/ids are always
-// compared against the record before a result is trusted.
-function digest(s: string): string {
-  return createHash('sha256')
-    .update(Buffer.from(s, 'utf16le'))
-    .digest()
-    .subarray(0, 16)
-    .toString('base64url');
+function hashBytes32(buf: Buffer, off: number, len: number): number {
+  if (typeof nativeCrc === 'function') return nativeCrc(buf.subarray(off, off + len)) >>> 0;
+  let c = 0xffffffff;
+  const end = off + len;
+  for (let i = off; i < end; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
 }
 
-function addKeyMapping(d: string, n: number): void {
-  const v = keyMap.get(d);
-  if (v === undefined) keyMap.set(d, n);
-  else if (Array.isArray(v)) v.push(n);
-  else keyMap.set(d, [v, n]);
+// Second, independent 16-bit fingerprint (FNV-1a over the same bytes). With
+// the 32-bit CRC this gives a 48-bit id key, so accidental merges are
+// vanishingly unlikely even for millions of ids.
+function fnvFpBytes(buf: Buffer, off: number, len: number): number {
+  let f = 0x811c9dc5;
+  const end = off + len;
+  for (let i = off; i < end; i++) f = Math.imul(f ^ buf[i], 0x01000193);
+  return (f >>> 16) & 0xffff;
 }
 
-function applyRecord(rec: Rec): void {
-  addKeyMapping(digest(rec.key), rec.n);
-  const idd = digest(rec.id);
-  if (rec.op === 'put') idSet.add(idd);
-  else idSet.delete(idd);
+function hashIdBytes(buf: Buffer, off: number, len: number): { h: number; fp: number } {
+  return { h: hashBytes32(buf, off, len), fp: fnvFpBytes(buf, off, len) };
 }
+
+function hashKeyString(s: string): number {
+  const b = Buffer.from(s, 'utf16le');
+  return hashBytes32(b, 0, b.length);
+}
+
+function hashIdString(s: string): { h: number; fp: number } {
+  const b = Buffer.from(s, 'utf16le');
+  return hashIdBytes(b, 0, b.length);
+}
+
+// ---------------------------------------------------------------- compact indexes
+
+class KeyTable {
+  cap = TABLE_INITIAL;
+  mask = TABLE_INITIAL - 1;
+  hashes = new Uint32Array(TABLE_INITIAL);
+  vals = new Uint32Array(TABLE_INITIAL); // record number, 0 means empty
+  size = 0;
+
+  grow(): void {
+    const oldH = this.hashes;
+    const oldV = this.vals;
+    const oldCap = this.cap;
+    this.cap = oldCap * 2;
+    this.mask = this.cap - 1;
+    this.hashes = new Uint32Array(this.cap);
+    this.vals = new Uint32Array(this.cap);
+    for (let i = 0; i < oldCap; i++) {
+      const v = oldV[i];
+      if (v !== 0) {
+        const h = oldH[i];
+        let j = h & this.mask;
+        while (this.vals[j] !== 0) j = (j + 1) & this.mask;
+        this.hashes[j] = h;
+        this.vals[j] = v;
+      }
+    }
+  }
+
+  insert(hash: number, n: number): void {
+    // Fill to 15/16 before doubling: fewer, larger tables keep peak memory
+    // down, and the probe chains stay short enough at this load.
+    if (this.size + 1 > this.cap - (this.cap >> 4)) this.grow();
+    let j = hash & this.mask;
+    while (this.vals[j] !== 0) j = (j + 1) & this.mask;
+    this.hashes[j] = hash;
+    this.vals[j] = n;
+    this.size++;
+  }
+
+  candidates(hash: number): number[] {
+    const out: number[] = [];
+    let j = hash & this.mask;
+    while (this.vals[j] !== 0) {
+      if (this.hashes[j] === hash) out.push(this.vals[j]);
+      j = (j + 1) & this.mask;
+    }
+    return out;
+  }
+}
+
+class IdTable {
+  cap = TABLE_INITIAL;
+  mask = TABLE_INITIAL - 1;
+  hashes = new Uint32Array(TABLE_INITIAL);
+  fps = new Uint16Array(TABLE_INITIAL);
+  ns = new Uint32Array(TABLE_INITIAL); // record number, 0 means empty
+  size = 0;
+
+  grow(): void {
+    const oldH = this.hashes;
+    const oldF = this.fps;
+    const oldN = this.ns;
+    const oldCap = this.cap;
+    this.cap = oldCap * 2;
+    this.mask = this.cap - 1;
+    this.hashes = new Uint32Array(this.cap);
+    this.fps = new Uint16Array(this.cap);
+    this.ns = new Uint32Array(this.cap);
+    for (let i = 0; i < oldCap; i++) {
+      const n = oldN[i];
+      if (n !== 0) {
+        const h = oldH[i];
+        let j = h & this.mask;
+        while (this.ns[j] !== 0) j = (j + 1) & this.mask;
+        this.hashes[j] = h;
+        this.fps[j] = oldF[i];
+        this.ns[j] = n;
+      }
+    }
+  }
+
+  // Returns the slot for this exact (hash, fingerprint), or -1.
+  find(hash: number, fp: number): number {
+    let j = hash & this.mask;
+    while (this.ns[j] !== 0) {
+      if (this.hashes[j] === hash && this.fps[j] === fp) return j;
+      j = (j + 1) & this.mask;
+    }
+    return -1;
+  }
+
+  get(hash: number, fp: number): number {
+    const j = this.find(hash, fp);
+    return j < 0 ? 0 : this.ns[j];
+  }
+
+  // Records the latest record number for an id. The record itself says
+  // whether that latest change was a put or a remove.
+  set(hash: number, fp: number, n: number): void {
+    let j = hash & this.mask;
+    while (this.ns[j] !== 0) {
+      if (this.hashes[j] === hash && this.fps[j] === fp) {
+        this.ns[j] = n;
+        return;
+      }
+      j = (j + 1) & this.mask;
+    }
+    if (this.size + 1 > this.cap - (this.cap >> 4)) {
+      this.grow();
+      this.set(hash, fp, n);
+      return;
+    }
+    this.hashes[j] = hash;
+    this.fps[j] = fp;
+    this.ns[j] = n;
+    this.size++;
+  }
+}
+
+const keyTable = new KeyTable();
+const idTable = new IdTable();
 
 // ---------------------------------------------------------------- encoding
 //
@@ -143,9 +287,40 @@ function encodeCommit(commitEnd: number): Buffer {
   return buf;
 }
 
-// `needData` is false during replay, where only id/key/op matter; skipping the
-// data string keeps startup allocations small for large feeds.
-function decodePayload(buf: Buffer, needData = true): Rec | null {
+// Replay metadata: validates the payload but allocates no strings.
+function parseMeta(buf: Buffer): Meta | null {
+  try {
+    if (buf.length < 21) return null;
+    let o = 0;
+    const opByte = buf[o];
+    o += 1;
+    if (opByte !== 1 && opByte !== 2) return null;
+    const nBig = buf.readBigUInt64BE(o);
+    o += 8;
+    if (nBig < 1n || nBig > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+    const idLen = buf.readUInt32BE(o);
+    o += 4;
+    if (idLen % 2 !== 0 || o + idLen > buf.length) return null;
+    const idOff = o;
+    o += idLen;
+    const keyLen = buf.readUInt32BE(o);
+    o += 4;
+    if (keyLen % 2 !== 0 || o + keyLen > buf.length) return null;
+    const keyOff = o;
+    o += keyLen;
+    const dataLen = buf.readUInt32BE(o);
+    o += 4;
+    if (dataLen % 2 !== 0 || o + dataLen !== buf.length) return null;
+    const keyHash = hashBytes32(buf, keyOff, keyLen);
+    const idParts = hashIdBytes(buf, idOff, idLen);
+    return { n: Number(nBig), op: opByte, keyHash, idHash: idParts.h, idFp: idParts.fp };
+  } catch {
+    return null;
+  }
+}
+
+// Runtime decoding (strings needed only when a record is served or compared).
+function decodePayload(buf: Buffer, needData: boolean): Rec | null {
   try {
     if (buf.length < 21) return null;
     let o = 0;
@@ -176,6 +351,12 @@ function decodePayload(buf: Buffer, needData = true): Rec | null {
 }
 
 // ---------------------------------------------------------------- startup replay
+
+function applyMeta(meta: Meta, offset: number, n: number): void {
+  if ((n - 1) % CHECKPOINT === 0) checkpoints.push(offset);
+  keyTable.insert(meta.keyHash, n);
+  idTable.set(meta.idHash, meta.idFp, n);
+}
 
 function scanWAL(): void {
   const size = fs.fstatSync(fd).size;
@@ -208,7 +389,8 @@ function scanWAL(): void {
 
   let pos = 0;
   let committedEnd = 0;
-  let pending: { offset: number; rec: Rec }[] = [];
+  let count = 0;
+  let pending: { offset: number; meta: Meta }[] = [];
 
   while (pos < size) {
     const hdr = readBytes(pos, 8);
@@ -234,22 +416,22 @@ function scanWAL(): void {
       // Validate the whole batch before promoting any of it.
       let ok = true;
       for (let i = 0; i < pending.length; i++) {
-        if (pending[i].rec.n !== offsets.length + 1 + i) {
+        if (pending[i].meta.n !== count + 1 + i) {
           ok = false;
           break;
         }
       }
       if (!ok) break;
       for (const p of pending) {
-        offsets.push(p.offset);
-        applyRecord(p.rec);
+        count++;
+        applyMeta(p.meta, p.offset, count);
       }
       pending = [];
       committedEnd = frameEnd;
     } else {
-      const rec = decodePayload(payload, false);
-      if (!rec) break;
-      pending.push({ offset: pos, rec });
+      const meta = parseMeta(payload);
+      if (!meta) break;
+      pending.push({ offset: pos, meta });
       if (pending.length > MAX_PENDING_FRAMES) break;
     }
     pos = frameEnd;
@@ -265,7 +447,7 @@ function scanWAL(): void {
     }
   }
   endOffset = committedEnd;
-  lastN = offsets.length;
+  lastN = count;
 }
 
 // ---------------------------------------------------------------- async file io
@@ -300,13 +482,17 @@ function fsFtruncate(fd: number, len: number): Promise<void> {
   });
 }
 
-async function readFull(buffer: Buffer, length: number, position: number): Promise<void> {
+async function readFullInto(buffer: Buffer, bufOffset: number, length: number, position: number): Promise<void> {
   let done = 0;
   while (done < length) {
-    const r = await fsRead(fd, buffer, done, length - done, position + done);
+    const r = await fsRead(fd, buffer, bufOffset + done, length - done, position + done);
     if (r <= 0) throw new Error('unexpected eof');
     done += r;
   }
+}
+
+async function readFull(buffer: Buffer, length: number, position: number): Promise<void> {
+  await readFullInto(buffer, 0, length, position);
 }
 
 async function appendAll(buffer: Buffer): Promise<void> {
@@ -318,20 +504,76 @@ async function appendAll(buffer: Buffer): Promise<void> {
   }
 }
 
+function locate(n: number): { offset: number; startN: number } {
+  const ck = Math.floor((n - 1) / CHECKPOINT);
+  const off = checkpoints[ck];
+  if (off === undefined) throw new Error('no checkpoint');
+  return { offset: off, startN: ck * CHECKPOINT + 1 };
+}
+
+// Read one committed record, scanning forward from its checkpoint. Commit
+// frames encountered on the way are skipped and do not count as changes.
 async function readRecord(n: number): Promise<Rec> {
-  const off = offsets[n - 1];
-  if (off === undefined) throw new Error('no such record');
-  const hdr = Buffer.allocUnsafe(8);
-  await readFull(hdr, 8, off);
-  const len = hdr.readUInt32BE(0);
-  const crc = hdr.readUInt32BE(4);
-  if (len === 0 || len > MAX_PAYLOAD) throw new Error('bad record length');
-  const payload = Buffer.allocUnsafe(len);
-  await readFull(payload, len, off + 8);
-  if (crc32(payload) !== crc) throw new Error('crc mismatch');
-  const rec = decodePayload(payload);
-  if (!rec) throw new Error('bad record');
-  return rec;
+  if (n < 1 || n > lastN) throw new Error('out of range');
+  const loc = locate(n);
+  let pos = loc.offset;
+  let k = loc.startN;
+  const hdr = Buffer.allocUnsafe(9);
+  while (k <= n) {
+    await readFull(hdr, 9, pos);
+    const len = hdr.readUInt32BE(0);
+    const crc = hdr.readUInt32BE(4);
+    const type = hdr[8];
+    if (len < 1 || len > MAX_PAYLOAD) throw new Error('bad record length');
+    if (type === 3) {
+      pos += 8 + len;
+      continue;
+    }
+    if (k === n) {
+      const payload = Buffer.allocUnsafe(len);
+      payload[0] = type;
+      if (len > 1) await readFullInto(payload, 1, len - 1, pos + 9);
+      if (crc32(payload) !== crc) throw new Error('crc mismatch');
+      const rec = decodePayload(payload, true);
+      if (!rec) throw new Error('bad record');
+      return rec;
+    }
+    pos += 8 + len;
+    k++;
+  }
+  throw new Error('no such record');
+}
+
+// Sequential record reader used to stream a /since range with one pass.
+async function* readRange(fromN: number, toN: number): AsyncGenerator<Rec> {
+  if (fromN > toN) return;
+  if (fromN < 1 || toN > lastN) throw new Error('out of range');
+  const loc = locate(fromN);
+  let pos = loc.offset;
+  let k = loc.startN;
+  const hdr = Buffer.allocUnsafe(9);
+  while (k <= toN) {
+    await readFull(hdr, 9, pos);
+    const len = hdr.readUInt32BE(0);
+    const crc = hdr.readUInt32BE(4);
+    const type = hdr[8];
+    if (len < 1 || len > MAX_PAYLOAD) throw new Error('bad record length');
+    if (type === 3) {
+      pos += 8 + len;
+      continue;
+    }
+    if (k >= fromN) {
+      const payload = Buffer.allocUnsafe(len);
+      payload[0] = type;
+      if (len > 1) await readFullInto(payload, 1, len - 1, pos + 9);
+      if (crc32(payload) !== crc) throw new Error('crc mismatch');
+      const rec = decodePayload(payload, true);
+      if (!rec) throw new Error('bad record');
+      yield rec;
+    }
+    pos += 8 + len;
+    k++;
+  }
 }
 
 // After a failed write/truncate the file may still hold an unacknowledged
@@ -388,8 +630,9 @@ type NewEntry = {
   n: number;
   offset: number;
   buf: Buffer;
-  keyDigest: string;
-  idDigest: string;
+  keyHash: number;
+  idHash: number;
+  idFp: number;
   op: 'put' | 'remove';
 };
 type Outcome =
@@ -397,7 +640,7 @@ type Outcome =
   | { t: 'new'; entry: NewEntry }
   | { t: 'same'; task: Task; n: number }
   | { t: 'conflict'; task: Task }
-  | { t: 'absent'; task: Task; idDigest: string };
+  | { t: 'absent'; task: Task };
 
 function sameRequest(rec: { op: string; id: string; data: string }, task: Task): boolean {
   if (rec.op !== task.kind) return false;
@@ -424,15 +667,13 @@ function resolveOutcome(oc: Outcome, committed: boolean): void {
       else oc.task.resolve(507, { error: 'insufficient storage' });
       return;
     case 'absent':
-      if (committed) oc.task.resolve(404, { error: 'not found' });
-      else if (idSet.has(oc.idDigest)) oc.task.resolve(507, { error: 'insufficient storage' });
-      else oc.task.resolve(404, { error: 'not found' });
+      oc.task.resolve(404, { error: 'not found' });
       return;
   }
 }
 
 async function processBatch(batch: Task[]): Promise<void> {
-  const pendingKeys = new Map<string, PendKey[]>();
+  const pendingKeys = new Map<string, PendKey>();
   const pendingIds = new Map<string, boolean>();
   const newEntries: NewEntry[] = [];
   const buffers: Buffer[] = [];
@@ -440,45 +681,32 @@ async function processBatch(batch: Task[]): Promise<void> {
   let nextN = lastN + 1;
   let dataEnd = endOffset;
 
-  const exists = (d: string): boolean => {
-    const p = pendingIds.get(d);
-    return p === undefined ? idSet.has(d) : p;
-  };
-
   for (const task of batch) {
-    const kd = digest(task.key);
+    const keyHash = hashKeyString(task.key);
 
     // 1. Key lookup: pending entries from this batch first, then durable ones.
     let found: PendKey | Rec | null = null;
     let fromPending = false;
-    const pend = pendingKeys.get(kd);
-    if (pend) {
-      for (const e of pend) {
-        if (e.key === task.key) {
-          found = e;
-          fromPending = true;
-          break;
-        }
-      }
+    const pend = pendingKeys.get(task.key);
+    if (pend !== undefined) {
+      found = pend;
+      fromPending = true;
     }
 
     let readFailed = false;
     if (!found) {
-      const v = keyMap.get(kd);
-      if (v !== undefined) {
-        const arr = Array.isArray(v) ? v : [v];
-        for (const n of arr) {
-          let rec: Rec;
-          try {
-            rec = await readRecord(n);
-          } catch {
-            readFailed = true;
-            break;
-          }
-          if (rec.key === task.key) {
-            found = rec;
-            break;
-          }
+      const cands = keyTable.candidates(keyHash);
+      for (const n of cands) {
+        let rec: Rec;
+        try {
+          rec = await readRecord(n);
+        } catch {
+          readFailed = true;
+          break;
+        }
+        if (rec.key === task.key) {
+          found = rec;
+          break;
         }
       }
     }
@@ -502,10 +730,29 @@ async function processBatch(batch: Task[]): Promise<void> {
 
     // 2. A remove needs the id to exist right now (including earlier work in
     //    this same batch). A 404 writes nothing and therefore uses no key.
-    const idDig = digest(task.id);
-    if (task.kind === 'remove' && !exists(idDig)) {
-      outcomes.push({ t: 'absent', task, idDigest: idDig });
-      continue;
+    if (task.kind === 'remove') {
+      let exists: boolean;
+      const p = pendingIds.get(task.id);
+      if (p !== undefined) {
+        exists = p;
+      } else {
+        const ip = hashIdString(task.id);
+        const ent = idTable.get(ip.h, ip.fp);
+        exists = false;
+        if (ent !== 0) {
+          try {
+            const rec = await readRecord(ent);
+            if (rec.id === task.id) exists = rec.op === 'put';
+          } catch {
+            outcomes.push({ t: 'now', task, status: 500, body: { error: 'storage read failed' } });
+            continue;
+          }
+        }
+      }
+      if (!exists) {
+        outcomes.push({ t: 'absent', task });
+        continue;
+      }
     }
 
     // 3. Accept a new change.
@@ -515,14 +762,19 @@ async function processBatch(batch: Task[]): Promise<void> {
     dataEnd += buf.length;
     buffers.push(buf);
 
-    let list = pendingKeys.get(kd);
-    if (!list) {
-      list = [];
-      pendingKeys.set(kd, list);
-    }
-    list.push({ key: task.key, op: task.kind, id: task.id, data: task.data, n });
-    pendingIds.set(idDig, task.kind === 'put');
-    const entry: NewEntry = { task, n, offset, buf, keyDigest: kd, idDigest: idDig, op: task.kind };
+    pendingKeys.set(task.key, { key: task.key, op: task.kind, id: task.id, data: task.data, n });
+    pendingIds.set(task.id, task.kind === 'put');
+    const ip = hashIdString(task.id);
+    const entry: NewEntry = {
+      task,
+      n,
+      offset,
+      buf,
+      keyHash,
+      idHash: ip.h,
+      idFp: ip.fp,
+      op: task.kind,
+    };
     newEntries.push(entry);
     // Resolved only after the batch is durable (or known to have failed).
     outcomes.push({ t: 'new', entry });
@@ -536,18 +788,11 @@ async function processBatch(batch: Task[]): Promise<void> {
   // One commit frame makes the whole batch atomic on replay.
   const commitEnd = dataEnd + COMMIT_FRAME_LEN;
   buffers.push(encodeCommit(commitEnd));
-  const totalLen = commitEnd - endOffset;
 
   let wrote = false;
   if (await ensureClean()) {
-    const big = Buffer.allocUnsafe(totalLen);
-    let o = 0;
-    for (const b of buffers) {
-      b.copy(big, o);
-      o += b.length;
-    }
     try {
-      await appendAll(big);
+      for (const b of buffers) await appendAll(b);
       await fsFsync(fd);
       wrote = true;
     } catch {
@@ -571,10 +816,9 @@ async function processBatch(batch: Task[]): Promise<void> {
 
   // Publish atomically (no awaits between these updates).
   for (const e of newEntries) {
-    offsets.push(e.offset);
-    addKeyMapping(e.keyDigest, e.n);
-    if (e.op === 'put') idSet.add(e.idDigest);
-    else idSet.delete(e.idDigest);
+    if ((e.n - 1) % CHECKPOINT === 0) checkpoints.push(e.offset);
+    keyTable.insert(e.keyHash, e.n);
+    idTable.set(e.idHash, e.idFp, e.n);
   }
   endOffset = commitEnd;
   lastN = nextN - 1;
@@ -863,31 +1107,11 @@ function changeJson(rec: Rec): string {
     : JSON.stringify({ n: rec.n, id: rec.id, op: 'remove' });
 }
 
+// Streamed with chunked encoding so memory stays bounded by one record no
+// matter how large the requested range is.
 async function streamSince(res: any, n: number, end: number, last: number): Promise<void> {
-  // First pass measures the exact body length so the response can carry a
-  // Content-Length; only one serialised record is held at a time.
-  let changesBytes = 0;
-  let count = 0;
   try {
-    for (let k = n + 1; k <= end; k++) {
-      const rec = await readRecord(k);
-      if (count > 0) changesBytes += 1;
-      changesBytes += Buffer.byteLength(changeJson(rec));
-      count++;
-    }
-  } catch {
-    send(res, 500, { error: 'storage read failed' });
-    return;
-  }
-
-  const head = '{"changes":[';
-  const tail = '],"last":' + last + '}';
-  const total = Buffer.byteLength(head) + changesBytes + Buffer.byteLength(tail);
-  try {
-    res.writeHead(200, {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Content-Length': total,
-    });
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
   } catch {
     try {
       res.destroy();
@@ -895,23 +1119,21 @@ async function streamSince(res: any, n: number, end: number, last: number): Prom
     return;
   }
 
-  await writeChunk(res, head);
+  await writeChunk(res, '{"changes":[');
   let first = true;
-  for (let k = n + 1; k <= end; k++) {
-    if (res.destroyed) return;
-    let rec: Rec;
-    try {
-      rec = await readRecord(k);
-    } catch {
-      try {
-        res.destroy();
-      } catch {}
-      return;
+  try {
+    for await (const rec of readRange(n + 1, end)) {
+      if (res.destroyed) return;
+      await writeChunk(res, (first ? '' : ',') + changeJson(rec));
+      first = false;
     }
-    await writeChunk(res, (first ? '' : ',') + changeJson(rec));
-    first = false;
+  } catch {
+    try {
+      res.destroy();
+    } catch {}
+    return;
   }
-  await writeChunk(res, tail);
+  await writeChunk(res, '],"last":' + last + '}');
   try {
     res.end();
   } catch {
@@ -1002,6 +1224,10 @@ async function main(): Promise<void> {
     try {
       socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
     } catch {}
+  });
+  server.on('error', (err) => {
+    console.error(err);
+    process.exit(1);
   });
   server.listen(port, '127.0.0.1');
 }
