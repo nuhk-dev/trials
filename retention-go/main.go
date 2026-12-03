@@ -25,7 +25,8 @@ type Server struct {
 	holds      map[string]Hold // replaced, never mutated
 	holdsByCam map[string][]Hold
 
-	snap atomic.Pointer[snapshot]
+	snap    atomic.Pointer[snapshot]
+	scanned chan struct{} // closed once the first snapshot is published
 }
 
 func (s *Server) setHolds(next map[string]Hold) {
@@ -47,14 +48,15 @@ func main() {
 		stateDir:  os.Getenv("STATE_DIR"),
 		clockFile: os.Getenv("CLOCK_FILE"),
 	}
-	if s.stateDir != "" {
-		if _, err := os.Stat(s.stateDir); os.IsNotExist(err) {
-			os.MkdirAll(s.stateDir, 0o755)
-		}
+	s.scanned = make(chan struct{})
+	if err := ensureDir(s.stateDir); err != nil {
+		log.Printf("state dir: %v", err)
 	}
 	pol, holds, damaged, err := loadState(s.stateDir)
 	if damaged {
 		log.Printf("records damaged, deleting nothing: %v", err)
+	} else {
+		removeStaleTemp(s.stateDir)
 	}
 	s.damaged = damaged
 	s.policy = pol

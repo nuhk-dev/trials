@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -155,9 +156,71 @@ func loadState(dir string) (*Policy, map[string]Hold, bool, error) {
 	return p, h, false, nil
 }
 
+// syncDir forces a directory's entries (creates, renames) to the disk.
+// Filesystems that cannot fsync a directory are treated as already durable.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	d.Close()
+	if err != nil && (errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.ENOSYS)) {
+		return nil
+	}
+	return err
+}
+
+// ensureDir makes sure dir exists; every directory it has to create is made
+// durable (the new entry in its parent is fsynced), so a power cut cannot
+// take the records' directory away after a change was answered.
+func ensureDir(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	fi, err := os.Stat(dir)
+	if err == nil {
+		if !fi.IsDir() {
+			return errors.New("state path is not a directory")
+		}
+		return nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	parent := filepath.Dir(dir)
+	if parent != dir {
+		if err := ensureDir(parent); err != nil {
+			return err
+		}
+	}
+	if err := os.Mkdir(dir, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	if err := syncDir(dir); err != nil {
+		return err
+	}
+	if parent != dir {
+		return syncDir(parent)
+	}
+	return nil
+}
+
+// removeStaleTemp drops a temp file left by a save cut short. It was never
+// answered, so it holds nothing that must be kept.
+func removeStaleTemp(dir string) {
+	tmp := filepath.Join(dir, stateFileName+".tmp")
+	if err := os.Remove(tmp); err == nil {
+		syncDir(dir)
+	}
+}
+
 // writeState stores data durably: temp file, fsync, rename, fsync dir.
 // On failure before the rename nothing visible has changed.
 func writeState(dir string, data []byte) error {
+	if err := ensureDir(dir); err != nil {
+		return err
+	}
 	final := filepath.Join(dir, stateFileName)
 	tmp := final + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
@@ -175,13 +238,20 @@ func writeState(dir string, data []byte) error {
 		os.Remove(tmp)
 		return err
 	}
+	// Make the temp file's directory entry durable before it replaces the
+	// records, then make the rename itself durable before answering.
+	if err := syncDir(dir); err != nil {
+		os.Remove(tmp)
+		return err
+	}
 	if err := os.Rename(tmp, final); err != nil {
 		os.Remove(tmp)
 		return err
 	}
-	if d, err := os.Open(dir); err == nil {
-		d.Sync()
-		d.Close()
+	// The rename is done and visible; a failure to sync the directory here
+	// cannot be undone, so it is retried once and otherwise ignored.
+	if err := syncDir(dir); err != nil {
+		syncDir(dir)
 	}
 	return nil
 }

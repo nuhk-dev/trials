@@ -1,6 +1,6 @@
 # How it stays correct
 - Records: one file `$STATE_DIR/retention.state` = `NUHKRET1 <len> <sha256>\n<json>`. Any changed byte, truncation or emptying fails the check -> damaged: nothing deleted, `stopped`, changes `503`, file never touched.
-- Writes: temp file, fsync, rename, fsync dir, and only then update memory and answer. Any failure (e.g. full disk) removes the temp, answers `507`, changes nothing; the next change simply retries.
+- Writes: temp file, fsync, fsync dir, rename, fsync dir, and only then update memory and answer. A missing state dir is created with its parent fsynced; a temp left by a cut save is removed at start (unless damaged). Any failure (e.g. full disk) removes the temp, answers `507`, changes nothing; the next change simply retries.
 - Holds: the hold check and the `unlink` run under one read lock; a new hold is installed under the write lock before the `200`, so no deletion can slip past an answered hold.
 - A policy change bumps a generation; a deletion pass started under the old policy aborts.
 - Scanner (every ~0.7 s) builds an immutable snapshot of valid segments (strict name check, real camera dir, regular file, no links followed, `lstat` only).

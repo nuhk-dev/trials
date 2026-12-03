@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const maxBody = 1 << 20
@@ -275,6 +276,14 @@ func (s *Server) getHolds(w http.ResponseWriter) {
 }
 
 func (s *Server) getStatus(w http.ResponseWriter) {
+	// Right after a (re)start, wait briefly for the first scan so the counts
+	// are real rather than empty.
+	if s.scanned != nil {
+		select {
+		case <-s.scanned:
+		case <-time.After(5 * time.Second):
+		}
+	}
 	free, err := freeBytes(s.videoDir)
 	if err != nil {
 		free = 0

@@ -153,8 +153,15 @@ func scanCamera(path string, idx int32, snap *snapshot) {
 }
 
 func (s *Server) scanLoop() {
+	first := true
 	for {
 		s.snap.Store(scanVideo(s.videoDir))
+		if first {
+			first = false
+			if s.scanned != nil {
+				close(s.scanned)
+			}
+		}
 		time.Sleep(700 * time.Millisecond)
 	}
 }
