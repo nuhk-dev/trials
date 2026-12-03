@@ -1,0 +1,14 @@
+# How it stays correct
+- One `CameraSession` per connection attempt, one `SinkOut` (recorder connection) per session; nothing is shared between cameras, and errors end only their own session.
+- The camera stream is parsed in one loop: `$` packets by length, RTSP messages by header + `Content-Length`; anything else ends the session.
+- Requests are matched to responses only by `CSeq`; a 401 is answered once (Digest preferred), and once more for `stale=true`; any other non-2xx ends the session.
+- The depacketizer marks a frame `broken` on a sequence gap (in-progress frame and the post-gap frame), a bad STAP-A, an FU-A without start/end, or an unsupported NAL type.
+- A frame finishes on the marker bit or on a new timestamp, and is handed on at once (no timers), so delivery latency is one packet.
+- Any lost or dropped frame (broken, before the first SR, negative PTS, queue over 8 MB, no recorder) sets `needKey`; nothing more goes out until a keyframe is written.
+- SPS/PPS are removed from frames and kept as the configuration (SDP `sprop-parameter-sets` first); `C` is sent whenever it differs from the last one sent on that connection.
+- SPS width and height are parsed after removing emulation-prevention bytes, with cropping; a size change retires the connection and opens a new one with `H`.
+- PTS = unwrapped RTP timestamp minus the first SR's RTP timestamp (signed 32-bit step unwrap); epoch = SR NTP time as Unix ms, rounded down.
+- Backpressure: Node's `writableLength` is the queued amount; frames that would push it over 8 MiB are dropped, so memory is bounded per camera.
+- The recorder is reconnected at most once a second, lazily at the next keyframe; each new connection starts with `H`, `C` and a keyframe.
+- At session end the recorder socket gets `end()` (flushes queued frames) and is destroyed after 0.9 s at most.
+- Reconnect to cameras: 1 s, doubling to 30 s on failures, back to 1 s after a session that passed on a frame. No RTP for 5 s (counted from connect) ends a session.
