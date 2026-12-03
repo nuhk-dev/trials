@@ -1,0 +1,11 @@
+# How it stays correct
+- Records (policy + holds) live in one file in `$STATE_DIR`: a magic line, one JSON line, a sha256 line. Writes go to a temp file, fsync, rename, fsync dir; the answer is sent only after that, so answered changes survive a power cut.
+- On start the file must hash-check and round-trip byte for byte; otherwise `damaged`: nothing is deleted, changes get 503, the file is never touched. The file is also re-read and compared to the last written bytes before every deletion pass and every change, so damage while running is caught too.
+- A failed write (full state disk) returns 507 and leaves memory unchanged; the next change simply tries again.
+- No policy or damaged records: state `stopped`, no deletion of any kind.
+- Everything runs on one thread with synchronous file calls, so a hold answered 200 is already in memory before any later deletion; every unlink re-checks the hold list first.
+- Segments: strict name regex, camera must be a real directory, file must be a regular file (lstat, never followed); both are re-lstat'ed right before unlink. Anything else is never touched.
+- Full scan every second (age rule, status counts); free space checked every 100 ms (reserve rule).
+- Space: oldest start first across cameras, first those ended more than `min` ago, then the rest; held ones skipped; statfs after each unlink, stop as soon as free >= reserve (freed bytes are counted so a lagging statfs cannot cause over-deletion).
+- Time = clock file, capped at newest segment end + 10 min; unreadable clock = no age deletion and everything inside `min`.
+- A failed unlink is logged and skipped; the pass continues with the next segment.
