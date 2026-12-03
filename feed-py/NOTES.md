@@ -1,0 +1,12 @@
+# How it stays correct
+- Storage is SQLite (`$DATA_DIR/feed.db`), rollback journal (TRUNCATE) with `synchronous=EXTRA`: a commit is on disk before anything is answered or shown; a power cut rolls back only unanswered, unseen work.
+- One writer thread owns all writes. Puts/removes queue up and are committed in batches (group commit), one fsync set per batch, which gives the throughput with 16 writers.
+- Numbers are assigned as last+1 inside the transaction; a failed transaction rolls back entirely, so no gaps. `last` (what readers see) moves only after COMMIT returns.
+- If COMMIT reports an error, the writer reopens the database and checks MAX(n): if the batch landed it is answered 200, otherwise every op is retried alone so that pure lookups (key replays, 409, 404) still answer and the rest get 507.
+- Keys live in a UNIQUE column of the changes table, so retries are recognised for ever and across restarts; the stored op/id/data is compared to decide 200-with-old-n or 409. A 404 remove writes nothing, so its key is not used up.
+- `live(id)` tracks ids that exist now, for the remove 404 check.
+- Disk full: SQLite returns FULL/IOERR, the transaction rolls back, the answer is 507. Every new batch tries again, so writing resumes when space returns. Reads and startup write nothing new.
+- Memory: data stays on disk; only a small cache of recent encoded changes (<= 2048 items / 4M chars) and SQLite page caches (2 MB each) are in memory. A single `/since` answer is also capped at about 1M characters (it returns fewer than `limit` then; "at most limit").
+- HTTP is a small asyncio server: every client is its own coroutine with idle/body/write timeouts, waiting readers park on futures woken on each commit, older ranges are read on a 4-thread pool with per-thread connections.
+- Startup only opens the database and reads MAX(n), so it listens within a second; SQLite rolls back any hot journal itself.
+- No temp files: `temp_store=MEMORY`; nothing is written outside `$DATA_DIR`.
