@@ -1,0 +1,12 @@
+# How it stays correct
+- One asyncio event loop. Each request is checked and decided in a single synchronous step, so of simultaneous acquires exactly one wins.
+- Every change writes the camera's full state (`max token, holder, token, expiry`) as one JSON line to `$DATA_DIR/leases.log`.
+- Group commit: a single flusher writes all pending lines and fsyncs, in a worker thread; many requests share one fsync, so a slow disk still gives well over 10 acquires a second.
+- No answer is sent until the log is fsynced up to every change made so far, so nothing a client saw (a token, a holder, a 200 from `/write`) can be lost by `kill -9`.
+- Startup replays the log (last line per camera wins), drops a torn final line, writes a compacted copy to a temp file, fsyncs it, renames it over the log and fsyncs the folder.
+- The highest token ever issued per camera is kept forever, even after release or expiry, so tokens only rise for the life of the folder.
+- Expiry is stored as absolute wall-clock milliseconds, so the clock keeps running while the program is down and restarting never changes a lease.
+- `/write` answers 200 only when the token equals that highest token.
+- Slow or silent clients only hold their own coroutine; idle connections are dropped after 120 s.
+- Bodies over 64 KiB get 413 and the connection is closed; bad JSON or field types get 400 (floats and booleans are not whole numbers).
+- Standard library only; `requirements.txt` has no packages.
