@@ -9,7 +9,7 @@
   a bad key is dropped alone; a kid seen twice is stored as unusable.
 - Key set lives in an atomic pointer: checks with known kids never wait on the network.
 - Background fetch every 5 s (start to start) after success, 1 s after failure; 2 s timeout, 256 KB cap, no redirects, only 200.
-  Newer fetches win (sequence numbers); a failed fetch keeps the last good set. Removed keys vanish within ~5 s.
+  A set that is not strict JSON, has no `keys` array of objects, or has no usable key is a failed fetch: the last good set stays.
+  Newer fetches win (sequence numbers). Removed keys vanish within ~5 s.
 - Unknown kid: join or schedule one shared on-demand fetch, started at most once a second overall; the check waits, then rechecks.
-- HTTP server has header/read/write timeouts and a 1 MB body cap; one goroutine per connection, so slow clients block nobody.
-- Standard library only (Go 1.24 crypto); nothing is written to disk.
+- HTTP server has header/read/write timeouts and a 1 MB body cap; one goroutine per connection, so slow clients block nobody. Stdlib only; nothing on disk.

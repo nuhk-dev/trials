@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdh"
 	"crypto/ecdsa"
@@ -9,7 +8,6 @@ import (
 	"crypto/elliptic"
 	"crypto/rsa"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"io"
 	"math/big"
@@ -177,49 +175,54 @@ func (f *fetcher) download() (*keySet, error) {
 	return parseJWKS(body)
 }
 
+// parseJWKS accepts only a well-formed key set: strict JSON (valid UTF-8, no
+// repeated names), an object whose "keys" is an array of objects, holding at
+// least one usable key. Anything else is a failed fetch, so the last good set
+// is kept. Individual bad keys inside a valid set are just left unusable.
 func parseJWKS(data []byte) (*keySet, error) {
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(data, &top); err != nil || top == nil {
+	v, err := parseStrict(data)
+	if err != nil {
+		return nil, errors.New("key set is not valid JSON")
+	}
+	top, ok := v.(map[string]any)
+	if !ok {
 		return nil, errors.New("key set is not an object")
 	}
-	raw, ok := top["keys"]
-	raw = bytes.TrimSpace(raw)
-	if !ok || len(raw) == 0 || raw[0] != '[' {
-		return nil, errors.New("keys is not an array")
-	}
-	var arr []json.RawMessage
-	if err := json.Unmarshal(raw, &arr); err != nil {
+	arr, ok := top["keys"].([]any)
+	if !ok {
 		return nil, errors.New("keys is not an array")
 	}
 	ks := &keySet{keys: make(map[string]*jwkEntry)}
 	counts := make(map[string]int)
-	for _, r := range arr {
-		kid, ent := parseJWK(r)
+	for _, e := range arr {
+		m, ok := e.(map[string]any)
+		if !ok {
+			return nil, errors.New("key is not an object")
+		}
+		kid, ent := parseJWK(m)
 		if kid == "" {
 			continue
 		}
 		counts[kid]++
 		ks.keys[kid] = ent
 	}
+	usable := 0
 	for kid, c := range counts {
 		if c > 1 {
 			ks.keys[kid] = nil
+		} else if ks.keys[kid] != nil {
+			usable++
 		}
+	}
+	if usable == 0 {
+		return nil, errors.New("key set has no usable key")
 	}
 	return ks, nil
 }
 
-// parseJWK returns the key's kid ("" if none or unparseable) and the usable
-// key, or nil if the key breaks any rule.
-func parseJWK(raw []byte) (string, *jwkEntry) {
-	v, err := parseStrict(raw)
-	if err != nil {
-		return "", nil
-	}
-	m, ok := v.(map[string]any)
-	if !ok {
-		return "", nil
-	}
+// parseJWK returns the key's kid ("" if none) and the usable key, or nil if
+// the key breaks any rule.
+func parseJWK(m map[string]any) (string, *jwkEntry) {
 	kid, _ := m["kid"].(string)
 	if kid == "" {
 		return "", nil
