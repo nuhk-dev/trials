@@ -1,0 +1,10 @@
+# How Segments stays correct
+
+- One reader thread per connection parses messages and applies the rules. Each frame is held until the next one arrives, because only then is its duration known. A broken timeline (PTS jump, configuration change, connection end) gives the held frame the previous duration, or 3600.
+- Completed frames are written as a `moof`+`mdat` fragment once the oldest one is 0.35 s old, or at 4 MiB. So everything except the held frame reaches the page cache well within 1 s (the kill rule).
+- A segment is written to `<camera>/.<start>-<random>.part`. A per-connection syncer thread fsyncs open files every 0.3 s. On a file's first sync it also fsyncs the camera directory (and `$VIDEO_DIR` on that connection's first sync). Data is therefore durable well within 2 s (the power-cut rule).
+- To finish a segment, the syncer truncates the file to its last complete fragment, fsyncs it, hard-links it to `<start>-<length>.mp4`, unlinks the temporary name and fsyncs the directory. A link never replaces an existing name, so a named segment is never changed. If links are unsupported, it falls back to rename after checking that the name is free.
+- On start, temporary files are listed and then the port is opened at once. A background thread checks every fragment: box layout, `mfhd` sequence, `tfdt` continuity, `trun` against `mdat` size, and the NAL length structure of each sample. It cuts the file after the last good fragment, then names it from the start in the file name and the sum of the sample durations. A file with no good fragment is deleted. Every step can be repeated safely if the program is killed again.
+- Disk full: a failed write ends the segment. Its complete fragments are kept and named; any partial fragment is truncated away. Frames are dropped until the next keyframe, which retries with a new file, so recording resumes by itself on the connection.
+- Each connection's errors only end that connection. The camera registry ends an older connection for the same camera, which closes out its segment like a normal close.
+- Memory: at most about 0.35 s or 4 MiB of frames is buffered per camera, plus one message (at most 4 MiB).
