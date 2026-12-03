@@ -1,0 +1,12 @@
+# How it stays correct
+- One append-only file `$DATA_DIR/feed.log`; each record is `len, crc32c, n, op, key, id, data`.
+- A single writer goroutine takes batches of requests (group commit), assigns the next numbers, writes them with one `pwrite` and one `fsync`.
+- Only after the fsync succeeds are the records published to readers and answered `200`; so anything seen or acknowledged is on disk.
+- If the write or fsync fails (disk full), the file is truncated back to the last durable size, the batch gets `507` and its numbers are reused: no gaps. If even the truncate fails, every later batch retries it first and answers `507` until it works, so writing resumes by itself when space returns.
+- On start the log is scanned; the longest prefix of valid records (good CRC, numbers 1,2,3,...) is kept and any torn tail is cut off.
+- Keys: an in-memory map of a 128-bit hash of each key to the `n` it produced, rebuilt at start. A hit is checked against the full record on disk: same request returns that `n`, else `409`. A `404` remove writes nothing, so the key stays free.
+- Existing ids are a set of 128-bit id hashes, updated only on commit; a batch sees its own earlier changes.
+- Memory per change is about one file offset plus two hash map entries; data is never kept in memory. `/since` streams records from the file one at a time.
+- Waiting readers block on a channel closed at each commit (plus timer and client disconnect); they hold no locks.
+- `n` above `last` is `410`; `last` only ever grows, as only durable records are counted.
+- The listener is opened before recovery; requests wait until the log has been scanned.
