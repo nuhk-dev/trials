@@ -1,0 +1,11 @@
+# How it stays correct
+- Records: one file in `$STATE_DIR`, a header with the SHA-256 of a JSON body (policy + holds). Changes write a temp file, fsync, rename, fsync the directory, and only then answer 200; a power cut leaves the old or the new file, both whole.
+- Any read error, checksum mismatch, truncation or empty file means "damaged": no deletion, `state` "stopped", changes 503, the file is never rewritten. A running check also compares the file to what was last written.
+- A failed write (disk full) removes the temp file, changes nothing in memory and answers 507; the next change simply tries again.
+- One mutex guards policy and holds and is held across every single unlink, together with a hold check, so no answered hold can race a deletion.
+- Only `<cam>/<13 digits>-<1..60000>.mp4` regular files in real camera directories are touched; both are lstat'ed right before `unlink(2)` (never rmdir, never through a link).
+- Space (rule 2): checked every 100 ms with statfs (`Bavail`); a fresh scan sorts segments past their `min` first, then the rest, oldest start first, and statfs is re-read before each unlink so deletion stops as soon as free >= reserve.
+- Age (rule 3): pass every 500 ms; the condition is re-checked under the lock with the current policy and a re-read clock.
+- Time comes only from `$CLOCK_FILE`, capped at newest segment end + 10 min; unreadable clock: no age deletion and every segment counts as inside `min`.
+- Per-file failures are skipped, never abort a pass. Status counts come from a scan every second; `free` is read live.
+- Memory: segments are small structs sharing camera strings; directories are read in chunks; GOMEMLIMIT set to 120 MB.
