@@ -5,7 +5,7 @@
 - Sub: add to the topic's set and queue `{"sub", "last"}` in the same step, so exactly the messages above `last` follow, in order.
 - Unsub removes from the set before queueing its answer, so nothing of that topic follows the answer.
 - Each client has one FIFO queue (replies + messages) drained by its own writer task; publishers never await a client.
-- The queue counts messages and data size; over 1000 or 1 MiB the client is dropped at once: close 1013 written, abort after 1.5 s.
+- A message waits from enqueue until the client pongs a ping written after it (socket buffers hide unread data); over 1000 waiting or 1 MiB of data, the client is dropped at once: close 1013, abort after 1.5 s.
 - Writes are whole frames, so pings, pongs and close frames go straight to the transport without splitting a frame.
 - Transport buffer is capped at 256 KiB per client; frames are shared bytes, so slow clients cost little memory.
 - Heartbeat: ping every 2 s; nothing received for 10 s closes the client; every server close aborts after 1.5 s.

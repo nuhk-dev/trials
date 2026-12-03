@@ -138,9 +138,19 @@ class WsClient:
         self.writer: asyncio.StreamWriter = writer
         self.transport: asyncio.WriteTransport = writer.transport  # type: ignore[assignment]
         self.loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
-        self.queue: deque[tuple[bytes, int]] = deque()
-        self.pending_n: int = 0
-        self.pending_bytes: int = 0
+        self.queue: deque[tuple[bytes, int, int]] = deque()
+        # Cumulative counters (messages, data bytes): enqueued, written to the
+        # transport, and confirmed read by the client (via an ack ping's pong).
+        self.enq_n: int = 0
+        self.enq_bytes: int = 0
+        self.wr_n: int = 0
+        self.wr_bytes: int = 0
+        self.ack_n: int = 0
+        self.ack_bytes: int = 0
+        self.ack_seq: int = 0
+        self.ack_token: bytes | None = None
+        self.ack_ping_n: int = 0
+        self.ack_ping_bytes: int = 0
         self.wake: asyncio.Event = asyncio.Event()
         self.topics: set[str] = set()
         self.close_sent: bool = False
@@ -149,17 +159,48 @@ class WsClient:
 
     # -- outgoing
 
-    def enqueue(self, frame: bytes, size: int) -> None:
+    def enqueue(self, frame: bytes, size: int, count: int = 0) -> None:
+        """Queue a frame. `count` is 1 for topic messages, 0 for replies.
+
+        A message waits for the client from the moment it is queued until the
+        client answers a ping written after it, so messages sitting in the
+        transport or kernel buffers of a client that is not reading still count.
+        """
         if self.close_sent:
             return
-        self.queue.append((frame, size))
-        self.pending_n += 1
-        self.pending_bytes += size
-        if self.pending_n > SLOW_MSGS or self.pending_bytes > SLOW_BYTES:
+        self.queue.append((frame, size, count))
+        self.enq_n += count
+        self.enq_bytes += size
+        if (
+            self.enq_n - self.ack_n > SLOW_MSGS
+            or self.enq_bytes - self.ack_bytes > SLOW_BYTES
+        ):
             STATE.dropped += 1
             self.initiate_close(1013)
             return
         self.wake.set()
+
+    def send_ack_ping(self) -> None:
+        """Ping after the frames written so far; its pong confirms they were read."""
+        if self.close_sent or self.ack_token is not None:
+            return
+        if self.wr_n == self.ack_n and self.wr_bytes == self.ack_bytes:
+            return
+        if self.transport.is_closing():
+            return
+        self.ack_seq += 1
+        token = b"a" + struct.pack("!Q", self.ack_seq)
+        self.ack_token = token
+        self.ack_ping_n = self.wr_n
+        self.ack_ping_bytes = self.wr_bytes
+        self.transport.write(build_frame(0x9, token))
+
+    def on_pong(self, payload: bytes) -> None:
+        if self.ack_token is not None and payload == self.ack_token:
+            self.ack_token = None
+            self.ack_n = self.ack_ping_n
+            self.ack_bytes = self.ack_ping_bytes
+            self.send_ack_ping()
 
     def write_now(self, frame: bytes) -> None:
         # Every transport write is a whole frame, so direct writes never split one.
@@ -180,8 +221,6 @@ class WsClient:
         self.close_sent = True
         self.detach()
         self.queue.clear()
-        self.pending_n = 0
-        self.pending_bytes = 0
         self.write_now(close_frame(code))
         self.wake.set()
         self.abort_handle = self.loop.call_later(CLOSE_GRACE, self.transport.abort)
@@ -198,12 +237,13 @@ class WsClient:
                 if self.close_sent or tr.is_closing():
                     return
                 while self.queue:
-                    frame, size = self.queue.popleft()
-                    self.pending_n -= 1
-                    self.pending_bytes -= size
+                    frame, size, count = self.queue.popleft()
+                    self.wr_n += count
+                    self.wr_bytes += size
                     tr.write(frame)
                     if tr.get_write_buffer_size() >= WRITE_HIGH:
                         break
+                self.send_ack_ping()
                 await self.writer.drain()
         except (ConnectionError, OSError):
             return
@@ -304,6 +344,7 @@ class WsClient:
                 self.write_now(build_frame(0xA, payload))
                 continue
             if op == 0xA:
+                self.on_pong(payload)
                 continue
 
             # Text data (first fragment or continuation).
@@ -539,7 +580,7 @@ def do_publish(body: bytes) -> tuple[int, dict[str, Any]]:
         frame = text_frame({"topic": topic, "n": n, "data": data})
         size = len(data)
         for c in list(t.subs):
-            c.enqueue(frame, size)
+            c.enqueue(frame, size, 1)
     return 200, {"n": n}
 
 
