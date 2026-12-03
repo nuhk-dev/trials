@@ -1,0 +1,13 @@
+# How it stays correct
+- Default is refusal: `check` returns 200 only at the very end, after every rule passed; any parse error, missing field or odd type is 401.
+- Own strict JSON parser (jsonstrict.go): valid UTF-8, no repeated names at any depth, no lone surrogates, numbers kept verbatim; used for body, header, payload and key set.
+- base64url is accepted only if it re-encodes to the exact same text (canonical, no padding, no stray characters).
+- Header: alg in {RS256, ES256, EdDSA}, typ "at+jwt" (ASCII case-insensitive), non-empty kid, no crit; jku/jwk/x5u/x5c are ignored, never fetched.
+- Key kind is tied to alg (RSA >= 2048 bits, P-256 point validated via crypto/ecdh, 32-byte Ed25519); key alg/use checked; duplicated kids and unparseable keys become "known but unusable" entries without affecting other keys.
+- Time rules use only the clock file, re-read every check; unreadable or non-integer clock gives 503.
+- One fetcher goroutine: fetch at start, every 5 s after success, every 1 s after failure, 2 s timeout, no redirects, 256 KB cap; failures keep the last good set.
+- Key set is swapped atomically; known-kid checks never wait on the network.
+- Unknown kid: the check asks for a fetch that starts after it and waits (max 5 s, or until the client leaves); fetch starts are at least 1 s apart, so unknown kids are coalesced.
+- No good fetch in the last 20 s (monotonic clock), or never: 503.
+- Listener opens before the first fetch; server read/write timeouts and per-connection goroutines mean slow clients block nothing.
+- Order: 404 path, 405 method, 400 body (exactly token/action/camera strings), 503 clock/keys, 401 token, 403 grants, 200 {"sub"}.
