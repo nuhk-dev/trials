@@ -5,7 +5,22 @@
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as crypto from "node:crypto";
+import * as v8 from "node:v8";
+import * as vm from "node:vm";
 import { performance } from "node:perf_hooks";
+
+// A way to run a full garbage collection now and then, so the heap (and RSS)
+// stays small with tens of thousands of segments. Best effort.
+let runGc: (() => void) | null = null;
+try {
+  v8.setFlagsFromString("--expose-gc");
+  const g = vm.runInNewContext("gc");
+  if (typeof g === "function") runGc = g as () => void;
+} catch {
+  runGc = null;
+}
+const GC_EVERY_MS = 2000;
+let lastGcAt = 0;
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -66,6 +81,7 @@ interface Seg {
   size: number;
   blocks: number;
   gone: boolean;
+  seen: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -204,11 +220,11 @@ type FileRead =
   | { kind: "error" }
   | { kind: "bytes"; buf: Buffer };
 
-function readStateFile(): FileRead {
+function readStateFile(path: string = STATE_FILE): FileRead {
   try {
-    const st = fs.lstatSync(STATE_FILE);
+    const st = fs.lstatSync(path);
     if (!st.isFile()) return { kind: "error" };
-    return { kind: "bytes", buf: fs.readFileSync(STATE_FILE) };
+    return { kind: "bytes", buf: fs.readFileSync(path) };
   } catch (e) {
     const code = (e as { code?: string }).code;
     if (code === "ENOENT") return { kind: "absent" };
@@ -232,8 +248,25 @@ function rebuildHoldIndex(): void {
 function tryLoad(): void {
   const r = readStateFile();
   if (r.kind === "absent") {
-    records = { policy: null, holds: new Map() };
-    lastBytes = null;
+    // A power cut can, on some file systems, lose the rename's target name.
+    // A complete, checksummed temp file is then the latest saved records.
+    const t = readStateFile(STATE_TMP);
+    const rec = t.kind === "bytes" ? decodeRecords(t.buf) : null;
+    if (t.kind === "bytes" && rec !== null) {
+      records = rec;
+      lastBytes = null;
+      try {
+        fs.renameSync(STATE_TMP, STATE_FILE);
+        fsyncPath(STATE_FILE);
+        fsyncPath(STATE_DIR);
+        lastBytes = t.buf;
+      } catch {
+        // keep it in memory; the next change stores it under the real name
+      }
+    } else {
+      records = { policy: null, holds: new Map() };
+      lastBytes = null;
+    }
     loaded = true;
     damaged = false;
   } else if (r.kind === "error") {
@@ -265,13 +298,15 @@ function checkRecords(): void {
   else damaged = lastBytes === null || !r.buf.equals(lastBytes);
 }
 
-function fsyncDir(dir: string): void {
+// Forces a file or directory to the disk. Best effort; true when it worked.
+function fsyncPath(p: string): boolean {
   let fd = -1;
   try {
-    fd = fs.openSync(dir, "r");
+    fd = fs.openSync(p, "r");
     fs.fsyncSync(fd);
+    return true;
   } catch {
-    // best effort
+    return false;
   } finally {
     if (fd >= 0) {
       try {
@@ -296,6 +331,8 @@ function persist(next: Records): boolean {
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = -1;
+    // Make the temp file's name durable too, then swap it in atomically.
+    fsyncPath(STATE_DIR);
     fs.renameSync(STATE_TMP, STATE_FILE);
   } catch {
     if (fd >= 0) {
@@ -312,7 +349,9 @@ function persist(next: Records): boolean {
     }
     return false;
   }
-  fsyncDir(STATE_DIR);
+  // Force the file under its final name and the directory entry before answering.
+  fsyncPath(STATE_FILE);
+  fsyncPath(STATE_DIR);
   records = next;
   lastBytes = buf;
   rebuildHoldIndex();
@@ -362,58 +401,114 @@ function cmpSeg(a: Seg, b: Seg): number {
   return 0;
 }
 
-function scan(): void {
-  const out: Seg[] = [];
+// The index is kept between scans: one Seg per segment file, reused while the
+// file exists, so a rescan allocates almost nothing that lives on. Directory
+// entries are read one at a time (opendir) so they die young.
+const camMaps = new Map<string, Map<string, Seg>>();
+let scanGen = 0;
+let indexDirty = false;
+
+function scanCamera(cam: string, m: Map<string, Seg>, gen: number): number | null {
+  const dir = VIDEO_DIR + "/" + cam;
   let newest: number | null = null;
-  let camEnts: fs.Dirent[] = [];
+  let d: fs.Dir;
   try {
-    camEnts = fs.readdirSync(VIDEO_DIR, { withFileTypes: true });
+    const ds = fs.lstatSync(dir);
+    if (!ds.isDirectory()) return null;
+    d = fs.opendirSync(dir);
   } catch {
-    camEnts = [];
+    return null;
   }
-  for (const ce of camEnts) {
-    if (!ce.isDirectory()) continue; // symlinks are not directories here
-    const cam = String(ce.name);
-    if (!CAM_RE.test(cam)) continue;
-    const dir = VIDEO_DIR + "/" + cam;
-    let ents: fs.Dirent[];
-    try {
-      const ds = fs.lstatSync(dir);
-      if (!ds.isDirectory()) continue;
-      ents = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const fe of ents) {
-      if (!fe.isFile()) continue;
+  try {
+    for (;;) {
+      const fe = d.readSync();
+      if (fe === null) break;
+      if (fe.isDirectory() || fe.isSymbolicLink()) continue;
       const name = String(fe.name);
-      const m = SEG_RE.exec(name);
-      if (m === null) continue;
-      const len = Number(m[2]);
-      if (len < 1 || len > MAX_LEN) continue;
-      const start = Number(m[1]);
+      let s = m.get(name);
+      let start = 0;
+      let len = 0;
+      if (s === undefined) {
+        const mm = SEG_RE.exec(name);
+        if (mm === null) continue;
+        len = Number(mm[2]);
+        if (len < 1 || len > MAX_LEN) continue;
+        start = Number(mm[1]);
+      }
       let st: fs.Stats | undefined;
       try {
-        st = fs.lstatSync(dir + "/" + name);
+        st = fs.lstatSync(dir + "/" + name, { throwIfNoEntry: false });
       } catch {
         continue;
       }
       if (st === undefined || !st.isFile()) continue;
-      const end = start + len;
-      if (newest === null || end > newest) newest = end;
-      out.push({
-        cam,
-        name,
-        start,
-        end,
-        size: st.size,
-        blocks: typeof st.blocks === "number" ? st.blocks : 0,
-        gone: false,
-      });
+      const blocks = typeof st.blocks === "number" ? st.blocks : 0;
+      if (s === undefined) {
+        s = { cam, name, start, end: start + len, size: st.size, blocks, gone: false, seen: gen };
+        m.set(name, s);
+        indexDirty = true;
+      } else {
+        s.size = st.size;
+        s.blocks = blocks;
+        s.gone = false;
+        s.seen = gen;
+      }
+      if (newest === null || s.end > newest) newest = s.end;
+    }
+  } catch {
+    // directory vanished or unreadable mid-way: keep what was read
+  } finally {
+    try {
+      d.closeSync();
+    } catch {
+      // ignore
     }
   }
-  out.sort(cmpSeg);
-  index = out;
+  return newest;
+}
+
+function scan(): void {
+  scanGen++;
+  const gen = scanGen;
+  let newest: number | null = null;
+  const cams: string[] = [];
+  try {
+    for (const ce of fs.readdirSync(VIDEO_DIR, { withFileTypes: true })) {
+      if (!ce.isDirectory()) continue; // symlinks are not directories here
+      const cam = String(ce.name);
+      if (CAM_RE.test(cam)) cams.push(cam);
+    }
+  } catch {
+    // video dir unreadable: no segments
+  }
+  for (const cam of cams) {
+    let m = camMaps.get(cam);
+    if (m === undefined) {
+      m = new Map<string, Seg>();
+      camMaps.set(cam, m);
+    }
+    const n = scanCamera(cam, m, gen);
+    if (n !== null && (newest === null || n > newest)) newest = n;
+  }
+  // Drop everything not seen in this scan.
+  for (const [cam, m] of camMaps) {
+    for (const [name, s] of m) {
+      if (s.seen !== gen) {
+        m.delete(name);
+        indexDirty = true;
+      }
+    }
+    if (m.size === 0) camMaps.delete(cam);
+  }
+  if (indexDirty) {
+    const arr: Seg[] = [];
+    for (const m of camMaps.values()) {
+      for (const s of m.values()) arr.push(s);
+    }
+    arr.sort(cmpSeg);
+    index = arr;
+    indexDirty = false;
+  }
   newestEnd = newest;
   lastScanAt = performance.now();
 }
@@ -523,6 +618,11 @@ function tick(): void {
       agePass();
     }
     spacePass();
+    const t = performance.now();
+    if (runGc !== null && t - lastGcAt >= GC_EVERY_MS) {
+      lastGcAt = t;
+      runGc();
+    }
   } catch (e) {
     console.error("tick error:", e);
   } finally {
