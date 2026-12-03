@@ -1,0 +1,14 @@
+# How it stays correct
+- One asyncio task per camera; each session owns its own RTSP socket and its own recorder writer, so one camera's trouble never touches another.
+- A single reader per RTSP socket demultiplexes `$` packets, responses (matched to waiting requests by CSeq) and camera requests (answered `501`); anything unparseable ends the session.
+- Requests: CSeq +1 each; a `401` is answered once with Digest (preferred, MD5, `qop=auth` if offered) or Basic, then credentials go on every request; `stale=true` retries once.
+- Control/aggregate URLs are resolved with an RFC 3986 implementation (`*` = base; base = Content-Base, Content-Location, described URL).
+- Keepalive GET_PARAMETER at 80% of timeout/3; no RTP for 5 s, a non-2xx, EOF or bad data ends the session; reconnect backoff 1 s doubling to 30 s, reset after a session that passed a frame.
+- Depacketizer: any sequence gap marks the in-progress frame and the next packet's frame lost and sets "need keyframe"; unknown NAL types, broken STAP-A or FU-A also lose the frame. Lost frames are never emitted.
+- Frames are emitted on the marker bit or on a timestamp change; SPS/PPS are removed from frames and kept as the configuration (seeded from sprop-parameter-sets).
+- Nothing is emitted before the first RTCP SR; PTS = unwrapped timestamp minus the SR's unwrapped RTP timestamp; negative PTS is dropped; epoch = SR NTP time in Unix ms.
+- Width/height come from a full SPS parse (high profiles, scaling lists, cropping units).
+- The recorder writer has its own queue (bounded at 8 MB counted in message bytes); over the limit, frames are dropped until a keyframe fits. The camera reader never waits on it.
+- A recorder connection starts with H, then C, then a keyframe; C is resent when SPS/PPS change; a size change closes and reopens with a fresh H.
+- A failed recorder write keeps the unsent head frame; a reconnect (at most once a second) skips to a keyframe and starts again with H and C.
+- At session end the writer flushes its queue and closes; if the recorder makes no progress for 0.5 s or is down, it is closed at once.
