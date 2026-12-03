@@ -304,6 +304,39 @@ function readBody(req: IncomingMessage): Promise<BodyResult> {
   });
 }
 
+function decodeQueryPart(s: string): string {
+  const t = s.replace(/\+/g, " ");
+  try {
+    return decodeURIComponent(t);
+  } catch {
+    // malformed percent escape: decode what can be decoded, keep the rest
+    return t.replace(/(%[0-9A-Fa-f]{2})+/g, (m) => {
+      try {
+        return decodeURIComponent(m);
+      } catch {
+        return m;
+      }
+    });
+  }
+}
+
+// Value of the first "camera" query parameter from the raw request target,
+// or null when absent. Parsed by hand so that nothing (e.g. a raw '#') is
+// dropped from the value.
+function queryCamera(rawUrl: string): string | null {
+  const q = rawUrl.indexOf("?");
+  if (q < 0) return null;
+  const qs = rawUrl.slice(q + 1);
+  for (const part of qs.split("&")) {
+    if (part === "") continue;
+    const eq = part.indexOf("=");
+    const key = decodeQueryPart(eq < 0 ? part : part.slice(0, eq));
+    if (key !== "camera") continue;
+    return decodeQueryPart(eq < 0 ? "" : part.slice(eq + 1));
+  }
+  return null;
+}
+
 const POST_ROUTES: Record<string, (b: any) => Result> = {
   "/acquire": acquire,
   "/renew": renew,
@@ -327,7 +360,31 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       send(res, 405, { error: "method not allowed" }, { allow: "GET" });
       return;
     }
-    const r = lease(url.searchParams.get("camera"));
+    let camera = queryCamera(req.url || "/");
+    if (camera === null) {
+      // Lenient fallback: a client that put the camera in a JSON body.
+      const body = await readBody(req);
+      if (body.kind === "big") {
+        send(res, 413, { error: "body too large" }, { connection: "close" });
+        req.resume();
+        const t = setTimeout(() => req.socket.destroy(), 2000);
+        t.unref();
+        return;
+      }
+      if (body.kind === "err") {
+        req.socket.destroy();
+        return;
+      }
+      if (body.data.length > 0) {
+        try {
+          const b = JSON.parse(body.data.toString("utf8"));
+          if (b && typeof b === "object" && typeof b.camera === "string") camera = b.camera;
+        } catch {
+          // stays null: 400
+        }
+      }
+    }
+    const r = lease(camera);
     if (r.status !== 400) await durable();
     send(res, r.status, r.body);
     return;
