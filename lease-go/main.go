@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"hash/crc32"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -34,10 +37,13 @@ type camState struct {
 	Holder  string
 	Token   int64
 	Expires int64
+	Seq     uint64 // sequence number of the change that produced this state
 }
 
 // record is one line of the log: the full state of one camera after a change.
+// On disk a line is "<crc32 of json, 8 hex digits> <json>\n".
 type record struct {
+	S uint64 `json:"s"`
 	C string `json:"c"`
 	T int64  `json:"t"`
 	H string `json:"h,omitempty"`
@@ -51,6 +57,7 @@ type store struct {
 	done *sync.Cond // signals waiters that durable advanced
 
 	cams     map[string]*camState
+	seq      uint64 // last sequence number handed out
 	pending  []byte
 	appended uint64
 	durable  uint64
@@ -65,12 +72,49 @@ type store struct {
 func nowMs() int64 { return time.Now().UnixMilli() }
 
 func encodeRecord(buf []byte, cam string, c *camState) []byte {
-	b, err := json.Marshal(record{C: cam, T: c.Last, H: c.Holder, K: c.Token, E: c.Expires})
+	b, err := json.Marshal(record{S: c.Seq, C: cam, T: c.Last, H: c.Holder, K: c.Token, E: c.Expires})
 	if err != nil {
 		log.Fatalf("marshal: %v", err)
 	}
+	buf = fmt.Appendf(buf, "%08x ", crc32.ChecksumIEEE(b))
 	buf = append(buf, b...)
 	return append(buf, '\n')
+}
+
+// parseLine decodes one log line; it fails unless the checksum matches.
+func parseLine(line []byte) (record, bool) {
+	var r record
+	if len(line) < 10 || line[8] != ' ' {
+		return r, false
+	}
+	sum, err := strconv.ParseUint(string(line[:8]), 16, 32)
+	if err != nil {
+		return r, false
+	}
+	body := line[9:]
+	if crc32.ChecksumIEEE(body) != uint32(sum) {
+		return r, false
+	}
+	if err := json.Unmarshal(body, &r); err != nil || r.C == "" || r.S == 0 {
+		return record{}, false
+	}
+	return r, true
+}
+
+// parseLineResync tries the whole line, then any suffix that looks like the
+// start of a record (junk glued in front of a good record).
+func parseLineResync(line []byte) (record, bool) {
+	if r, ok := parseLine(line); ok {
+		return r, true
+	}
+	for i := 9; i < len(line); i++ {
+		if line[i] == '{' && line[i-1] == ' ' {
+			if r, ok := parseLine(line[i-9:]); ok {
+				return r, true
+			}
+		}
+	}
+	return record{}, false
 }
 
 func (s *store) snapshotLocked() []byte {
@@ -83,6 +127,8 @@ func (s *store) snapshotLocked() []byte {
 
 // appendLocked queues the new state of a camera for the log.
 func (s *store) appendLocked(cam string, c *camState) {
+	s.seq++
+	c.Seq = s.seq
 	s.pending = encodeRecord(s.pending, cam, c)
 	s.appended++
 	s.work.Signal()
@@ -109,6 +155,7 @@ func syncDir(dir string) {
 // replaceLog atomically replaces the log with data and reopens it for append.
 func (s *store) replaceLog(data []byte) error {
 	tmp := filepath.Join(s.dir, tmpName)
+	_ = os.RemoveAll(tmp) // a leftover (possibly half-written) temp file
 	t, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
@@ -183,35 +230,55 @@ func (s *store) writer() {
 	}
 }
 
-// load replays the log. A torn or corrupt tail (from a crash mid-write) is
-// dropped: it was never fsynced, so it was never acknowledged.
-func load(dir string) (map[string]*camState, error) {
+// load replays the log. Every line carries a checksum, so torn, partial or
+// foreign bytes anywhere in the file are skipped rather than trusted, and
+// replay carries on past them. Each record has a sequence number; a record
+// older than the state already known for its camera (e.g. a duplicated old
+// line) is ignored, and the newest token ever seen is always kept.
+func load(dir string) (map[string]*camState, uint64, error) {
 	cams := make(map[string]*camState)
+	var maxSeq uint64
 	data, err := os.ReadFile(filepath.Join(dir, logName))
 	if err != nil {
 		if os.IsNotExist(err) {
-			return cams, nil
+			return cams, 0, nil
 		}
-		return nil, err
+		return nil, 0, err
 	}
 	for len(data) > 0 {
-		i := bytes.IndexByte(data, '\n')
-		if i < 0 {
-			break
+		var line []byte
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			line = data[:i]
+			data = data[i+1:]
+		} else {
+			line = data
+			data = nil
 		}
-		line := data[:i]
-		data = data[i+1:]
-		var r record
-		if err := json.Unmarshal(line, &r); err != nil || r.C == "" {
-			break
+		line = bytes.TrimRight(line, "\r")
+		r, ok := parseLineResync(line)
+		if !ok {
+			continue
 		}
-		c := &camState{Last: r.T, Holder: r.H, Token: r.K, Expires: r.E}
-		if old, ok := cams[r.C]; ok && old.Last > c.Last {
+		if r.S > maxSeq {
+			maxSeq = r.S
+		}
+		old := cams[r.C]
+		if old != nil && old.Seq >= r.S {
+			if r.T > old.Last {
+				old.Last = r.T
+			}
+			continue
+		}
+		c := &camState{Last: r.T, Holder: r.H, Token: r.K, Expires: r.E, Seq: r.S}
+		if c.Holder == "" {
+			c.Token, c.Expires = 0, 0
+		}
+		if old != nil && old.Last > c.Last {
 			c.Last = old.Last
 		}
 		cams[r.C] = c
 	}
-	return cams, nil
+	return cams, maxSeq, nil
 }
 
 // ---- input parsing ----
@@ -582,11 +649,11 @@ func main() {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		log.Fatalf("data dir: %v", err)
 	}
-	cams, err := load(dir)
+	cams, maxSeq, err := load(dir)
 	if err != nil {
 		log.Fatalf("load: %v", err)
 	}
-	s := &store{dir: dir, cams: cams}
+	s := &store{dir: dir, cams: cams, seq: maxSeq}
 	s.work = sync.NewCond(&s.mu)
 	s.done = sync.NewCond(&s.mu)
 	// Rewrite the log as a clean snapshot (drops any torn tail).
