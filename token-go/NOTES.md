@@ -5,7 +5,7 @@
 - JSON (body, header, payload, each JWK) goes through one strict parser: valid UTF-8, no repeated names at any depth, no trailing data.
 - Time rules use only the clock file, read fresh on every check; staleness/refresh use the process monotonic clock.
 - Keys: kind must fit alg (RSA >= 2048, P-256 point validated, Ed25519 32 bytes), stated alg must match, use must be sig.
-- Duplicate or broken keys mark their kid unusable without spoiling the rest of the set.
+- Duplicate or broken keys mark their kid unusable without spoiling the rest; a set that is not a strict object with a "keys" array of objects holding at least one usable key is a failed fetch.
 - One fetcher goroutine owns all JWKS fetches: 2 s timeout, no redirects, 256 KB cap, non-200 = failure, last good set kept.
 - Fetch every 5 s after success, every 1 s after failure; fetch starts are always >= 1 s apart (covers the unknown-kid limit).
 - Unknown kid: the check registers as a waiter for the next fetch that starts after it, wakes on its completion, re-looks up.

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ecdh"
@@ -19,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -175,44 +177,95 @@ func (s *store) fetchOnce() bool {
 
 // parseJWKS accepts a JSON object with a "keys" array. Broken entries are
 // skipped; a kid that appears more than once maps to nil (unusable).
+//
+// The document as a whole is a failure (keep the last good set) unless it is
+// valid UTF-8 JSON, a top-level object with no repeated name, whose "keys"
+// member is an array of JSON objects, and at least one entry is a usable key.
+// Repeated names inside one key entry only make that key unusable.
 func parseJWKS(body []byte) (map[string]*jwk, bool) {
-	top, err := parseStrict(body)
-	if err != nil {
-		// The document as a whole may still be fine if only a key entry
-		// repeats a name; fall back to a lenient top-level parse.
-		var loose map[string]json.RawMessage
-		if json.Unmarshal(body, &loose) != nil || loose == nil {
-			return nil, false
-		}
-		raw, ok := loose["keys"]
-		if !ok {
-			return nil, false
-		}
-		var arr []json.RawMessage
-		if !strings.HasPrefix(strings.TrimSpace(string(raw)), "[") || json.Unmarshal(raw, &arr) != nil {
-			return nil, false
-		}
-		return buildKeys(arr), true
-	}
-	m, ok := top.(map[string]any)
-	if !ok {
+	if !utf8.Valid(body) {
 		return nil, false
 	}
-	if _, ok := m["keys"].([]any); !ok {
+	arr, ok := topLevelKeys(body)
+	if !ok || len(arr) == 0 {
 		return nil, false
 	}
-	var loose struct {
-		Keys []json.RawMessage `json:"keys"`
+	for _, r := range arr {
+		t := bytes.TrimLeft(r, " \t\r\n")
+		if len(t) == 0 || t[0] != '{' {
+			return nil, false
+		}
 	}
-	if json.Unmarshal(body, &loose) != nil {
+	keys, usable := buildKeys(arr)
+	if usable == 0 {
 		return nil, false
 	}
-	return buildKeys(loose.Keys), true
+	return keys, true
 }
 
-func buildKeys(arr []json.RawMessage) map[string]*jwk {
+// topLevelKeys reads a JSON object, refusing repeated top-level names and
+// trailing data, and returns the raw entries of its "keys" array.
+func topLevelKeys(body []byte) ([]json.RawMessage, bool) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	t, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	if d, ok := t.(json.Delim); !ok || d != '{' {
+		return nil, false
+	}
+	seen := make(map[string]bool)
+	var keysRaw json.RawMessage
+	haveKeys := false
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		k, ok := kt.(string)
+		if !ok || seen[k] {
+			return nil, false
+		}
+		seen[k] = true
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil, false
+		}
+		if k == "keys" {
+			keysRaw = raw
+			haveKeys = true
+		}
+	}
+	end, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	if d, ok := end.(json.Delim); !ok || d != '}' {
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
+	if !haveKeys {
+		return nil, false
+	}
+	kt := bytes.TrimLeft(keysRaw, " \t\r\n")
+	if len(kt) == 0 || kt[0] != '[' {
+		return nil, false
+	}
+	var arr []json.RawMessage
+	if json.Unmarshal(kt, &arr) != nil {
+		return nil, false
+	}
+	return arr, true
+}
+
+// buildKeys returns the kid -> key map and how many entries parsed into a
+// usable key (before duplicate kids are made unusable).
+func buildKeys(arr []json.RawMessage) (map[string]*jwk, int) {
 	counts := make(map[string]int)
 	keys := make(map[string]*jwk)
+	usable := 0
 	for _, r := range arr {
 		var loose map[string]json.RawMessage
 		if json.Unmarshal(r, &loose) != nil || loose == nil {
@@ -226,14 +279,18 @@ func buildKeys(arr []json.RawMessage) map[string]*jwk {
 		if json.Unmarshal(kidRaw, &kid) != nil || kid == "" {
 			continue
 		}
+		k := parseKey(r) // nil if broken
+		if k != nil {
+			usable++
+		}
 		counts[kid]++
 		if counts[kid] > 1 {
 			keys[kid] = nil
 			continue
 		}
-		keys[kid] = parseKey(r) // nil if broken
+		keys[kid] = k
 	}
-	return keys
+	return keys, usable
 }
 
 func keyBytes(v any) ([]byte, bool) {
