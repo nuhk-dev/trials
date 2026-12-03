@@ -1,0 +1,12 @@
+# How fan-out stays correct
+- One asyncio event loop, no threads. Publishing a message, subscribing and unsubscribing each run with no `await` inside, so each one is atomic.
+- Publish increments the topic counter and appends the frame to every subscriber's outbound queue before the 200 goes out. Numbering has no gaps and follows the order publishes arrive (rule 2).
+- `sub` adds the client to the topic and reads `last` in the same step, then puts the reply in the same FIFO as messages. Every later message is queued after the reply, and every earlier one before it (rule 1). `unsub` works the same way.
+- Every client has its own queue and writer task. Publishers only append to it and never wait on a socket, so a slow client cannot hold up others (rule 4).
+- Each message's frame is encoded once and the same bytes are shared by all queues. Each queue counts its messages and their data bytes. Over 1000 messages or 1 MiB, the client is dropped: the queue is cleared, then 1013 and a FIN are written, and the socket is aborted 1.5 s later if it is still open (rule 3, rule 7).
+- The transport buffer high-water mark is 256 KiB, so memory per non-reading client stays bounded.
+- A ticker runs every 1 s. It pings any client not pinged for 1.9 s and closes any client that has sent nothing for 10 s (rule 5).
+- The frame parser checks RSV, opcode, mask, control-frame size and FIN, and fragmentation state before reading the payload. Size (1009) and binary (1003) are checked from the header. UTF-8 is checked chunk by chunk (1007).
+- After a protocol error, the input is out of sync. The rest of the input is discarded so the close frame is not lost to a TCP reset.
+- Detach is idempotent: it removes the client from its topics and from the stats, and frees its queue. It runs on every way out (rule 9).
+- Reading the HTTP request, including the upgrade, has a 10 s limit. SIGTERM sends 1001 to every WebSocket, waits at most 1.5 s, aborts what is left, and exits 0.
