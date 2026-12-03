@@ -1,0 +1,12 @@
+# How it stays correct
+- Each segment is written to `$VIDEO_DIR/<camera>/.<start>-<rand>.part`, which is always a valid fMP4 prefix: `ftyp`+`moov` (fsynced with the directory at creation), then one `moof`+`mdat` fragment per frame.
+- A frame is written as soon as the next frame arrives (its duration is then known), so after a kill only the frame still waiting for its successor is missing (written data is in the page cache).
+- A per-segment goroutine fsyncs the file every 250 ms when dirty, so a power cut loses at most ~0.5 s of written frames.
+- Finishing a segment: fsync file, hard-link to `<start13>-<lengthms>.mp4` (never replaces an existing name), remove temp, fsync directory. Only durable, complete files ever get a segment name.
+- On start, leftover `.` files are listed before listening; a background pass validates each fragment (box layout, sequence numbers, contiguous tfdt, mdat size, NAL length chain), truncates to the last valid fragment, fsyncs and publishes; empty/invalid files are deleted.
+- Start time is kept in the temp file name; length is recomputed from the fragments, so recovery needs nothing else.
+- Write errors (disk full): the file is truncated back to its last good fragment and published; the failed frame is lost. Every later keyframe tries a new segment, so recording resumes on its own.
+- Failed fsync/publish is retried every second by the same recovery routine.
+- Timeline: a PTS not increasing or jumping >5 s, a config change, or connection end flushes the waiting frame with the previous frame's duration (3600 if none) and closes the segment.
+- Each connection runs in its own goroutine with panic recovery; a duplicate camera closes the old socket and waits for its cleanup.
+- Memory: two reusable frame buffers per connection (dropped if >1 MiB), 64 KiB read buffer, Go memory limit 100 MiB.
