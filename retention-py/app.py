@@ -120,10 +120,14 @@ def parse_hold(obj: object) -> tuple[str, HoldT]:
     return hid, (cam, f, t)
 
 
-def build_index(holds: dict[str, HoldT]) -> IndexT:
-    """Per camera, merged disjoint sorted intervals of all holds."""
+def build_index(holds: dict[str, HoldT], extra: dict[str, HoldT] | None = None) -> IndexT:
+    """Per camera, merged disjoint sorted intervals of all holds
+    (plus holds whose save is still in progress)."""
     per: dict[str, list[tuple[int, int]]] = {}
-    for cam, f, t in holds.values():
+    items: list[HoldT] = list(holds.values())
+    if extra:
+        items.extend(extra.values())
+    for cam, f, t in items:
         per.setdefault(cam, []).append((f, t))
     out: IndexT = {}
     for cam, ivs in per.items():
@@ -294,11 +298,18 @@ class App:
         self.clock_file = clock_file
         self.store = Store(state_dir)
         self.lock = threading.Lock()
+        # Serialises changes to the records. Held across disk writes, which
+        # may be slow; the main lock is only held for in-memory work so that
+        # deleting and /status never wait on the state disk.
+        self.save_lock = threading.Lock()
         self.policy: Policy | None = None
         self.holds: dict[str, HoldT] = {}
+        self.pending: dict[str, HoldT] = {}
         self.index: IndexT = {}
         self.damaged = False
         self.segs: list[Seg] = []
+        self.scan_started: float = float("-inf")
+        self.short_since: float | None = None
         self.gen = 0
         self.newest_end: int | None = None
         self.stat_segments = 0
@@ -398,8 +409,10 @@ class App:
         segs.sort(key=lambda s: (s.start, s.end, s.camera, s.name))
         return segs
 
-    def publish(self, segs: list[Seg]) -> None:
+    def publish(self, segs: list[Seg], started: float) -> None:
         with self.lock:
+            if started < self.scan_started:
+                return  # a newer listing is already published
             index = self.index
         held = 0
         total = 0
@@ -412,7 +425,10 @@ class App:
                     s.start == newest.start and s.end > newest.end):
                 newest = s
         with self.lock:
+            if started < self.scan_started:
+                return
             self.segs = segs
+            self.scan_started = started
             self.gen += 1
             self.stat_segments = len(segs)
             self.stat_bytes = total
@@ -453,13 +469,14 @@ class App:
                 self.stat_bytes -= seg.size
             return ok
 
-    def snapshot(self) -> tuple[Policy | None, bool, list[Seg], int, int | None]:
+    def snapshot(self) -> tuple[Policy | None, bool, list[Seg], int, int | None, float]:
         with self.lock:
             active = self.policy is not None and not self.damaged
-            return self.policy, active, self.segs, self.gen, self.newest_end
+            return (self.policy, active, self.segs, self.gen, self.newest_end,
+                    self.scan_started)
 
     def age_pass(self) -> None:
-        policy, active, segs, gen, newest = self.snapshot()
+        policy, active, segs, gen, newest, _ = self.snapshot()
         if not active or policy is None:
             return
         now = self.effective_now(newest)
@@ -472,44 +489,92 @@ class App:
             if now - seg.end > mx:
                 self.delete_seg(seg, gen)
 
-    def space_pass(self) -> None:
-        policy, active, segs, gen, newest = self.snapshot()
-        if not active or policy is None:
-            return
+    def run_phase(self, policy: Policy, segs: list[Seg], gen: int,
+                  now: int | None, free: int) -> tuple[bool, bool]:
+        """Deletes oldest first from `segs`. With `now` set, only segments
+        past their min (phase 1); with `now` None, any (phase 2).
+        Returns (reserve reached, deleted anything)."""
         reserve = policy.reserve
-        free = self.get_free()
-        if free is None or free >= reserve:
-            return
-        now = self.effective_now(newest)
         estimate = free
-        for phase in (1, 2):
-            if phase == 1 and now is None:
-                continue  # clock unreadable: everything is inside its min
-            for seg in segs:
-                if seg.gone:
+        deleted = False
+        for seg in segs:
+            if seg.gone:
+                continue
+            if now is not None:
+                mn, _ = policy.limits_ms(seg.camera)
+                if not (now - seg.end > mn):
                     continue
-                if phase == 1:
-                    mn, _ = policy.limits_ms(seg.camera)
-                    if not (cast(int, now) - seg.end > mn):
-                        continue
-                if self.delete_seg(seg, gen):
-                    estimate += seg.alloc
-                    if estimate >= reserve:
-                        return
-                    cur = self.get_free()
-                    if cur is not None and cur >= reserve:
-                        return
+            if self.delete_seg(seg, gen):
+                deleted = True
+                estimate += seg.alloc
+                if estimate >= reserve:
+                    return True, True
+                cur = self.get_free()
+                if cur is not None and cur >= reserve:
+                    return True, True
+        return False, deleted
+
+    def space_pass(self) -> None:
+        policy, active, segs, gen, newest, started = self.snapshot()
+        if not active or policy is None:
+            self.short_since = None
+            return
+        free = self.get_free()
+        if free is None or free >= policy.reserve:
+            self.short_since = None
+            return
+        short_since = self.short_since
+        if short_since is None:
+            short_since = time.monotonic()
+            self.short_since = short_since
+        # Phase 1: segments past their min. Skipped if the clock is unreadable
+        # (then every segment counts as inside its min).
+        now = self.effective_now(newest)
+        if now is not None:
+            done, deleted = self.run_phase(policy, segs, gen, now, free)
+            if done or deleted:
+                # Let the next pass look again with a fresh free count before
+                # ever touching segments inside their min.
+                return
+        # No segment past its min is left in this listing. Before deleting
+        # anything inside its min, make sure the listing was taken after the
+        # shortage began, so no segment past its min can be missing from it.
+        if started < short_since:
+            t0 = time.monotonic()
+            self.publish(self.scan(), t0)
+            policy, active, segs, gen, newest, started = self.snapshot()
+            if not active or policy is None:
+                return
+            free = self.get_free()
+            if free is None or free >= policy.reserve:
+                return
+            now = self.effective_now(newest)
+            if now is not None:
+                done, deleted = self.run_phase(policy, segs, gen, now, free)
+                if done or deleted:
+                    return
+        # Phase 2: the rest, oldest first.
+        done, _ = self.run_phase(policy, segs, gen, None, free)
+        if done:
+            return
         # Ran out of known candidates while still short: ask for a rescan.
         if self.exhausted_gen != gen:
             self.exhausted_gen = gen
             self.scan_event.set()
 
     def check_records(self) -> None:
-        with self.lock:
-            if self.damaged:
-                return
+        # Never compare while a save is replacing the file.
+        if not self.save_lock.acquire(blocking=False):
+            return
+        try:
+            with self.lock:
+                if self.damaged:
+                    return
             if not self.store.verify():
-                self.damaged = True
+                with self.lock:
+                    self.damaged = True
+        finally:
+            self.save_lock.release()
 
     # -- loops
 
@@ -518,7 +583,8 @@ class App:
             t0 = time.monotonic()
             try:
                 self.check_records()
-                self.publish(self.scan())
+                t0 = time.monotonic()
+                self.publish(self.scan(), t0)
                 self.age_pass()
             except Exception:
                 pass
@@ -540,50 +606,73 @@ class App:
 
     # -- API operations
 
+    # All changes run under save_lock, so policy and holds cannot change
+    # underneath them; the disk write itself happens outside the main lock.
+
     def set_policy(self, policy: Policy) -> tuple[int, Any]:
-        with self.lock:
-            if self.damaged:
-                return 503, {"error": "records damaged"}
+        with self.save_lock:
+            with self.lock:
+                if self.damaged:
+                    return 503, {"error": "records damaged"}
+                holds = self.holds
             try:
-                self.store.save(make_doc(policy, self.holds))
+                self.store.save(make_doc(policy, holds))
             except OSError:
                 return 507, {"error": "cannot store"}
-            self.policy = policy
+            with self.lock:
+                self.policy = policy
         return 200, {}
 
     def put_hold(self, hid: str, hold: HoldT) -> tuple[int, Any]:
-        with self.lock:
-            if self.damaged:
-                return 503, {"error": "records damaged"}
-            existing = self.holds.get(hid)
-            if existing is not None:
-                if existing == hold:
-                    return 200, {}
-                return 409, {"error": "hold exists with different values"}
-            new = dict(self.holds)
-            new[hid] = hold
+        with self.save_lock:
+            with self.lock:
+                if self.damaged:
+                    return 503, {"error": "records damaged"}
+                existing = self.holds.get(hid)
+                if existing is not None:
+                    if existing == hold:
+                        return 200, {}
+                    return 409, {"error": "hold exists with different values"}
+                new = dict(self.holds)
+                new[hid] = hold
+                policy = self.policy
+                # Protect its segments already while it is being stored.
+                self.pending[hid] = hold
+                self.index = build_index(self.holds, self.pending)
+            ok = False
             try:
-                self.store.save(make_doc(self.policy, new))
+                self.store.save(make_doc(policy, new))
+                ok = True
             except OSError:
-                return 507, {"error": "cannot store"}
-            self.holds = new
-            self.index = build_index(new)
+                pass
+            finally:
+                with self.lock:
+                    self.pending.pop(hid, None)
+                    if ok:
+                        self.holds = new
+                    self.index = build_index(self.holds, self.pending)
+        if not ok:
+            return 507, {"error": "cannot store"}
         return 200, {}
 
     def delete_hold(self, hid: str) -> tuple[int, Any]:
-        with self.lock:
-            if self.damaged:
-                return 503, {"error": "records damaged"}
-            if hid not in self.holds:
-                return 404, {"error": "no such hold"}
-            new = dict(self.holds)
-            del new[hid]
+        with self.save_lock:
+            with self.lock:
+                if self.damaged:
+                    return 503, {"error": "records damaged"}
+                if hid not in self.holds:
+                    return 404, {"error": "no such hold"}
+                new = dict(self.holds)
+                del new[hid]
+                policy = self.policy
+            # The hold keeps protecting its segments until it is stored.
             try:
-                self.store.save(make_doc(self.policy, new))
+                self.store.save(make_doc(policy, new))
             except OSError:
                 return 507, {"error": "cannot store"}
-            self.holds = new
-            self.index = build_index(new)
+            with self.lock:
+                self.holds = new
+                self.index = build_index(new, self.pending)
         return 200, {}
 
     def list_holds(self) -> tuple[int, Any]:
