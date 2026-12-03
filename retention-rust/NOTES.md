@@ -1,0 +1,12 @@
+# How it stays correct
+- Records: one file `$STATE_DIR/retention.state` = header (magic, body length, CRC32) + JSON body + `END` trailer. Any changed byte, truncation or emptied file fails the check.
+- A change is written to a temp file, fsynced, renamed over the record, then the directory is fsynced; only then is memory updated and `200` sent. A power cut leaves the old or new record whole.
+- Failed write (disk full etc.): temp file removed, memory unchanged, `507`. The next change simply tries again.
+- Missing record = no policy yet: `stopped`, nothing deleted, changes accepted. Unreadable/damaged record = `stopped` for the life of the process, changes `503`, the file is never touched.
+- Every unlink happens under the same lock that hold/policy changes take, after re-checking holds and policy, so an answered hold can never race a deletion.
+- Deletion opens the camera directory with O_NOFOLLOW, checks the entry with fstatat(AT_SYMLINK_NOFOLLOW) is a regular file, then unlinkat. Only names matching the exact segment pattern in real camera directories are ever considered; nothing deeper.
+- A worker rescans every 1 s (250 ms while short) and every 100 ms runs: age pass (ended > max ago), then space pass while statvfs f_bavail*f_frsize < reserve: beyond-min segments oldest first, then the rest oldest first, rechecking free space after each delete.
+- "Now" = clock file read each pass, capped at newest segment end + 10 min; unreadable clock => no age deletion and every segment counts as inside min.
+- A failed delete is skipped; the pass moves on to the next segment.
+- Segments are kept as compact structs (~32 bytes each), so 60,000 segments use a few MB.
+- The listener binds before the first scan, so it accepts connections immediately after start.
