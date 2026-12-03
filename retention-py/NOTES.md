@@ -1,0 +1,11 @@
+# How it stays correct
+- Records (policy + holds) are one file `$STATE_DIR/records`: a header with length and SHA-256, then JSON. Writes go to `records.tmp`, fsync, rename, fsync dir; a power cut leaves the old or the new file, never a mix.
+- At start any read error, bad header, wrong length, wrong hash or bad JSON marks the records damaged: nothing is deleted, `state` is `stopped`, changes get 503, and the file is never rewritten. No file means no policy yet: also `stopped`.
+- A change is applied in memory only after it is on disk; a failed write (disk full) is 507 and leaves memory and the old file unchanged.
+- One lock covers hold/policy changes and every single unlink; the hold check is made inside that lock just before unlinking, so once a hold is answered 200 nothing it covers can be deleted.
+- Segments are only `<cam>/<13 digits>-<1..60000>.mp4` regular files in real camera dirs; the camera dir is opened with O_NOFOLLOW and the file lstat-ed via dir_fd right before unlink, so links and other files are never touched.
+- A scanner thread lists segments about once a second (feeds `/status` and the deleter). A deleter thread runs every 100 ms: if statvfs free < reserve it deletes oldest-start first, first those past their camera's `min`, then the rest, re-checking free after each delete and stopping once it is enough.
+- Every 0.5 s it deletes segments ended more than their camera's `max` ago.
+- Time is read from `$CLOCK_FILE` each pass and capped at newest segment end + 10 min; an unreadable clock disables age deletion and makes every segment count as inside `min`.
+- A failed unlink is skipped; the pass continues with the next segment.
+- Holds are half-open `[from, to)`, like segments; overlap is `from < end && start < to`.
