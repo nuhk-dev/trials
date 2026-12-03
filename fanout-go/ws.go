@@ -261,8 +261,11 @@ func (c *client) writeLoop() {
 			payload := c.closePayload
 			if closing {
 				c.q = nil
-			} else {
+			} else if len(batch) > 0 {
+				// Hand the spare array to the queue and give it up: the
+				// writer must never hold an array the queue appends into.
 				c.q = spare[:0]
+				spare = nil
 			}
 			c.qMsgs, c.qBytes, c.qCtrl = 0, 0, 0
 			c.mu.Unlock()
