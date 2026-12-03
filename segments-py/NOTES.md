@@ -1,0 +1,11 @@
+# How it stays correct
+- Each connection has its own thread with a blocking socket (0.1 s timeout for timers). It cuts segments by the brief's rules. A frame is held until the next frame arrives, which gives its duration.
+- A segment is written to `.<start>-<run>-<n>.part` in the camera directory as a growing fMP4 (ftyp, moov, then one moof+mdat per flush). Every fragment boundary is a valid prefix of the final file.
+- Ready frames are written within 0.25 s, and the file is fdatasync'd every 0.5 s. The file is created lazily with its first fragment and the directory is fsync'd at once. This keeps the bounds at about 0.4 s for a kill and about 1 s for a power cut.
+- To end a segment: write the rest, fdatasync, rename to `<start>-<length>.mp4`, fsync the directory. A name only ever points at synced, complete data.
+- At startup the listener opens first. A janitor thread then scans for `.part` files from earlier runs. The run id in the name keeps it away from live files.
+- The janitor checks each fragment strictly: exact box layout, mfhd sequence, tfdt continuity, sizes, and the NAL length structure in mdat. It truncates to the last good fragment, fsyncs and renames, using the start from the file name and the length from the trun durations. Files with no good fragment are deleted, and so are other dot files.
+- Disk errors (write or fsync) truncate to the last good or synced fragment and name the segment. The frames waiting in memory are dropped. The connection stays open and the next keyframe starts a new segment, so recording resumes by itself once space returns.
+- If a rename or fsync fails, the janitor retries the file every second.
+- Protocol errors, a second connection for the same camera (the old one is shut down) and EOF all take the same close path. The pending frame gets the previous frame's duration, or 3600.
+- Memory is bounded by the TCP backpressure from blocking reads, at most 2 MB or 0.25 s of frames per camera, and one message of at most 4 MiB.
