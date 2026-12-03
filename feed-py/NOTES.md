@@ -2,7 +2,8 @@
 - Storage is one SQLite file in `$DATA_DIR` (WAL, `synchronous=FULL`, `fullfsync`): a commit is fsynced before it returns.
 - One writer thread owns all writes. It batches queued requests into one transaction (group commit), numbering each new change `MAX(n)+1` inside it.
 - A `200` is sent only after COMMIT returns, so an answered change is on disk. On any failure the transaction rolls back: nothing is added and no number is used, so there are no gaps.
-- If a batch fails, each request is retried alone, so lookups (repeat key, 409, 404) still answer correctly; writes answer `507`. The next request simply tries again, so writing resumes when space returns.
+- Full disk: before each commit the writer checks free space (`statvfs`) and answers `507` for any change that might not fit with a 2 MB reserve, so SQLite never meets a full disk mid-commit; the writer and one idle connection stay open all run, so the WAL is never deleted and re-created. Lookups still answer; writing resumes once space returns.
+- If a batch still fails, each request is retried alone, so lookups (repeat key, 409, 404) still answer correctly; writes answer `507`. The next request simply tries again, so writing resumes when space returns.
 - Readers only see changes up to the in-memory `last`, which is raised after the commit and before any answer goes out. Nothing a reader sees can vanish or be renumbered.
 - Keys: a unique index on `changes.key` with a SHA-256 of (op, id, data). Same key and fingerprint returns the stored `n`; otherwise `409`. A `404` remove writes nothing, so the key stays free.
 - `live(id)` tracks which ids exist now, for remove's `404`.

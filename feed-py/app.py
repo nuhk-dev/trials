@@ -31,6 +31,12 @@ IDLE_TIMEOUT = 300.0
 BODY_TIMEOUT = 30.0
 WRITE_TIMEOUT = 60.0
 READER_THREADS = 4
+# Free space kept back so SQLite itself never meets a full disk mid-commit
+# (WAL frames, wal-index growth, checkpoint bookkeeping).
+RESERVE_BASE = 2 * 1024 * 1024
+# Worst-case WAL bytes for one change besides its text: b-tree, index and
+# overflow pages are written as whole 4 KB frames.
+CHANGE_OVERHEAD = 64 * 1024
 
 OP_PUT = 0
 OP_REMOVE = 1
@@ -65,6 +71,7 @@ class WriteReq:
     key: str
     data: str | None
     fp: bytes
+    cost: int
     loop: asyncio.AbstractEventLoop
     fut: asyncio.Future[Result] = field(repr=False)
 
@@ -109,6 +116,21 @@ def fsync_dir(path: str) -> None:
         os.close(fd)
 
 
+def free_bytes(path: str) -> int | None:
+    try:
+        st = os.statvfs(path)
+    except (OSError, AttributeError):
+        return None
+    return int(st.f_bavail) * int(st.f_frsize)
+
+
+def change_cost(id_: str, key: str, data: str | None) -> int:
+    size = len(id_.encode("utf-8")) + len(key.encode("utf-8"))
+    if data is not None:
+        size += len(data.encode("utf-8"))
+    return CHANGE_OVERHEAD + 2 * size
+
+
 class Store:
     def __init__(self, data_dir: str) -> None:
         self.data_dir = data_dir
@@ -118,6 +140,9 @@ class Store:
         self.on_commit: Callable[[int], None] | None = None  # runs on the loop
         self.loop: asyncio.AbstractEventLoop | None = None
         self.wconn: sqlite3.Connection | None = None
+        # Held open for the whole run so the WAL and its index are never
+        # checkpointed away and re-created (which needs space) mid-run.
+        self.anchor: sqlite3.Connection | None = None
 
     # ---- startup -------------------------------------------------------
     def init(self) -> int:
@@ -143,9 +168,19 @@ class Store:
                 )
                 conn.execute("COMMIT")
                 fsync_dir(self.data_dir)
-            last = int(conn.execute("SELECT COALESCE(MAX(n), 0) FROM changes").fetchone()[0])
-        finally:
+            last = int(conn.execute("SELECT COALESCE(MAX(n), 0) FROM changes").fetchall()[0][0])
+        except BaseException:
             conn.close()
+            raise
+        # Keep this connection as the writer's: closing the only connection
+        # would checkpoint and delete the WAL, which must then be re-created.
+        self.wconn = conn
+        try:
+            anchor = open_db(self.path, readonly=True)
+            anchor.execute("SELECT n FROM changes ORDER BY n DESC LIMIT 1").fetchall()
+            self.anchor = anchor
+        except sqlite3.Error:
+            self.anchor = None
         return last
 
     def start_writer(self) -> None:
@@ -208,8 +243,15 @@ class Store:
         if self.wconn is None:
             self.wconn = open_db(self.path)
         conn = self.wconn
+        # Space check before anything touches the disk: a change that might
+        # not fit is answered 507 and never reaches SQLite, so SQLite never
+        # half-writes a commit on a full disk. Lookups (repeat key, 409, 404)
+        # need no space and still answer.
+        free = free_bytes(self.data_dir)
+        budget: int | None = None if free is None else free - RESERVE_BASE
+        used = 0
         conn.execute("BEGIN IMMEDIATE")
-        last = int(conn.execute("SELECT COALESCE(MAX(n), 0) FROM changes").fetchone()[0])
+        last = int(conn.execute("SELECT COALESCE(MAX(n), 0) FROM changes").fetchall()[0][0])
         start = last
         results: list[Result] = []
         for req in batch:
@@ -224,6 +266,11 @@ class Store:
                 if conn.execute("SELECT 1 FROM live WHERE id = ?", (req.id,)).fetchone() is None:
                     results.append((404, {"error": "no such id"}))
                     continue
+            if budget is not None and used + req.cost > budget:
+                results.append((507, {"error": "insufficient storage"}))
+                continue
+            used += req.cost
+            if req.op == OP_REMOVE:
                 conn.execute("DELETE FROM live WHERE id = ?", (req.id,))
             else:
                 conn.execute("INSERT OR IGNORE INTO live(id) VALUES (?)", (req.id,))
@@ -526,6 +573,7 @@ class Server:
             key=key,
             data=data,
             fp=fingerprint(op, id_, data),
+            cost=change_cost(id_, key, data),
             loop=self.loop,
             fut=fut,
         )
