@@ -233,13 +233,15 @@ func (s *Server) putPolicy(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "malformed")
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.checkLocked() {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	if s.checkSaved() {
 		fail(w, http.StatusServiceUnavailable, "records damaged")
 		return
 	}
-	if err := s.commitLocked(pol, s.holds); err != nil {
+	// s.holds and s.policy are only written with saveMu held, so reading
+	// them here under saveMu is safe.
+	if err := s.commit(pol, s.holds, false); err != nil {
 		fail(w, http.StatusInsufficientStorage, "cannot store")
 		return
 	}
@@ -257,9 +259,9 @@ func (s *Server) putHold(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "malformed")
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.checkLocked() {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	if s.checkSaved() {
 		fail(w, http.StatusServiceUnavailable, "records damaged")
 		return
 	}
@@ -276,7 +278,7 @@ func (s *Server) putHold(w http.ResponseWriter, r *http.Request) {
 		nh[k] = v
 	}
 	nh[h.ID] = h
-	if err := s.commitLocked(s.policy, nh); err != nil {
+	if err := s.commit(s.policy, nh, true); err != nil {
 		fail(w, http.StatusInsufficientStorage, "cannot store")
 		return
 	}
@@ -284,9 +286,9 @@ func (s *Server) putHold(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deleteHold(w http.ResponseWriter, id string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.checkLocked() {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	if s.checkSaved() {
 		fail(w, http.StatusServiceUnavailable, "records damaged")
 		return
 	}
@@ -300,7 +302,7 @@ func (s *Server) deleteHold(w http.ResponseWriter, id string) {
 			nh[k] = v
 		}
 	}
-	if err := s.commitLocked(s.policy, nh); err != nil {
+	if err := s.commit(s.policy, nh, false); err != nil {
 		fail(w, http.StatusInsufficientStorage, "cannot store")
 		return
 	}

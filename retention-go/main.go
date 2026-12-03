@@ -17,15 +17,22 @@ type Server struct {
 	stateDir  string
 	clockFile string
 
-	// mu protects policy, holds, byCam, damaged and lastGood. It is also held
-	// across every check-and-unlink, so an answered hold change can never
-	// interleave with a deletion decision.
-	mu       sync.Mutex
-	policy   *Policy // immutable once stored; replaced as a whole
-	holds    map[string]Hold
-	byCam    map[string][]Hold // immutable snapshot, rebuilt on every change
-	damaged  bool
+	// saveMu serializes every change and every read or write of the records
+	// file, and protects lastGood. It is held across slow disk work (fsync),
+	// so deletion never waits on it.
+	saveMu   sync.Mutex
 	lastGood []byte // exact bytes of the records file we last stored; nil = none
+
+	// mu protects policy, holds, byCam and damaged, and is only held briefly.
+	// policy and holds are written with both saveMu and mu held. mu is also
+	// held across every check-and-unlink, so an answered hold change can never
+	// interleave with a deletion decision. A hold being added is put in byCam
+	// before it is stored, so it protects segments even before it is answered.
+	mu      sync.Mutex
+	policy  *Policy // immutable once stored; replaced as a whole
+	holds   map[string]Hold
+	byCam   map[string][]Hold // immutable snapshot, rebuilt on every change
+	damaged bool
 
 	idx  atomic.Pointer[index]
 	kick chan struct{}

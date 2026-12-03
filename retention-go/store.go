@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -182,10 +183,12 @@ func writeRecords(dir string, data []byte) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	// The rename has happened; the new records are in place. A directory
-	// sync failure here is logged; the change is treated as stored.
+	// The rename has happened; the new records are in place. Force the
+	// directory entry to disk; if the directory cannot be fsynced, fall back
+	// to a full sync so the rename is still durable before we answer.
 	if err := syncDir(dir); err != nil {
-		log.Printf("sync state dir: %v", err)
+		log.Printf("sync state dir: %v; syncing everything", err)
+		syscall.Sync()
 	}
 	return nil
 }
@@ -222,55 +225,84 @@ func (s *Server) load() {
 	_ = os.Remove(filepath.Join(s.stateDir, tmpName))
 }
 
-// checkLocked verifies the records file still holds exactly what we stored.
+// checkSaved verifies the records file still holds exactly what we stored.
 // Any difference marks the service damaged (sticky until restart). Must be
-// called with s.mu held. Returns true if damaged.
-func (s *Server) checkLocked() bool {
-	if s.damaged {
+// called with s.saveMu held (not s.mu: the file read may be slow). Returns
+// true if damaged.
+func (s *Server) checkSaved() bool {
+	s.mu.Lock()
+	damaged := s.damaged
+	s.mu.Unlock()
+	if damaged {
 		return true
 	}
+	bad := false
 	data, err := os.ReadFile(s.recordsPath())
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			if s.lastGood != nil {
-				s.damaged = true
+				bad = true
 			}
 		} else if errors.Is(err, fs.ErrPermission) {
-			s.damaged = true
+			bad = true
 		}
 		// Other errors (e.g. too many open files) are treated as transient.
-		if s.damaged {
+		if bad {
 			log.Printf("records damaged or unreadable: %v", err)
 		}
-		return s.damaged
-	}
-	if s.lastGood == nil || !bytes.Equal(data, s.lastGood) {
+	} else if s.lastGood == nil || !bytes.Equal(data, s.lastGood) {
 		log.Printf("records changed outside the service")
-		s.damaged = true
+		bad = true
 	}
-	return s.damaged
+	if bad {
+		s.mu.Lock()
+		s.damaged = true
+		s.mu.Unlock()
+	}
+	return bad
 }
 
+// checkIntegrity is the periodic check. It never waits for a save in
+// progress; it simply checks again on the next round.
 func (s *Server) checkIntegrity() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.checkLocked()
+	if !s.saveMu.TryLock() {
+		return
+	}
+	defer s.saveMu.Unlock()
+	s.checkSaved()
 }
 
-// commitLocked stores the new policy and holds, then (only on success)
-// installs them in memory. Must be called with s.mu held.
-func (s *Server) commitLocked(pol *Policy, holds map[string]Hold) error {
+// commit stores the new policy and holds, then (only on success) installs
+// them in memory. Must be called with s.saveMu held and s.mu not held.
+// If widen is true (a hold is being added), the new holds protect segments
+// from before the disk write starts; on failure the old set is restored.
+func (s *Server) commit(pol *Policy, holds map[string]Hold, widen bool) error {
 	data, err := encodeRecord(pol, holds)
 	if err != nil {
 		return err
 	}
+	newByCam := buildByCam(holds)
+	var oldByCam map[string][]Hold
+	if widen {
+		s.mu.Lock()
+		oldByCam = s.byCam
+		s.byCam = newByCam
+		s.mu.Unlock()
+	}
 	if err := writeRecords(s.stateDir, data); err != nil {
 		log.Printf("store records: %v", err)
+		if widen {
+			s.mu.Lock()
+			s.byCam = oldByCam
+			s.mu.Unlock()
+		}
 		return err
 	}
+	s.mu.Lock()
 	s.policy = pol
 	s.holds = holds
-	s.byCam = buildByCam(holds)
+	s.byCam = newByCam
+	s.mu.Unlock()
 	s.lastGood = data
 	return nil
 }
