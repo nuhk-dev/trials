@@ -33,6 +33,8 @@ TICK: Final[float] = 1.0
 CLOSE_GRACE: Final[float] = 1.5
 WRITE_HIGH_WATER: Final[int] = 256 * 1024
 WRITE_BATCH: Final[int] = 64 * 1024
+MARK_RETRY: Final[float] = 0.25
+MAX_MARKERS: Final[int] = 16
 WS_GUID: Final[bytes] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 EPOCH: Final[str] = uuid.uuid4().hex
 
@@ -147,8 +149,19 @@ class Client:
         self.writer: asyncio.StreamWriter = writer
         self.transport: asyncio.WriteTransport = writer.transport
         self.loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
-        self.queue: deque[tuple[bytes, int]] = deque()
+        self.queue: deque[tuple[bytes, int, int]] = deque()
         self.qbytes: int = 0
+        self.qmsgs: int = 0
+        # Messages already handed to the socket. They count as waiting until
+        # the client answers a marker ping sent after them: TCP buffers can
+        # hold thousands of small messages for a client that reads nothing.
+        self.sent_msgs: int = 0
+        self.sent_bytes: int = 0
+        self.acked_msgs: int = 0
+        self.acked_bytes: int = 0
+        self.marked_msgs: int = 0
+        self.marker_seq: int = 0
+        self.markers: deque[tuple[int, int, int, float]] = deque()
         self.wake: asyncio.Event = asyncio.Event()
         self.topics: set[str] = set()
         self.closing: bool = False
@@ -160,16 +173,50 @@ class Client:
 
     # Outbound queue. Everything that must keep its order (replies and topic
     # messages) goes through here; only control frames bypass it.
-    def enqueue(self, frame: bytes, cost: int) -> None:
+    def enqueue(self, frame: bytes, cost: int, count: int = 1) -> None:
         if self.closing:
             return
-        self.queue.append((frame, cost))
+        self.queue.append((frame, cost, count))
         self.qbytes += cost
-        if self.qbytes > SLOW_BYTES or len(self.queue) > SLOW_COUNT:
+        self.qmsgs += count
+        waiting_msgs = self.qmsgs + self.sent_msgs - self.acked_msgs
+        waiting_bytes = self.qbytes + self.sent_bytes - self.acked_bytes
+        if waiting_bytes > SLOW_BYTES or waiting_msgs > SLOW_COUNT:
             STATE.dropped += 1
             self.close(1013)
             return
         self.wake.set()
+
+    def maybe_mark(self) -> None:
+        """Send a marker ping covering every message written so far."""
+        if self.closing or self.sent_msgs == self.marked_msgs:
+            return
+        now = self.loop.time()
+        if self.markers and now - self.markers[-1][3] < MARK_RETRY:
+            return
+        self.marker_seq += 1
+        seq = self.marker_seq
+        self.markers.append((seq, self.sent_msgs, self.sent_bytes, now))
+        if len(self.markers) > MAX_MARKERS:
+            self.markers.popleft()
+        self.marked_msgs = self.sent_msgs
+        self.send_direct(ws_frame(0x9, seq.to_bytes(8, "big")))
+
+    def on_pong(self, payload: bytes) -> None:
+        if len(payload) != 8 or not self.markers:
+            return
+        seq = int.from_bytes(payload, "big")
+        if seq > self.marker_seq:
+            return
+        acked: tuple[int, int, int, float] | None = None
+        while self.markers and self.markers[0][0] <= seq:
+            acked = self.markers.popleft()
+        if acked is not None:
+            if acked[1] > self.acked_msgs:
+                self.acked_msgs = acked[1]
+            if acked[2] > self.acked_bytes:
+                self.acked_bytes = acked[2]
+        self.maybe_mark()
 
     def send_direct(self, frame: bytes) -> None:
         if self.closing or self.transport.is_closing():
@@ -199,6 +246,8 @@ class Client:
         self.topics.clear()
         self.queue.clear()
         self.qbytes = 0
+        self.qmsgs = 0
+        self.markers.clear()
         self.wake.set()
 
     def close(self, code: int) -> None:
@@ -240,7 +289,7 @@ class Client:
                 topic.subs.add(self)
                 self.topics.add(val)
             assert topic is not None
-            self.enqueue(text_frame(dumps({"sub": val, "last": topic.last})), 0)
+            self.enqueue(text_frame(dumps({"sub": val, "last": topic.last})), 0, 0)
         else:
             if val in self.topics:
                 self.topics.discard(val)
@@ -248,7 +297,7 @@ class Client:
                 if topic is not None:
                     topic.subs.discard(self)
                     drop_topic_if_unused(val, topic)
-            self.enqueue(text_frame(dumps({"unsub": val})), 0)
+            self.enqueue(text_frame(dumps({"unsub": val})), 0, 0)
 
 
 async def writer_loop(c: Client) -> None:
@@ -265,11 +314,15 @@ async def writer_loop(c: Client) -> None:
             parts: list[bytes] = []
             size = 0
             while q and size < WRITE_BATCH:
-                frame, cost = q.popleft()
+                frame, cost, count = q.popleft()
                 c.qbytes -= cost
+                c.qmsgs -= count
+                c.sent_bytes += cost
+                c.sent_msgs += count
                 parts.append(frame)
                 size += len(frame)
             t.write(parts[0] if len(parts) == 1 else b"".join(parts))
+            c.maybe_mark()
             await c.writer.drain()
     except asyncio.CancelledError:
         raise
@@ -347,6 +400,7 @@ async def read_frames(c: Client) -> None:
             c.send_direct(ws_frame(0xA, payload))
             continue
         if op == 0xA:
+            c.on_pong(payload)
             continue
         if op == 0x1:
             in_text = True
@@ -677,9 +731,11 @@ async def ticker() -> None:
                 continue
             if now - c.last_recv > IDLE_TIMEOUT:
                 c.close(1001)
-            elif now - c.last_ping >= PING_INTERVAL:
-                c.last_ping = now
-                c.send_direct(ping)
+            else:
+                if now - c.last_ping >= PING_INTERVAL:
+                    c.last_ping = now
+                    c.send_direct(ping)
+                c.maybe_mark()
 
 
 async def main() -> None:
