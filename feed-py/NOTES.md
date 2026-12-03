@@ -1,0 +1,12 @@
+# How it stays correct
+- Storage is one SQLite file (`$DATA_DIR/feed.db`) in WAL mode with `synchronous=FULL`: a commit is fsynced before it is visible to any reader, so anything answered `200` or seen by a reader survives kills and power cuts.
+- One writer thread owns all writes and group-commits queued requests in one `BEGIN IMMEDIATE` transaction; `n` is `MAX(n)+1` read inside that transaction, so numbers have no gaps. A failed transaction rolls back entirely and `n` is re-read next time.
+- Answers are delivered only after `COMMIT` returns. If a batch fails (disk full), each request is retried alone: no-write answers (duplicate key, 404, 409) are still given, writes get `507` and add nothing. Each new request tries again, so writing resumes when space returns.
+- Keys live in a `keys` table (key -> n); a retry is compared against the stored change (op, id, data), giving the old `n` or `409`. A `404` remove stores no key.
+- Current ids live in an `ids` table so `remove` can answer `404` without scanning the feed.
+- `/since` reads `MAX(n)` and the changes in one read snapshot, so `last` and the `410` check match what is returned. Readers never see uncommitted rows, so rule 3 holds.
+- Long polls wait on an in-loop future list woken after each commit; a check of the last notified `n` closes the race between query and wait.
+- Memory: data stays on disk; SQLite caches are capped (4 MB per connection, 8 reader threads + 1 writer); a `/since` answer stops at about 1 MB (always at least one change), which `limit` allows.
+- A keeper connection stays open for the process lifetime so the WAL/shm files are never deleted, so restart and reads need no new disk space when full. `temp_store=MEMORY` keeps SQLite from writing outside the folder.
+- HTTP is a small asyncio server: every client is a coroutine with read/write timeouts, so slow or silent clients only hold their own socket.
+- Strings are stored as UTF-8 with `surrogatepass` and returned with ASCII JSON escapes, so any JSON string (even with lone surrogates) round-trips exactly.

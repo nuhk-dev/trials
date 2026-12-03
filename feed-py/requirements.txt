@@ -1,0 +1,2 @@
+# No third-party packages: the service uses only the Python 3.13 standard library
+# (asyncio for HTTP, sqlite3 for durable storage).
