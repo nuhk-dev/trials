@@ -1,0 +1,14 @@
+{
+  "name": "fanout-ts",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "main": "app.ts",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node app.ts"
+  }
+}
