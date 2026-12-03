@@ -1,0 +1,11 @@
+# How it stays correct
+- Records (policy + holds) are one file, `$STATE_DIR/records`: a header line `NUHK-RETENTION-1 <len> <crc32>` then JSON. Load demands the exact header recomputed from the body, so any changed byte, truncation or empty file is "damaged": stopped, changes get 503, the file is never touched.
+- A missing file means no policy yet: stopped, but changes are accepted.
+- Every change is written to `records.tmp`, fsynced, renamed over `records`, then the directory is fsynced, and only then applied in memory and answered 200. Any write failure (full disk) removes the temp file, changes nothing and answers 507; the next request simply tries again.
+- One mutex guards policy and holds. Each unlink happens under that mutex after re-checking holds, so a hold answered 200 is seen by every later delete. A policy change bumps a generation number, which aborts running deletion passes.
+- Deletion never follows links: the camera dir is opened with O_NOFOLLOW, the entry is checked with fstatat(AT_SYMLINK_NOFOLLOW) to be a regular file, then removed with unlinkat. Only names matching the segment pattern are considered. A failed unlink is skipped.
+- A scanner thread (every ~1 s) lists segments, deletes those past `max` (rule 3), and caches segments/bytes/held for /status.
+- A space thread (every 25 ms) checks statvfs `f_bavail*f_frsize`; when under reserve it deletes, oldest start first, first segments past `min`, then the rest, re-checking free space after each unlink and stopping as soon as reserve is met.
+- Time is `$CLOCK_FILE` read each pass, capped at newest segment end + 10 min. Unreadable clock: no age deletion, every segment counts as inside `min`.
+- Nothing is deleted while stopped (no policy, or damaged records).
+- The listener binds before any scanning, so it accepts connections at once after a restart.
