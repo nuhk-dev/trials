@@ -62,24 +62,29 @@ function validCloseCode(c: number): boolean {
 
 // ---------------------------------------------------------------- state
 
-interface Topic {
-  n: number;
-  subs: Set<Client>;
-}
-
-const topics = new Map<string, Topic>();
+// Highest number per topic (must live for the whole process: no gaps, no reuse).
+const counters = new Map<string, number>();
+// Subscribers per topic; an entry exists only while it has at least one subscriber.
+const subsOf = new Map<string, Set<Client>>();
 const conns = new Set<Client>(); // every WebSocket not yet fully closed
 let openCount = 0; // WebSockets in the open state
 let dropped = 0; // closed for being slow
 let shuttingDown = false;
 
-function getTopic(name: string): Topic {
-  let t = topics.get(name);
-  if (t === undefined) {
-    t = { n: 0, subs: new Set<Client>() };
-    topics.set(name, t);
+function addSub(name: string, c: Client): void {
+  let s = subsOf.get(name);
+  if (s === undefined) {
+    s = new Set<Client>();
+    subsOf.set(name, s);
   }
-  return t;
+  s.add(c);
+}
+
+function removeSub(name: string, c: Client): void {
+  const s = subsOf.get(name);
+  if (s === undefined) return;
+  s.delete(c);
+  if (s.size === 0) subsOf.delete(name);
 }
 
 const ST_OPEN = 0;
@@ -124,11 +129,20 @@ class Client {
 
     sock.on('data', (d: Buffer) => this.onData(d));
     sock.on('end', () => {
-      if (this.state === ST_OPEN) this.enterClosing();
-      this.sock.end();
+      // Peer stopped sending. Without a close handshake in progress there is
+      // nothing left to say: free everything now.
+      if (this.state === ST_OPEN) {
+        this.sock.destroy();
+        this.onClosed();
+      } else {
+        this.sock.end();
+      }
     });
     sock.on('close', () => this.onClosed());
-    sock.on('error', () => {});
+    sock.on('error', () => {
+      this.sock.destroy();
+      this.onClosed();
+    });
   }
 
   // ---- outgoing
@@ -196,6 +210,13 @@ class Client {
 
   ctrl(frame: Buffer): void {
     if (this.state !== ST_OPEN || this.sock.destroyed) return;
+    // Pongs/pings bypass the queue; a peer that never reads must not make
+    // them pile up without bound.
+    if (this.sock.writableLength > MAX_WAIT_BYTES) {
+      dropped++;
+      this.closeWith(1013);
+      return;
+    }
     this.sock.write(frame);
   }
 
@@ -231,13 +252,7 @@ class Client {
   }
 
   detach(): void {
-    for (const name of this.topics) {
-      const t = topics.get(name);
-      if (t !== undefined) {
-        t.subs.delete(this);
-        if (t.n === 0 && t.subs.size === 0) topics.delete(name);
-      }
-    }
+    for (const name of this.topics) removeSub(name, this);
     this.topics.clear();
   }
 
@@ -377,20 +392,14 @@ class Client {
     if (key === 'sub') {
       if (!this.topics.has(name)) {
         if (this.topics.size >= MAX_TOPICS) { this.closeWith(1008); return; }
-        const t = getTopic(name);
-        t.subs.add(this);
+        addSub(name, this);
         this.topics.add(name);
       }
-      const t = getTopic(name);
-      this.sendText(JSON.stringify({ sub: name, last: t.n }));
+      this.sendText(JSON.stringify({ sub: name, last: counters.get(name) ?? 0 }));
     } else if (key === 'unsub') {
       if (this.topics.has(name)) {
         this.topics.delete(name);
-        const t = topics.get(name);
-        if (t !== undefined) {
-          t.subs.delete(this);
-          if (t.n === 0 && t.subs.size === 0) topics.delete(name);
-        }
+        removeSub(name, this);
       }
       this.sendText(JSON.stringify({ unsub: name }));
     } else {
@@ -402,12 +411,15 @@ class Client {
 // ---------------------------------------------------------------- publish
 
 function publish(name: string, data: string): number {
-  const t = getTopic(name);
-  const n = ++t.n;
-  if (t.subs.size > 0) {
+  const n = (counters.get(name) ?? 0) + 1;
+  counters.set(name, n);
+  const subs = subsOf.get(name);
+  if (subs !== undefined && subs.size > 0) {
     const frame = textFrame(JSON.stringify({ topic: name, n, data }));
     const cost = Buffer.byteLength(data, 'utf8');
-    for (const c of t.subs) c.send(frame, cost);
+    // A send may close a slow client, which removes it from this Set while we
+    // iterate; JS Set iteration tolerates deletion. Copy-free on purpose.
+    for (const c of subs) c.send(frame, cost);
   }
   return n;
 }
@@ -550,7 +562,7 @@ function headerTokens(v: string | string[] | undefined): string[] {
 
 function onUpgrade(req: IncomingMessage, sock: Socket, head: Buffer): void {
   sock.on('error', () => {});
-  if (shuttingDown) { sock.destroy(); return; }
+  if (shuttingDown || sock.destroyed || !sock.writable) { sock.destroy(); return; }
   const path = pathOf(req.url);
   if (path !== '/ws') {
     rawReject(sock, path === '/publish' || path === '/stats' ? 400 : 404);
