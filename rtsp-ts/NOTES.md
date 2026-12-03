@@ -1,0 +1,13 @@
+# How it stays correct
+- One `Session` per camera connection and one `runCamera` loop per camera; nothing is shared, so one camera's trouble cannot reach another's frames.
+- RTSP input is one byte-buffer parser: `$` frames are cut by their 2-byte length; anything else must be a printable RTSP message with a valid start line, else the session ends.
+- Requests are matched by CSeq; a 401 is answered once (Digest preferred, qop=auth when offered), and once more only on `stale=true`. Any other non-2xx ends the session.
+- A watchdog ends the session if no RTP packet arrives for 5 s (also covering a stalled setup); keepalive GET_PARAMETER runs at 1/4 of the session timeout.
+- Depacketizer: a sequence gap drops the frame in progress and the gap's frame; broken FU-A/STAP-A or unknown NAL types break their frame. Any lost frame sets `needKey`, so nothing is passed until a complete keyframe.
+- Frames complete on the marker bit or a new timestamp, and are handed on synchronously, so latency is one packet.
+- SPS/PPS are stripped from frames into the current configuration (seeded from sprop-parameter-sets); `C` is sent whenever it differs from the last one sent on that connection.
+- PTS uses one 32-bit unwrapper shared by frame timestamps and the first sender report; nothing is sent before that report, negative PTS is dropped.
+- Recorder: one connection per session, opened at the first keyframe (H, C, F). A size change retires it and opens a new one. If more than 8 MiB would be queued (socket `writableLength`), frames drop until a keyframe fits.
+- A failed recorder connection is retried every second, restarting with H, C and a keyframe; the camera socket is never paused.
+- Session end: `end()` then a forced destroy after 0.9 s. Reconnect delay is 1 s doubling to 30 s, reset after a session that passed a frame.
+- Frames are copied once into their F message, so incoming chunks are not retained; per-camera memory is bounded by the 8 MiB queue.
