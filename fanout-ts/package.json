@@ -1,0 +1,15 @@
+{
+  "name": "fanout-ts",
+  "version": "1.0.0",
+  "private": true,
+  "description": "WebSocket fan-out service",
+  "type": "module",
+  "main": "app.ts",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node app.ts"
+  }
+}
