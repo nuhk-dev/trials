@@ -1,0 +1,15 @@
+# How it stays correct
+- Default is no: every check path returns 401 unless every rule in the brief passes; any parse doubt is a refusal.
+- Order per request: 404 path, 405 method, 400 body, 503 clock file, 503 key set stale/absent, then 401/403/200.
+- Token segments must be canonical unpadded base64url (charset check + strict decode + re-encode equality).
+- JSON (body, header, payload, each JWK) goes through one strict parser: valid UTF-8, no repeated names at any depth, no trailing data.
+- Time rules use only the clock file, read fresh on every check; staleness/refresh use the process monotonic clock.
+- Keys: kind must fit alg (RSA >= 2048, P-256 point validated, Ed25519 32 bytes), stated alg must match, use must be sig.
+- Duplicate or broken keys mark their kid unusable without spoiling the rest of the set.
+- One fetcher goroutine owns all JWKS fetches: 2 s timeout, no redirects, 256 KB cap, non-200 = failure, last good set kept.
+- Fetch every 5 s after success, every 1 s after failure; fetch starts are always >= 1 s apart (covers the unknown-kid limit).
+- Unknown kid: the check registers as a waiter for the next fetch that starts after it, wakes on its completion, re-looks up.
+- Known kids read an atomic snapshot of the set and never wait on the network.
+- No good fetch within 20 s (or ever) means 503 for every well-formed request.
+- Server has read/header/write/idle timeouts and a 64 KB body cap, so slow clients only tie up their own goroutine.
+- Standard library only; nothing is written to disk.
