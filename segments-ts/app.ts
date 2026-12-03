@@ -1,7 +1,8 @@
 'use strict';
 // Segments: records H.264 camera streams into fragmented MP4 segment files.
 // CommonJS on purpose: the thread pool size must be set before any fs work.
-process.env.UV_THREADPOOL_SIZE = process.env.UV_THREADPOOL_SIZE || '24';
+// Enough threads that slow fsyncs never hold up plain writes of other files.
+process.env.UV_THREADPOOL_SIZE = process.env.UV_THREADPOOL_SIZE || '64';
 
 const net = require('node:net');
 const fsp = require('node:fs/promises');
@@ -17,8 +18,7 @@ const SEG_MIN = 2 * TIMESCALE; // keyframe at least 2 s after first PTS ends a s
 const SEG_MAX = 60 * TIMESCALE; // any frame at least 60 s after first PTS ends a segment
 const JUMP_MAX = 5n * 90000n; // a PTS more than 5 s greater breaks the timeline
 const DEFAULT_DUR = 3600;
-const FLUSH_MS = 200; // pending samples are written as a fragment this often
-const SYNC_MS = 400; // written data is forced to disk at least this often (plus FLUSH_MS)
+const FLUSH_MS = 200; // pending samples are written as a fragment this often; syncs run beside the writes
 const FLUSH_BYTES = 1 << 20;
 const HIGH_WATER = 3 << 20; // per connection: pause the socket above this many unwritten bytes
 const LOW_WATER = 1 << 20;
@@ -376,17 +376,11 @@ class Camera {
   name: string;
   dir: string;
   dirReady = false;
-  chain: Promise<void> = Promise.resolve();
   conn: Conn | null = null;
 
   constructor(name: string) {
     this.name = name;
     this.dir = path.join(VIDEO_DIR, name);
-  }
-
-  // All file work for one camera runs in order, one step at a time.
-  enqueue(fn: () => Promise<void>): void {
-    this.chain = this.chain.then(fn).catch((e) => logErr('camera ' + this.name, e));
   }
 
   async ensureDir(): Promise<void> {
@@ -417,8 +411,11 @@ class Segment {
   seq = 0;
   goodLen = 0;
   syncedLen = 0;
-  lastSync = 0;
+  dirSynced = false;
+  syncP: Promise<void> | null = null; // the sync in flight, which never rejects
+  chain: Promise<void> = Promise.resolve();
   failed = false;
+  failDone = false;
   closed = false;
   flushQueued = false;
 
@@ -432,7 +429,42 @@ class Segment {
     this.init = buildInit(conn.width, conn.height, cfg.sps, cfg.pps);
     activeTemps.add(this.tempPath);
     openSegs.add(this);
-    cam.enqueue(() => this.openOp());
+    this.enqueue(() => this.openOp());
+  }
+
+  // All file work for one segment runs in order. Segments do not wait for each
+  // other, and forcing data to disk runs beside the writes (startSync), so a slow
+  // fsync never delays getting received frames into the file.
+  enqueue(fn: () => Promise<void>): void {
+    this.chain = this.chain.then(fn).catch((e) => logErr('segment ' + this.tempPath, e));
+  }
+
+  startSync(): void {
+    if (this.syncP || !this.fh || this.failed || this.closed) return;
+    if (this.goodLen <= this.syncedLen) return;
+    const fh = this.fh;
+    const target = this.goodLen;
+    const first = !this.dirSynced;
+    this.syncP = (async () => {
+      try {
+        if (first) {
+          await fh.sync();
+          await syncDir(this.cam.dir);
+          this.dirSynced = true;
+        } else {
+          await fh.datasync();
+        }
+        if (target > this.syncedLen) this.syncedLen = target;
+      } catch (e) {
+        logErr('sync ' + this.tempPath, e);
+        if (!this.failed) {
+          this.failed = true;
+          this.enqueue(() => this.failOp());
+        }
+      } finally {
+        this.syncP = null;
+      }
+    })();
   }
 
   append(s: Sample): void {
@@ -450,14 +482,14 @@ class Segment {
   requestFlush(): void {
     if (this.flushQueued || this.failed || this.closed) return;
     this.flushQueued = true;
-    this.cam.enqueue(() => this.flushOp());
+    this.enqueue(() => this.flushOp());
   }
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
     openSegs.delete(this);
-    this.cam.enqueue(() => this.finalOp());
+    this.enqueue(() => this.finalOp());
   }
 
   dropPending(): void {
@@ -473,10 +505,7 @@ class Segment {
       this.fh = await fsp.open(this.tempPath, 'wx');
       await writeAll(this.fh, this.init, 0);
       this.goodLen = this.init.length;
-      await this.fh.sync();
-      await syncDir(this.cam.dir);
-      this.syncedLen = this.goodLen;
-      this.lastSync = Date.now();
+      this.startSync(); // fsync of the file and its folder, in the background
     } catch (e) {
       this.cam.dirReady = false;
       logErr('open ' + this.tempPath, e);
@@ -508,22 +537,20 @@ class Segment {
     if (this.failed || !this.fh) return;
     try {
       if (this.pending.length > 0) await this.writeFragment();
-      const now = Date.now();
-      if (this.goodLen > this.syncedLen && now - this.lastSync >= SYNC_MS) {
-        await this.fh.datasync();
-        this.syncedLen = this.goodLen;
-        this.lastSync = now;
-      }
     } catch (e) {
       logErr('write ' + this.tempPath, e);
       await this.failOp();
+      return;
     }
+    this.startSync();
   }
 
   async finalOp(): Promise<void> {
     if (this.failed || !this.fh) return;
     try {
       if (this.pending.length > 0) await this.writeFragment();
+      if (this.syncP) await this.syncP;
+      if (this.failed) return; // a sync failed; its queued failOp hands the file to the sweeper
       if (this.seq === 0) {
         await this.fh.close();
         this.fh = null;
@@ -552,6 +579,9 @@ class Segment {
     this.failed = true;
     openSegs.delete(this);
     this.dropPending();
+    if (this.failDone) return;
+    this.failDone = true;
+    if (this.syncP) await this.syncP; // never close the file under a running sync
     if (this.fh) {
       try { await this.fh.close(); } catch { /* ignore */ }
       this.fh = null;
@@ -565,9 +595,9 @@ class Segment {
 }
 
 function tick(): void {
-  const now = Date.now();
   for (const s of openSegs) {
-    if (s.pending.length > 0 || (s.goodLen > s.syncedLen && now - s.lastSync >= SYNC_MS)) s.requestFlush();
+    if (s.pending.length > 0) s.requestFlush(); // the flush starts a sync after writing
+    else s.startSync();
   }
 }
 
