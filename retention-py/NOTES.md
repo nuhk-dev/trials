@@ -1,0 +1,11 @@
+# How it stays correct
+- Holds: every unlink happens under one lock, right after checking all holds; a hold is fsynced to disk and put in memory under that lock before `200`, so no later unlink can miss it.
+- Records: one file in `$STATE_DIR`, header `NUHKRET1 <sha256> <length>` plus JSON. Written to a temp file, fsynced, renamed, directory fsynced. A power cut leaves the old or the new file, both whole.
+- Damage: a bad magic, hash, length, JSON or empty file means `stopped`, no deletes, changes `503`, and the file is never rewritten. Before each change, and every second, the file is compared byte for byte with what was last written.
+- No records file at all is a first start: `stopped` until a policy is set.
+- Disk full on `$STATE_DIR`: a failed write or fsync removes the temp file, changes nothing in memory and answers `507`. The next change tries again.
+- Segments: strict name regexes, `lstat` only, no links. Deleting opens the camera dir with `O_NOFOLLOW`, checks the file is still the same regular inode, then unlinks it relative to that dir.
+- Space: a thread checks `statvfs` (`f_bavail`) every 50 ms. When short it deletes oldest start first: first segments past their `min`, then the rest. It re-checks free space after every delete and stops once free is back at the reserve.
+- Age: a full scan every second, then segments past their `max` are deleted, so this happens well within 3 s.
+- Clock: `$CLOCK_FILE` is read on every pass and capped at newest segment end + 10 min. If it does not parse, nothing is deleted for age and phase 1 of the space rule is empty.
+- A failed unlink is skipped and the rest go on. Memory: one small tuple per segment (about 20 MB for 60k).
