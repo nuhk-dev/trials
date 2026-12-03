@@ -1,0 +1,11 @@
+# How it stays correct
+- Storage is one SQLite file in `$DATA_DIR` (WAL, `synchronous=FULL`, `fullfsync`): a commit is fsynced before it returns.
+- One writer thread owns all writes. It batches queued requests into one transaction (group commit), numbering each new change `MAX(n)+1` inside it.
+- A `200` is sent only after COMMIT returns, so an answered change is on disk. On any failure the transaction rolls back: nothing is added and no number is used, so there are no gaps.
+- If a batch fails, each request is retried alone, so lookups (repeat key, 409, 404) still answer correctly; writes answer `507`. The next request simply tries again, so writing resumes when space returns.
+- Readers only see changes up to the in-memory `last`, which is raised after the commit and before any answer goes out. Nothing a reader sees can vanish or be renumbered.
+- Keys: a unique index on `changes.key` with a SHA-256 of (op, id, data). Same key and fingerprint returns the stored `n`; otherwise `409`. A `404` remove writes nothing, so the key stays free.
+- `live(id)` tracks which ids exist now, for remove's `404`.
+- Memory: data lives on disk; SQLite caches are 4 MB per connection; `/since` streams rows and stops at about 512 KB of output (fewer than `limit` is allowed).
+- HTTP is asyncio with per-connection timeouts, so slow or silent clients only hold their own connection. Long polls wait on an event, not a thread.
+- Startup only opens the database and reads `MAX(n)`; SQLite recovers the WAL after a crash or power cut.
