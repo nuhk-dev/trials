@@ -1,0 +1,14 @@
+# How it stays correct
+- Default is no: every parse/validation helper returns `Option`; any `None` becomes 401 (token), 400 (body) or 503 (clock/keys).
+- Own strict JSON parser (src/json.rs): RFC 8259 grammar, lone surrogates refused, depth cap 64; `has_dups` rejects repeated names at any depth.
+- Own base64url decoder: only `A-Za-z0-9-_`, no padding, length%4 != 1, unused trailing bits must be zero.
+- Header: alg in {RS256, ES256, EdDSA}, typ `at+jwt` (ASCII case-insensitive), non-empty kid, `crit` refused; jku/jwk/x5u/x5c ignored.
+- Signatures via `ring`: RSA PKCS#1 v1.5 2048-8192 bits, P-256 fixed r||s (64 bytes), Ed25519; key kind must match alg; key `alg`/`use` enforced.
+- Key set: object with `keys` array; each key parsed independently; a kid seen twice (even on a broken key) is unusable.
+- Clock file read on every check; time rules use it with 30 s skew and a 3600 s max lifetime; numbers must be finite and >= 0.
+- One fetcher task: fetch at start, every 5 s after success, every 1 s after failure, 2 s timeout, 256 KB cap, no redirects, no proxy.
+- Unknown kid: notify the fetcher and wait (max 4 s) for a fetch that starts after the request; fetch starts are at least 1 s apart.
+- Known kids read an `Arc` snapshot of the map, so a slow key server never blocks them.
+- No good fetch within 20 s (monotonic clock), or never: 503.
+- Each connection runs in its own task; header read timeout 10 s, body timeout 10 s and 64 KB cap, so slow clients block only themselves.
+- Request body must be a JSON object with exactly token/action/camera, all strings; otherwise 400.
