@@ -1,0 +1,11 @@
+# How it stays correct
+- Records (policy + holds) live in one file `$STATE_DIR/records`: header with length and CRC32, JSON body, `END` trailer. Any changed byte, missing end or empty file fails the check.
+- Changes are written to `records.tmp`, fsynced, renamed over `records`, then the directory is fsynced, and only then answered 200. A failed write removes the temp file, changes nothing in memory and answers 507; the next request simply tries again.
+- No file means no policy yet (state `stopped`, nothing deleted). An unreadable or damaged file means `stopped`, changes answer 503 and the file is never touched. The file is re-checked every second against the bytes last written.
+- Every unlink happens while holding the state lock, after re-checking the live holds; a hold is answered only while holding that same lock, so no segment it covers can be deleted after the answer.
+- Unlinks open the camera directory with O_NOFOLLOW, check the entry is a regular file with fstatat(AT_SYMLINK_NOFOLLOW), then unlinkat; links, directories and other names are never touched.
+- A scanner thread rebuilds the segment index every 0.5 s (sorted by start); status uses it plus a live statvfs (`f_bavail * f_frsize`).
+- A janitor thread runs every 100 ms: if free < reserve it deletes oldest-first, first segments past their camera's min, then the rest, re-measuring free space before each unlink and stopping once the measured or estimated free space reaches the reserve.
+- Every 0.5 s it deletes segments ended more than `max` ago. Time is the clock file, capped at newest segment end + 10 min; an unreadable clock means no age deletion and everything counts as inside min.
+- A failed unlink is skipped; the rest carry on. Deleting never depends on the state disk.
+- HTTP is a small std-only HTTP/1.1 server (one thread per connection, Connection: close); the port is bound before anything else.
