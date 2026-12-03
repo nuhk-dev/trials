@@ -1,0 +1,14 @@
+# How it stays correct
+- Fail closed: every check path ends in an explicit 200; any parse error, missing field or unexpected exception gives 401 (or 503).
+- Order: path 404 -> method 405 -> body 400 -> clock 503 -> key-set staleness 503 -> token 401 -> grants 403 -> 200.
+- Token parts are decoded only if re-encoding gives the exact same text (canonical base64url, no padding, zero unused bits).
+- JSON is strict UTF-8, duplicate names refused at any depth (object_pairs_hook), NaN/Infinity refused; bools are not numbers.
+- Time comes only from `$CLOCK_FILE`, read on every check; comparisons are written to avoid float rounding (Fraction for exp - iat).
+- Header/claims are fully validated before key lookup, so junk tokens never trigger key fetches.
+- Keys: a JWKS entry is usable only if its kid appears once, kty/crv/size match one alg, `alg` (if any) matches and `use` (if any) is `sig`; bad entries are skipped individually.
+- Signature algorithm is fixed by the key's kind, so a token's `alg` cannot pick a different verifier; jku/jwk/x5u/x5c are ignored.
+- Fetch loop: every 5 s after success, every 1 s after failure; 2 s hard timeout, 256 KB cap, no redirects; failures keep the last good set.
+- Fetch results are applied in start order (sequence numbers), so a slow older fetch cannot overwrite a newer set.
+- Unknown kid: callers join one pending fetch that starts at most once per second; known kids never wait on the network.
+- No good fetch for 20 s (or never) -> 503 for every check.
+- asyncio + aiohttp: slow clients only park their own coroutine; the server listens before the first fetch is attempted.
