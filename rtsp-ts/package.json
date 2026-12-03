@@ -1,0 +1,15 @@
+{
+  "name": "rtsp-ts",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pulls H.264 over RTSP/TCP from IP cameras and passes every frame on to a recorder.",
+  "type": "module",
+  "main": "app.ts",
+  "scripts": {
+    "start": "node app.ts"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "license": "MIT"
+}
