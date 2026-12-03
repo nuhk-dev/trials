@@ -1,0 +1,11 @@
+# How it stays correct
+- One append-only file `$DATA_DIR/feed.log`; each change is a record `[len][crc32c][n, op, id, key, data]`.
+- One writer goroutine takes queued requests in batches, writes them at the committed end, then fsyncs once (group commit).
+- Only after fsync succeeds are the records made visible to readers and answered `200`, so nothing seen or acknowledged can be lost (rules 2, 3).
+- If a write or fsync fails (disk full), the file is truncated back to the committed end, the cut is fsynced, and the whole batch gets `507`; numbers are not advanced, so there are no gaps. A failed cut is retried before the next write, so writing resumes by itself when space returns.
+- Startup scans the log, checking length, CRC and that `n` rises by exactly 1; the first bad record marks a torn, never-acknowledged tail, which is cut off.
+- The port is bound before the scan, so connections are accepted at once.
+- Memory holds only an offset per change, a 16-byte hash per key (giving its `n`) and per live id. Change bodies are read from disk with pread and streamed out.
+- Key retries: the key hash finds the original record on disk; it is compared in full (key, op, id, data) to give the old `n` or `409`. A `404`, `507` or `4xx` never records a key.
+- Readers take a snapshot of the index under a short read lock and never hold locks during I/O; waiters sleep on a channel closed at each commit, with a timer.
+- Slow clients are bounded by server read/write timeouts; each has its own goroutine.
