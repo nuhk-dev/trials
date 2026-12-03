@@ -18,9 +18,6 @@ const MAX_TOPICS = 200;
 const SLOW_MSGS = 1000;
 const SLOW_BYTES = 1 << 20;
 const MAX_QUEUE_RAW = 8 << 20; // hard cap on our own unsent bytes per client
-const PING_EVERY_MSGS = 100;
-const PING_EVERY_BYTES = 128 * 1024;
-const MAX_OUTSTANDING_PINGS = 64;
 const KEEPALIVE_PING_MS = 2000;
 const IDLE_MS = 10000;
 const KILL_MS = 1000;
@@ -84,8 +81,8 @@ function isUtf8(b: Buffer): boolean {
 
 // ---------------------------------------------------------------- state
 
-type Topic = { seq: number; subs: Set<Client> };
-type PingMark = { id: number; msgs: number; bytes: number };
+// subs is null while nobody listens, so idle topics cost only their number
+type Topic = { seq: number; subs: Set<Client> | null };
 
 const topics = new Map<string, Topic>();
 const clients = new Set<Client>(); // open WebSockets (not closing)
@@ -96,14 +93,20 @@ let shuttingDown = false;
 function getTopic(name: string): Topic {
   let t = topics.get(name);
   if (!t) {
-    t = { seq: 0, subs: new Set<Client>() };
+    t = { seq: 0, subs: null };
     topics.set(name, t);
   }
   return t;
 }
 
-function maybeDropTopic(name: string, t: Topic): void {
-  if (t.seq === 0 && t.subs.size === 0) topics.delete(name);
+function removeSub(name: string, c: Client): void {
+  const t = topics.get(name);
+  if (!t) return;
+  if (t.subs) {
+    t.subs.delete(c);
+    if (t.subs.size === 0) t.subs = null;
+  }
+  if (t.seq === 0 && t.subs === null) topics.delete(name);
 }
 
 // Batched flushing: everything outbound goes through a per-client queue,
@@ -136,18 +139,13 @@ class Client {
 
   // outbound queue (frames not yet handed to the socket)
   q: (Buffer | undefined)[] = [];
+  qSize: number[] = []; // message payload size, or -1 for non-message frames
   qHead = 0;
-  qBytes = 0;
+  qBytes = 0; // raw frame bytes waiting
+  qMsgs = 0; // published messages waiting
+  qData = 0; // their payload bytes
 
-  // delivery accounting; a pong for ping N proves the client read up to N
-  sentMsgs = 0;
-  sentBytes = 0;
-  ackMsgs = 0;
-  ackBytes = 0;
-  pingMsgs = 0;
-  pingBytes = 0;
   pingSeq = 0;
-  pings: PingMark[] = [];
   lastPingAt: number;
   lastRecv: number;
 
@@ -169,15 +167,29 @@ class Client {
 
   // ---- outbound
 
-  enqueue(buf: Buffer): void {
+  // size >= 0 marks a published message carrying `size` payload bytes
+  enqueue(buf: Buffer, size = -1): void {
     if (this.closing) return;
     this.q.push(buf);
+    this.qSize.push(size);
     this.qBytes += buf.length;
-    if (this.qBytes > MAX_QUEUE_RAW) {
-      this.slow();
-      return;
+    if (size >= 0) {
+      this.qMsgs++;
+      this.qData += size;
+    }
+    if (this.overLimit()) {
+      // Hand what we can to the socket first; only what still waits counts.
+      this.flush();
+      if (this.overLimit()) {
+        this.slow();
+        return;
+      }
     }
     markDirty(this);
+  }
+
+  overLimit(): boolean {
+    return this.qMsgs > SLOW_MSGS || this.qData > SLOW_BYTES || this.qBytes > MAX_QUEUE_RAW;
   }
 
   sendJson(obj: unknown): void {
@@ -185,49 +197,18 @@ class Client {
   }
 
   sendMsg(fr: Buffer, size: number): void {
-    if (this.closing) return;
-    this.sentMsgs++;
-    this.sentBytes += size;
-    if (this.sentMsgs - this.ackMsgs > SLOW_MSGS || this.sentBytes - this.ackBytes > SLOW_BYTES) {
-      this.slow();
-      return;
-    }
-    this.enqueue(fr);
-    if (
-      this.sentMsgs - this.pingMsgs >= PING_EVERY_MSGS ||
-      this.sentBytes - this.pingBytes >= PING_EVERY_BYTES
-    ) {
-      this.ping();
-    }
+    this.enqueue(fr, size);
   }
 
   ping(): void {
     if (this.closing) return;
     const id = ++this.pingSeq;
-    this.pings.push({ id, msgs: this.sentMsgs, bytes: this.sentBytes });
-    if (this.pings.length > MAX_OUTSTANDING_PINGS) this.pings.shift();
-    this.pingMsgs = this.sentMsgs;
-    this.pingBytes = this.sentBytes;
     this.lastPingAt = Date.now();
     this.enqueue(frame(OP_PING, Buffer.from(String(id), 'latin1')));
   }
 
-  onPong(payload: Buffer): void {
-    if (payload.length === 0 || payload.length > 16) return;
-    const id = Number(payload.toString('latin1'));
-    if (!Number.isInteger(id) || id <= 0) return;
-    let i = -1;
-    for (let k = 0; k < this.pings.length; k++) {
-      if (this.pings[k].id === id) {
-        i = k;
-        break;
-      }
-    }
-    if (i < 0) return;
-    const p = this.pings[i];
-    this.ackMsgs = p.msgs;
-    this.ackBytes = p.bytes;
-    this.pings.splice(0, i + 1);
+  onPong(_payload: Buffer): void {
+    // lastRecv is already refreshed by onData; nothing else to do
   }
 
   flush(): void {
@@ -239,17 +220,27 @@ class Client {
     s.cork();
     while (this.qHead < this.q.length && !s.writableNeedDrain) {
       const b = this.q[this.qHead] as Buffer;
+      const sz = this.qSize[this.qHead];
       this.q[this.qHead] = undefined;
       this.qHead++;
       this.qBytes -= b.length;
+      if (sz >= 0) {
+        this.qMsgs--;
+        this.qData -= sz;
+      }
       s.write(b);
     }
     s.uncork();
     if (this.qHead >= this.q.length) {
       this.q = [];
+      this.qSize = [];
       this.qHead = 0;
+      this.qBytes = 0;
+      this.qMsgs = 0;
+      this.qData = 0;
     } else if (this.qHead > 1024 && this.qHead * 2 > this.q.length) {
       this.q = this.q.slice(this.qHead);
+      this.qSize = this.qSize.slice(this.qHead);
       this.qHead = 0;
     }
   }
@@ -258,6 +249,11 @@ class Client {
 
   slow(): void {
     if (this.closing) return;
+    if (this.sock.destroyed) {
+      // already gone, not slow: just release it
+      this.finish(null);
+      return;
+    }
     dropped++;
     this.closeWith(1013);
   }
@@ -290,18 +286,14 @@ class Client {
     this.detached = true;
     clients.delete(this);
     dirty.delete(this);
-    for (const name of this.topics) {
-      const t = topics.get(name);
-      if (t) {
-        t.subs.delete(this);
-        maybeDropTopic(name, t);
-      }
-    }
+    for (const name of this.topics) removeSub(name, this);
     this.topics.clear();
     this.q = [];
+    this.qSize = [];
     this.qHead = 0;
     this.qBytes = 0;
-    this.pings = [];
+    this.qMsgs = 0;
+    this.qData = 0;
     this.rbuf = EMPTY;
     this.dec = null;
     this.text = '';
@@ -443,6 +435,7 @@ class Client {
       this.topics.add(name);
     }
     const t = getTopic(name);
+    if (!t.subs) t.subs = new Set<Client>();
     t.subs.add(this);
     // Synchronous with publishing: every message <= last is already queued
     // ahead of this answer, every later one will be queued after it.
@@ -450,11 +443,7 @@ class Client {
   }
 
   unsub(name: string): void {
-    const t = topics.get(name);
-    if (t) {
-      t.subs.delete(this);
-      maybeDropTopic(name, t);
-    }
+    removeSub(name, this);
     this.topics.delete(name);
     this.sendJson({ unsub: name });
   }
@@ -465,10 +454,11 @@ class Client {
 function publish(topic: string, data: string): number {
   const t = getTopic(topic);
   const n = ++t.seq;
-  if (t.subs.size > 0) {
+  if (t.subs !== null && t.subs.size > 0) {
     const payload = Buffer.from(JSON.stringify({ topic, n, data }), 'utf8');
     const fr = frame(OP_TEXT, payload); // shared by all subscribers
-    for (const c of t.subs) c.sendMsg(fr, payload.length);
+    // Copy: a subscriber dropped for slowness leaves the set mid-loop.
+    for (const c of Array.from(t.subs)) c.sendMsg(fr, payload.length);
   }
   return n;
 }
@@ -612,7 +602,7 @@ function upgradeKey(req: IncomingMessage): string | null {
 function handleUpgrade(req: IncomingMessage, socket: Socket, head: Buffer): void {
   clearConnTimer(socket);
   socket.on('error', () => {});
-  if (shuttingDown) {
+  if (shuttingDown || socket.destroyed || !socket.writable) {
     socket.destroy();
     return;
   }
