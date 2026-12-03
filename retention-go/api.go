@@ -154,17 +154,23 @@ func (s *Server) handlePolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	code := func() int {
+		s.saveMu.Lock()
+		defer s.saveMu.Unlock()
+		s.verifyRecordsSaveLocked()
 		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.checkIntegrityLocked()
-		if s.damaged {
+		damaged := s.damaged
+		holds := s.holds // only replaced under saveMu, which we hold
+		s.mu.Unlock()
+		if damaged {
 			return 503
 		}
-		if err := s.persistLocked(pol, s.holds); err != nil {
+		if err := s.persistSaveLocked(pol, holds); err != nil {
 			logf("storing policy failed: %v", err)
 			return 507
 		}
+		s.mu.Lock()
 		s.policy = pol
+		s.mu.Unlock()
 		return 200
 	}()
 	s.answerChange(w, code)
@@ -182,13 +188,16 @@ func (s *Server) handlePutHold(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	code := func() int {
+		s.saveMu.Lock()
+		defer s.saveMu.Unlock()
+		s.verifyRecordsSaveLocked()
 		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.checkIntegrityLocked()
 		if s.damaged {
+			s.mu.Unlock()
 			return 503
 		}
 		if old, exists := s.holds[h.ID]; exists {
+			s.mu.Unlock()
 			if old == h {
 				return 200
 			}
@@ -199,12 +208,21 @@ func (s *Server) handlePutHold(w http.ResponseWriter, r *http.Request) {
 			nh[k] = v
 		}
 		nh[h.ID] = h
-		if err := s.persistLocked(s.policy, nh); err != nil {
+		// Protect the hold's segments from deletion before it is stored, so
+		// that by the time 200 is answered no deletion can touch them.
+		s.byCam = buildByCam(nh)
+		pol := s.policy
+		s.mu.Unlock()
+		if err := s.persistSaveLocked(pol, nh); err != nil {
 			logf("storing hold failed: %v", err)
+			s.mu.Lock()
+			s.byCam = buildByCam(s.holds)
+			s.mu.Unlock()
 			return 507
 		}
+		s.mu.Lock()
 		s.holds = nh
-		s.byCam = buildByCam(nh)
+		s.mu.Unlock()
 		return 200
 	}()
 	s.answerChange(w, code)
@@ -212,13 +230,16 @@ func (s *Server) handlePutHold(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteHold(w http.ResponseWriter, id string) {
 	code := func() int {
+		s.saveMu.Lock()
+		defer s.saveMu.Unlock()
+		s.verifyRecordsSaveLocked()
 		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.checkIntegrityLocked()
 		if s.damaged {
+			s.mu.Unlock()
 			return 503
 		}
 		if _, exists := s.holds[id]; !exists {
+			s.mu.Unlock()
 			return 404
 		}
 		nh := make(map[string]Hold, len(s.holds))
@@ -227,12 +248,17 @@ func (s *Server) handleDeleteHold(w http.ResponseWriter, id string) {
 				nh[k] = v
 			}
 		}
-		if err := s.persistLocked(s.policy, nh); err != nil {
+		pol := s.policy
+		s.mu.Unlock()
+		// The hold keeps protecting its segments until the removal is stored.
+		if err := s.persistSaveLocked(pol, nh); err != nil {
 			logf("removing hold failed: %v", err)
 			return 507
 		}
+		s.mu.Lock()
 		s.holds = nh
 		s.byCam = buildByCam(nh)
+		s.mu.Unlock()
 		return 200
 	}()
 	s.answerChange(w, code)
@@ -256,8 +282,8 @@ func (s *Server) answerChange(w http.ResponseWriter, code int) {
 }
 
 func (s *Server) handleHolds(w http.ResponseWriter) {
+	s.checkIntegrity()
 	s.mu.Lock()
-	s.checkIntegrityLocked()
 	damaged := s.damaged
 	list := sortedHolds(s.holds)
 	s.mu.Unlock()
@@ -269,8 +295,8 @@ func (s *Server) handleHolds(w http.ResponseWriter) {
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter) {
+	s.checkIntegrity()
 	s.mu.Lock()
-	s.checkIntegrityLocked()
 	pol := s.policy
 	damaged := s.damaged
 	s.mu.Unlock()

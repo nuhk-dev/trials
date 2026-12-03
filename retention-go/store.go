@@ -171,22 +171,42 @@ func (s *Server) load() {
 	s.lastWritten = data
 }
 
-// checkIntegrityLocked notices records changed or lost behind our back.
-func (s *Server) checkIntegrityLocked() {
-	if s.damaged || s.lastWritten == nil {
+// verifyRecordsSaveLocked notices records changed or lost behind our back.
+// The caller holds saveMu, so no save of ours is changing the file meanwhile.
+// The file is read without holding mu, so slow state-disk I/O never blocks
+// deletion or the API.
+func (s *Server) verifyRecordsSaveLocked() {
+	s.mu.Lock()
+	skip := s.damaged || s.lastWritten == nil
+	want := s.lastWritten
+	s.mu.Unlock()
+	if skip {
 		return
 	}
 	data, err := os.ReadFile(s.statePath())
-	if err != nil || !bytes.Equal(data, s.lastWritten) {
+	if err != nil || !bytes.Equal(data, want) {
+		s.mu.Lock()
 		s.damaged = true
+		s.mu.Unlock()
 		logf("state records changed or unreadable; stopping all deletion")
 	}
 }
 
-// persistLocked stores the given state durably: write a temp file, fsync it,
-// rename it over the records, fsync the directory. On any failure before the
-// rename the old records stay intact and an error is returned.
-func (s *Server) persistLocked(p *Policy, holds map[string]Hold) error {
+// checkIntegrity is the readers' check. While a save is in progress it is
+// skipped (the file is legitimately changing; the saver checks it itself).
+func (s *Server) checkIntegrity() {
+	if !s.saveMu.TryLock() {
+		return
+	}
+	defer s.saveMu.Unlock()
+	s.verifyRecordsSaveLocked()
+}
+
+// persistSaveLocked stores the given state durably: write a temp file, fsync
+// it, rename it over the records, fsync the directory. On any failure before
+// the rename the old records stay intact and an error is returned. The caller
+// holds saveMu but not mu.
+func (s *Server) persistSaveLocked(p *Policy, holds map[string]Hold) error {
 	data, err := encodeState(p, holds)
 	if err != nil {
 		return err
@@ -211,7 +231,9 @@ func (s *Server) persistLocked(p *Policy, holds map[string]Hold) error {
 		return err
 	}
 	// The new records are in place from here on.
+	s.mu.Lock()
 	s.lastWritten = data
+	s.mu.Unlock()
 	if d, err := os.Open(s.stateDir); err == nil {
 		if err := d.Sync(); err != nil {
 			logf("fsync of state directory failed: %v", err)

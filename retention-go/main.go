@@ -27,8 +27,11 @@ type Server struct {
 	stateDir  string
 	clockFile string
 
-	// mu guards the records and is held across every unlink, so a hold
-	// answered 200 can never race a deletion.
+	// saveMu serialises changes and is held across all state-disk I/O of a
+	// change. mu is held only briefly (never across state-disk I/O) and across
+	// every unlink, so a hold answered 200 can never race a deletion: a new
+	// hold is installed in byCam under mu before it is stored and answered.
+	saveMu      sync.Mutex
 	mu          sync.Mutex
 	policy      *Policy // immutable once set; replaced whole
 	holds       map[string]Hold
@@ -116,11 +119,11 @@ func (s *Server) tryDelete(g *seg, check func(p *Policy) (ok, stop bool)) (delet
 }
 
 func (s *Server) enabled(checkIntegrity bool) (*Policy, bool) {
+	if checkIntegrity {
+		s.checkIntegrity()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if checkIntegrity {
-		s.checkIntegrityLocked()
-	}
 	if s.damaged || s.policy == nil {
 		return nil, false
 	}
@@ -221,8 +224,8 @@ func (s *Server) agePass() {
 
 // statsPass refreshes the numbers reported by GET /status.
 func (s *Server) statsPass() {
+	s.checkIntegrity()
 	s.mu.Lock()
-	s.checkIntegrityLocked()
 	byCam := s.byCam
 	s.mu.Unlock()
 	segs, _, _ := scanSegments(s.videoDir, true)

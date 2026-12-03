@@ -2,7 +2,7 @@
 - Records: one file in `$STATE_DIR`, a header with the SHA-256 of a JSON body (policy + holds). Changes write a temp file, fsync, rename, fsync the directory, and only then answer 200; a power cut leaves the old or the new file, both whole.
 - Any read error, checksum mismatch, truncation or empty file means "damaged": no deletion, `state` "stopped", changes 503, the file is never rewritten. A running check also compares the file to what was last written.
 - A failed write (disk full) removes the temp file, changes nothing in memory and answers 507; the next change simply tries again.
-- One mutex guards policy and holds and is held across every single unlink, together with a hold check, so no answered hold can race a deletion.
+- Changes are serialised by a save mutex held across all state-disk I/O; a short in-memory mutex is held across every unlink with a hold check, never across state-disk I/O, so a slow or stalled save never blocks deletion or status. A new hold protects its segments before it is stored (dropped again on 507); a removed hold protects until its removal is stored.
 - Only `<cam>/<13 digits>-<1..60000>.mp4` regular files in real camera directories are touched; both are lstat'ed right before `unlink(2)` (never rmdir, never through a link).
 - Space (rule 2): checked every 100 ms with statfs (`Bavail`); a fresh scan sorts segments past their `min` first, then the rest, oldest start first, and statfs is re-read before each unlink so deletion stops as soon as free >= reserve.
 - Age (rule 3): pass every 500 ms; the condition is re-checked under the lock with the current policy and a re-read clock.
