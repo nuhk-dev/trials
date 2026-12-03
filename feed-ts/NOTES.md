@@ -1,0 +1,11 @@
+# How the feed stays correct
+- One append-only log `$DATA_DIR/feed.log`; each record = magic, length, CRC32, n, op, id, key, data.
+- One writer loop takes all queued requests as a batch, writes them at the durable end, then fdatasync. Only after the sync succeeds are they indexed and answered 200 (group commit gives the throughput).
+- Readers see only synced records (`count`/`durableSize`), so nothing seen or acknowledged can be lost; numbers are assigned from the durable count, so they never have gaps.
+- If a write or sync fails (disk full), the file is truncated back to the durable end and synced, the whole batch gets 507 and nothing changes in memory. If truncation fails, no write is attempted until it succeeds. The next batch tries again, so writing resumes once space returns.
+- Restart scans the log and checks magic, CRC and n = previous + 1; the first bad or torn record ends the log and the tail is truncated. The port is opened before the scan, and requests wait until it ends.
+- Idempotency: in-memory open-addressing tables (typed arrays) map hash(key) to n and hash(id) to its latest n. Every hash match is checked against the record on disk, so collisions are harmless. The tables are rebuilt from the log, so keys last for ever.
+- A key retry compares op, id and data with the stored record: equal gives the same n, otherwise 409. A 404 remove writes nothing, so the key stays unused.
+- Memory per change is about 17 bytes plus table slots (offsets, hashes, op). Data stays on disk; each `/since` answer is one positional read, capped at about 1 MB (it can return fewer than `limit`).
+- Long polls are parked in a set with a timer and are woken after each commit. Nothing blocks on a client, and slow bodies are cut off by the server timeouts.
+- Strings must be well-formed UTF-16 (a lone surrogate is 400), so stored UTF-8 round-trips exactly. Lengths are counted in code points.
