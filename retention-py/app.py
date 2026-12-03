@@ -254,6 +254,8 @@ class App:
             with open(self.state_path, "rb") as f:
                 data = f.read()
         except FileNotFoundError:
+            if self._adopt_tmp():
+                return
             log("no records yet; stopped until a policy is set")
             self._remove_tmp()
             return
@@ -263,12 +265,60 @@ class App:
             return
         parsed = decode_state(data)
         if parsed is None:
+            # A power cut in the middle of a save can only leave the temp
+            # file whole (it is fsynced before the rename). If it is whole,
+            # the save got that far: finish it. Otherwise this is damage.
+            if self._adopt_tmp():
+                return
             log("records are damaged; stopped, changes refused")
             self.damaged = True
             return
         self.policy, self.holds = parsed
         self.disk_bytes = data
         self._remove_tmp()
+
+    def _adopt_tmp(self) -> bool:
+        """Finish a save cut short by a power cut: a whole, valid temp file
+        left beside missing or torn records becomes the records."""
+        try:
+            with open(self.tmp_path, "rb") as f:
+                data = f.read()
+        except OSError:
+            return False
+        parsed = decode_state(data)
+        if parsed is None:
+            return False
+        try:
+            os.replace(self.tmp_path, self.state_path)
+        except OSError as e:
+            log(f"cannot finish interrupted save: {e}")
+            return False
+        self._sync_file(self.state_path)
+        self._sync_dir()
+        log("finished a save interrupted by a power cut")
+        self.policy, self.holds = parsed
+        self.disk_bytes = data
+        return True
+
+    def _sync_dir(self) -> None:
+        try:
+            dfd = os.open(self.state_dir, os.O_RDONLY | O_CLOEXEC)
+            try:
+                full_fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError as e:
+            log(f"directory sync failed: {e}")
+
+    def _sync_file(self, path: str) -> None:
+        try:
+            fd = os.open(path, os.O_RDONLY | O_CLOEXEC)
+            try:
+                full_fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError as e:
+            log(f"file sync failed: {e}")
 
     def _remove_tmp(self) -> None:
         try:
@@ -307,6 +357,9 @@ class App:
             full_fsync(fd)
             os.close(fd)
             fd = -1
+            # Make the whole temp file's name durable before it replaces the
+            # records, so a cut can never leave neither of them.
+            self._sync_dir()
             os.replace(self.tmp_path, self.state_path)
         except OSError as e:
             log(f"cannot store records: {e}")
@@ -318,14 +371,8 @@ class App:
             self._remove_tmp()
             return False
         self.disk_bytes = data
-        try:
-            dfd = os.open(self.state_dir, os.O_RDONLY | O_CLOEXEC)
-            try:
-                full_fsync(dfd)
-            finally:
-                os.close(dfd)
-        except OSError as e:
-            log(f"directory sync failed: {e}")
+        self._sync_dir()
+        self._sync_file(self.state_path)
         return True
 
     # ------------------------------------------------------------------ clock

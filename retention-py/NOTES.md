@@ -1,6 +1,7 @@
 # How it stays correct
 - Holds: every unlink happens under one lock, right after checking all holds; a hold is fsynced to disk and put in memory under that lock before `200`, so no later unlink can miss it.
-- Records: one file in `$STATE_DIR`, header `NUHKRET1 <sha256> <length>` plus JSON. Written to a temp file, fsynced, renamed, directory fsynced. A power cut leaves the old or the new file, both whole.
+- Records: one file in `$STATE_DIR`, header `NUHKRET1 <sha256> <length>` plus JSON. Written to a temp file, fsynced, directory fsynced, renamed, directory and file fsynced again. A power cut leaves the old or the new file, both whole.
+- Interrupted save: if at start the records are missing or torn but a whole, hash-checked temp file is beside them, the save is finished (renamed in). With no valid temp file it is damage as below.
 - Damage: a bad magic, hash, length, JSON or empty file means `stopped`, no deletes, changes `503`, and the file is never rewritten. Before each change, and every second, the file is compared byte for byte with what was last written.
 - No records file at all is a first start: `stopped` until a policy is set.
 - Disk full on `$STATE_DIR`: a failed write or fsync removes the temp file, changes nothing in memory and answers `507`. The next change tries again.
