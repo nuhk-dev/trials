@@ -1,0 +1,14 @@
+# How it stays correct
+- One asyncio task per camera; every session error is caught there, so one camera never touches another. Backoff 1 s doubling to 30 s, reset after a session that passed a frame.
+- One reader task per RTSP connection demultiplexes `$` packets, responses (matched by CSeq to futures) and camera requests (answered 501). Anything that is not `$` or a valid RTSP message ends the session.
+- Requests: CSeq +1 per connection; a 401 is answered once with Digest (MD5, qop=auth if offered) or Basic, and once more on `stale=true`; any other non-2xx ends the session.
+- Keepalive GET_PARAMETER every 0.8 x timeout/3 from PLAY; a 0.25 s tick ends the session after 5 s without RTP.
+- Depacketizer: fixed PT and first SSRC; 16-bit sequence gaps mark the frame in progress and the next packet's frame lost; duplicates/late packets ignored.
+- A frame ends on marker or new timestamp; an unfinished FU-A, bad STAP-A or unknown NAL type loses it. Any loss sets `chain_broken`, cleared only by a passed keyframe; it starts set, so the first frame is a keyframe.
+- SPS/PPS are stripped from frames into the configuration (seeded from sprop-parameter-sets); width/height come from parsing the SPS, including cropping.
+- Nothing passes before the first RTCP SR; one unwrapper for SR and RTP timestamps gives PTS = ts - SR ts; negative PTS drops the frame (and breaks the chain).
+- Recorder: one SinkWriter per session with its own queue and task. A push never blocks the camera reader; over 8 MB (queue + socket buffer) frames are dropped until a keyframe that fits.
+- A new recorder connection sends H, then C, and only starts at a keyframe; C is resent when (SPS, PPS) differs from the last sent; a size change closes and reopens with a fresh H.
+- Write failures or recorder EOF drop the connection; reconnects are tried every second.
+- When a session ends, the SinkWriter flushes and closes in the background, cancelled and aborted after 1 s at most.
+- No third-party dependencies; nothing is written to disk.
