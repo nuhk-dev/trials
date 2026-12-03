@@ -2,16 +2,27 @@
 // and never deletes video that is under a hold.
 // Run with: node app.ts   (Node 24, types are stripped at load time)
 
-if (!process.env.UV_THREADPOOL_SIZE) process.env.UV_THREADPOOL_SIZE = '16';
-
 import * as http from 'node:http';
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
+import * as v8 from 'node:v8';
+import * as vm from 'node:vm';
 import { performance } from 'node:perf_hooks';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Stats } from 'node:fs';
+
+// A full garbage collection after each scan keeps the heap close to what is
+// really live (the index), instead of letting V8 grow it lazily.
+let forceGc: (() => void) | null = null;
+try {
+  v8.setFlagsFromString('--expose-gc');
+  const g: unknown = vm.runInNewContext('gc');
+  if (typeof g === 'function') forceGc = g as () => void;
+} catch {
+  forceGc = null;
+}
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -251,6 +262,19 @@ function persist(p: Policy | null, hm: Map<string, Hold>): boolean {
     log('cannot store records:', errCode(e) || String(e));
     return false;
   }
+  // The rename is done: the new version is the records now.
+  lastWritten = data;
+  // Force the file under its final name, then the directory entry.
+  try {
+    const f = fs.openSync(STATE_FILE, 'r+');
+    try {
+      fs.fsyncSync(f);
+    } finally {
+      fs.closeSync(f);
+    }
+  } catch (e) {
+    log('cannot fsync records:', errCode(e) || String(e));
+  }
   try {
     const d = fs.openSync(STATE_DIR, 'r');
     try {
@@ -261,7 +285,6 @@ function persist(p: Policy | null, hm: Map<string, Hold>): boolean {
   } catch {
     // some filesystems cannot fsync a directory
   }
-  lastWritten = data;
   return true;
 }
 
@@ -315,7 +338,6 @@ function readFree(): number | null {
 // Segment index
 
 let index: Seg[] = [];
-let scanDeleted: Set<string> | null = null;
 let rescanWanted = false;
 let ageAgain = false;
 
@@ -326,65 +348,85 @@ function segCmp(a: Seg, b: Seg): number {
   return 0;
 }
 
-async function scanOnce(): Promise<void> {
-  scanDeleted = new Set();
-  try {
-    let camDirs: fs.Dirent[];
-    try {
-      camDirs = await fsp.readdir(VIDEO_DIR, { withFileTypes: true });
-    } catch (e) {
-      log('cannot read video dir:', errCode(e) || String(e));
-      camDirs = [];
-    }
-    const cands: Seg[] = [];
-    for (const d of camDirs) {
-      const cam = d.name;
-      if (!CAM_RE.test(cam)) continue;
-      if (!d.isDirectory()) continue; // symlinks report as links, not dirs
-      let files: fs.Dirent[];
-      try {
-        files = await fsp.readdir(path.join(VIDEO_DIR, cam), { withFileTypes: true });
-      } catch {
-        continue;
-      }
-      for (const f of files) {
-        if (!f.isFile()) continue;
-        const m = SEG_RE.exec(f.name);
-        if (!m) continue;
-        const len = Number(m[2]);
-        if (len < 1 || len > MAX_LEN) continue;
-        const start = Number(m[1]);
-        cands.push({ cam, name: f.name, start, end: start + len, size: 0, gone: false });
-      }
-    }
-    const out: Seg[] = [];
-    const CHUNK = 256;
-    for (let i = 0; i < cands.length; i += CHUNK) {
-      const part = cands.slice(i, i + CHUNK);
-      const sts = await Promise.all(
-        part.map((c) =>
-          fsp.lstat(path.join(VIDEO_DIR, c.cam, c.name)).then(
-            (s: Stats) => s,
-            () => null,
-          ),
-        ),
-      );
-      for (let j = 0; j < part.length; j++) {
-        const st = sts[j];
-        if (!st || !st.isFile() || st.nlink > 1) continue;
-        const c = part[j];
-        c.size = st.size;
-        out.push(c);
-      }
-    }
-    const del = scanDeleted;
-    const kept = del.size > 0 ? out.filter((s) => !del.has(s.cam + '/' + s.name)) : out;
-    kept.sort(segCmp);
-    index = kept;
-    ageAgain = true;
-  } finally {
-    scanDeleted = null;
+// Find an entry of a sorted index by (start, cam, name), without extra maps.
+function findSeg(arr: Seg[], start: number, cam: string, name: string): Seg | null {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid].start < start) lo = mid + 1;
+    else hi = mid;
   }
+  for (let i = lo; i < arr.length && arr[i].start === start; i++) {
+    const s = arr[i];
+    if (s.cam === cam && s.name === name) return s;
+  }
+  return null;
+}
+
+// Rebuilds the index. Entries already known are reused (not reallocated), so
+// a scan of many segments leaves little garbage behind. Every entry is lstat'd
+// again so sizes stay current and anything no longer a regular file drops out.
+// An entry deleted during the scan is marked gone and filtered out at the end;
+// a file listed but unlinked meanwhile gets a fresh entry whose lstat fails.
+async function scanOnce(): Promise<void> {
+  const old = index;
+  let camDirs: fs.Dirent[];
+  try {
+    camDirs = await fsp.readdir(VIDEO_DIR, { withFileTypes: true });
+  } catch (e) {
+    log('cannot read video dir:', errCode(e) || String(e));
+    camDirs = [];
+  }
+  const cands: Seg[] = [];
+  for (const d of camDirs) {
+    const cam = d.name;
+    if (!CAM_RE.test(cam)) continue;
+    if (!d.isDirectory()) continue; // symlinks report as links, not dirs
+    let names: string[];
+    try {
+      names = await fsp.readdir(path.join(VIDEO_DIR, cam));
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      const m = SEG_RE.exec(name);
+      if (!m) continue;
+      const len = Number(m[2]);
+      if (len < 1 || len > MAX_LEN) continue;
+      const start = Number(m[1]);
+      const prev = findSeg(old, start, cam, name);
+      if (prev !== null && !prev.gone) cands.push(prev);
+      else cands.push({ cam, name, start, end: start + len, size: 0, gone: false });
+    }
+  }
+  camDirs = [];
+  const out: Seg[] = [];
+  const CHUNK = 128;
+  for (let i = 0; i < cands.length; i += CHUNK) {
+    const n = Math.min(CHUNK, cands.length - i);
+    const sts = await Promise.all(
+      cands.slice(i, i + n).map((c) =>
+        fsp.lstat(path.join(VIDEO_DIR, c.cam, c.name)).then(
+          (s: Stats) => s,
+          () => null,
+        ),
+      ),
+    );
+    for (let j = 0; j < n; j++) {
+      const st = sts[j];
+      if (!st || !st.isFile() || st.nlink > 1) continue;
+      const c = cands[i + j];
+      c.size = st.size;
+      out.push(c);
+    }
+  }
+  cands.length = 0;
+  const kept = out.filter((s) => !s.gone);
+  out.length = 0;
+  kept.sort(segCmp);
+  index = kept;
+  ageAgain = true;
 }
 
 async function scanLoop(): Promise<void> {
@@ -394,6 +436,13 @@ async function scanLoop(): Promise<void> {
       await scanOnce();
     } catch (e) {
       log('scan failed:', String(e));
+    }
+    if (forceGc) {
+      try {
+        forceGc();
+      } catch {
+        // ignore
+      }
     }
     await delay(100);
     for (let w = 100; w < 500 && !rescanWanted; w += 100) await delay(100);
@@ -453,7 +502,6 @@ function tryDelete(s: Seg): number {
     }
     fs.unlinkSync(p);
     s.gone = true;
-    if (scanDeleted) scanDeleted.add(s.cam + '/' + s.name);
     return st.size;
   } catch (e) {
     const c = errCode(e);
