@@ -1,0 +1,13 @@
+# How it stays correct
+- State per camera: newest token ever issued (`m`) and the current lease (holder, token, absolute wall-clock end `e`).
+- Every change (acquire, renew, release) is a JSON line appended to `$DATA_DIR/lease.log` and fsynced before any reply.
+- Group commit: changes arriving while an fsync runs are batched into the next write, so a slow disk still serves many acquires a second.
+- No answer (200, 409, 404, even reads) is sent until every change the answer could have seen is on disk; nothing observed can be lost.
+- Node runs handlers one at a time, so the check and the token assignment of an acquire are atomic: of simultaneous acquires exactly one wins.
+- Tokens are `m + 1`; `m` is kept in the log and every snapshot forever, so tokens only rise for the life of the folder.
+- Lease ends are absolute `Date.now()` times, stored as such: downtime counts, restart neither lengthens nor shortens them.
+- Startup: replay the log (an unparseable torn last line is skipped), write a snapshot to a temp file, fsync, rename over the log, fsync the dir.
+- At 8 MiB the log is compacted the same way inside the writer loop; the snapshot is taken synchronously, so it covers all pending changes.
+- If a write or fsync fails, memory may be ahead of disk, so the process exits and the next start replays the disk.
+- Slow or silent clients only hold their own socket; the event loop and header/request timeouts keep others served.
+- Validation: names 1..200 code points, ttl_ms 1..86400000, token a safe integer >= 1; else 400. 404/405/413 as specified.
