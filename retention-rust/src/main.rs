@@ -263,21 +263,61 @@ fn write_sync(p: &Path, data: &[u8]) -> io::Result<()> {
     f.sync_all()
 }
 
-/// Write-temp, fsync, rename, fsync dir. On any failure the old records
-/// stay untouched and the temp file is removed.
-fn persist(dir: &Path, policy: &Option<Policy>, holds: &BTreeMap<String, Hold>) -> io::Result<()> {
-    let data = encode_records(policy, holds);
-    let tmp = dir.join(RECORDS_TMP);
-    let fin = dir.join(RECORDS);
-    let r = write_sync(&tmp, &data).and_then(|_| fs::rename(&tmp, &fin));
-    if let Err(e) = r {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
+fn sync_dir(dir: &Path) {
+    // Some filesystems refuse fsync on a directory; that is not fatal.
     if let Ok(d) = File::open(dir) {
         let _ = d.sync_all();
     }
+}
+
+/// Write-temp, fsync temp, fsync dir, rename, fsync the final file under its
+/// final name, fsync dir. Err((e, renamed)): `renamed` tells whether the
+/// final records may already hold the new content.
+fn store(
+    dir: &Path,
+    policy: &Option<Policy>,
+    holds: &BTreeMap<String, Hold>,
+) -> Result<(), (io::Error, bool)> {
+    let data = encode_records(policy, holds);
+    let tmp = dir.join(RECORDS_TMP);
+    let fin = dir.join(RECORDS);
+    if let Err(e) = write_sync(&tmp, &data) {
+        let _ = fs::remove_file(&tmp);
+        return Err((e, false));
+    }
+    sync_dir(dir);
+    if let Err(e) = fs::rename(&tmp, &fin) {
+        let _ = fs::remove_file(&tmp);
+        return Err((e, false));
+    }
+    // Force the records again under their final name, then the directory
+    // entry, so the new content is on disk whatever the rename's fate.
+    if let Err(e) = File::open(&fin).and_then(|f| f.sync_all()) {
+        return Err((e, true));
+    }
+    sync_dir(dir);
     Ok(())
+}
+
+/// Stores the new records durably before anything is answered. If storing
+/// fails after the rename, the old records are put back (best effort) so a
+/// change answered 507 changes nothing.
+fn persist(
+    dir: &Path,
+    policy: &Option<Policy>,
+    holds: &BTreeMap<String, Hold>,
+    old_policy: &Option<Policy>,
+    old_holds: &BTreeMap<String, Hold>,
+) -> io::Result<()> {
+    match store(dir, policy, holds) {
+        Ok(()) => Ok(()),
+        Err((e, renamed)) => {
+            if renamed {
+                let _ = store(dir, old_policy, old_holds);
+            }
+            Err(e)
+        }
+    }
 }
 
 // ---------------------------------------------------------------- disk
@@ -640,7 +680,7 @@ fn put_policy(sh: &Shared, body: &[u8]) -> Resp {
         return err(503);
     }
     let np = Some(pol);
-    if persist(&sh.state_dir, &np, &st.holds).is_err() {
+    if persist(&sh.state_dir, &np, &st.holds, &st.policy, &st.holds).is_err() {
         return err(507);
     }
     st.policy = np;
@@ -666,7 +706,7 @@ fn put_hold(sh: &Shared, body: &[u8]) -> Resp {
     }
     let mut nh = st.holds.clone();
     nh.insert(id, h);
-    if persist(&sh.state_dir, &st.policy, &nh).is_err() {
+    if persist(&sh.state_dir, &st.policy, &nh, &st.policy, &st.holds).is_err() {
         return err(507);
     }
     st.holds = nh;
@@ -683,7 +723,7 @@ fn delete_hold(sh: &Shared, id: &str) -> Resp {
     }
     let mut nh = st.holds.clone();
     nh.remove(id);
-    if persist(&sh.state_dir, &st.policy, &nh).is_err() {
+    if persist(&sh.state_dir, &st.policy, &nh, &st.policy, &st.holds).is_err() {
         return err(507);
     }
     st.holds = nh;

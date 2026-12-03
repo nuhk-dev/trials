@@ -1,7 +1,7 @@
 # How it stays correct
 - Records (policy + holds) are one file, `$STATE_DIR/records`: a header line `NUHK-RETENTION-1 <len> <crc32>` then JSON. Load demands the exact header recomputed from the body, so any changed byte, truncation or empty file is "damaged": stopped, changes get 503, the file is never touched.
 - A missing file means no policy yet: stopped, but changes are accepted.
-- Every change is written to `records.tmp`, fsynced, renamed over `records`, then the directory is fsynced, and only then applied in memory and answered 200. Any write failure (full disk) removes the temp file, changes nothing and answers 507; the next request simply tries again.
+- Every change is written to `records.tmp` and fsynced, the directory is fsynced, the temp is renamed over `records`, `records` is fsynced again under its final name, the directory once more; only then is it applied in memory and answered 200. A power cut at any point leaves the old or the new records, whole. Any failure (full disk) removes the temp file (or, after the rename, puts the old records back), changes nothing and answers 507; the next request simply tries again.
 - One mutex guards policy and holds. Each unlink happens under that mutex after re-checking holds, so a hold answered 200 is seen by every later delete. A policy change bumps a generation number, which aborts running deletion passes.
 - Deletion never follows links: the camera dir is opened with O_NOFOLLOW, the entry is checked with fstatat(AT_SYMLINK_NOFOLLOW) to be a regular file, then removed with unlinkat. Only names matching the segment pattern are considered. A failed unlink is skipped.
 - A scanner thread (every ~1 s) lists segments, deletes those past `max` (rule 3), and caches segments/bytes/held for /status.
