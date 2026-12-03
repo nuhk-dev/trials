@@ -4,6 +4,36 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { crc32 } from 'node:zlib';
+import * as v8 from 'node:v8';
+import { runInNewContext } from 'node:vm';
+
+// A forced full GC now and then keeps garbage buffers and strings from
+// piling up (V8 is lazy about freeing external memory), so RSS stays small.
+let forceGc: (() => void) | null = null;
+try {
+  v8.setFlagsFromString('--expose_gc');
+  const g = runInNewContext('gc');
+  if (typeof g === 'function') forceGc = g as () => void;
+} catch {
+  forceGc = null;
+}
+const GC_EVERY = 24 << 20;
+let churn = 0;
+let gcPending = false;
+function addChurn(bytes: number): void {
+  churn += bytes;
+  if (churn < GC_EVERY || gcPending || forceGc === null) return;
+  churn = 0;
+  gcPending = true;
+  setImmediate(() => {
+    gcPending = false;
+    try {
+      if (forceGc !== null) forceGc();
+    } catch {
+      // ignore
+    }
+  });
+}
 
 const PORT = Number(process.env.PORT ?? '8080');
 const DATA_DIR = path.resolve(process.env.DATA_DIR ?? '.');
@@ -127,10 +157,13 @@ function recBuf(n: number, full: boolean): Buffer {
   if (scanBuf !== null && off >= scanStart && off + len <= scanStart + scanBuf.length) {
     return scanBuf.subarray(off - scanStart, off - scanStart + len);
   }
-  const b = Buffer.allocUnsafe(len);
+  // Reused scratch: every caller is synchronous and done with it before the next call.
+  const b = scratch.subarray(0, len);
   readFullySync(b, off);
   return b;
 }
+
+const scratch = Buffer.alloc(PREFIX + MAX_BODY_LEN);
 
 function recId(b: Buffer): Buffer {
   return b.subarray(HDR, HDR + b.readUInt16LE(21));
@@ -195,9 +228,9 @@ function idExists(idB: Buffer, h: number): boolean {
 
 // ---------------------------------------------------------------- async fs helpers
 
-function readAt(pos: number, len: number): Promise<Buffer> {
+function readAt(pos: number, len: number, into?: Buffer): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const b = Buffer.allocUnsafe(len);
+    const b = into !== undefined && into.length >= len ? into.subarray(0, len) : Buffer.allocUnsafe(len);
     let done = 0;
     if (len === 0) { resolve(b); return; }
     const step = (): void => {
@@ -256,9 +289,10 @@ async function recover(): Promise<void> {
   const size = fs.fstatSync(fd).size;
   let pos = 0;
   let stop = false;
-  while (!stop && pos < size) {
+  const chunkBuf = size > 0 ? Buffer.allocUnsafe(Math.min(CHUNK, size)) : null;
+  while (!stop && pos < size && chunkBuf !== null) {
     const want = Math.min(CHUNK, size - pos);
-    const buf = await readAt(pos, want);
+    const buf = await readAt(pos, want, chunkBuf);
     scanBuf = buf;
     scanStart = pos;
     let p = 0;
@@ -360,6 +394,9 @@ async function flushLoop(): Promise<void> {
 
 type Out = { it: WItem; status: number; n: number; dep: boolean };
 
+// One reused write buffer; batches are processed one at a time.
+let writeBuf = Buffer.allocUnsafe(0);
+
 async function processBatch(items: WItem[]): Promise<void> {
   const outs: Out[] = [];
   const ovKeys = new Map<string, { n: number; op: number; id: string; data: string }>();
@@ -401,7 +438,13 @@ async function processBatch(items: WItem[]): Promise<void> {
   if (recs.length > 0) {
     let total = 0;
     for (const r of recs) total += HDR + r.it.idB.length + r.it.keyB.length + r.it.dataB.length;
-    const buf = Buffer.allocUnsafe(total);
+    if (writeBuf.length < total) {
+      let c = Math.max(writeBuf.length, 1 << 16);
+      while (c < total) c *= 2;
+      writeBuf = Buffer.allocUnsafe(c);
+    }
+    const buf = writeBuf.subarray(0, total);
+    addChurn(total);
     const lens: number[] = [];
     let at = 0;
     for (const r of recs) {
@@ -462,6 +505,31 @@ function notifyWaiters(): void {
   }
 }
 
+// A few reused read buffers bound the memory used by concurrent reads.
+const READ_SLOTS = 4;
+const READ_BUF = Math.max(READ_CAP, PREFIX + MAX_BODY_LEN);
+const readPool: Buffer[] = [];
+const readWait: ((b: Buffer) => void)[] = [];
+let readsActive = 0;
+
+function acquireRead(): Promise<Buffer> {
+  if (readsActive < READ_SLOTS) {
+    readsActive++;
+    return Promise.resolve(readPool.pop() ?? Buffer.allocUnsafe(READ_BUF));
+  }
+  return new Promise((resolve) => { readWait.push(resolve); });
+}
+
+function releaseRead(b: Buffer): void {
+  const w = readWait.shift();
+  if (w !== undefined) {
+    w(b);
+  } else {
+    readsActive--;
+    readPool.push(b);
+  }
+}
+
 async function serveSince(res: ServerResponse, n: number, limit: number): Promise<void> {
   try {
     const last = count;
@@ -482,23 +550,30 @@ async function serveSince(res: ServerResponse, n: number, limit: number): Promis
       to++;
       end = e;
     }
-    const buf = await readAt(start, end - start);
+    const len = end - start;
     const changes: object[] = [];
-    let p = 0;
-    for (let m = from; m <= to; m++) {
-      const bodyLen = buf.readUInt32LE(p + 4);
-      const op = buf[p + 20];
-      const il = buf.readUInt16LE(p + 21);
-      const kl = buf.readUInt16LE(p + 23);
-      const dl = buf.readUInt32LE(p + 25);
-      const id = buf.toString('utf8', p + HDR, p + HDR + il);
-      if (op === OP_PUT) {
-        const ds = p + HDR + il + kl;
-        changes.push({ n: m, id, op: 'put', data: buf.toString('utf8', ds, ds + dl) });
-      } else {
-        changes.push({ n: m, id, op: 'remove' });
+    const slot = await acquireRead();
+    try {
+      const buf = await readAt(start, len, slot);
+      addChurn(len);
+      let p = 0;
+      for (let m = from; m <= to; m++) {
+        const bodyLen = buf.readUInt32LE(p + 4);
+        const op = buf[p + 20];
+        const il = buf.readUInt16LE(p + 21);
+        const kl = buf.readUInt16LE(p + 23);
+        const dl = buf.readUInt32LE(p + 25);
+        const id = buf.toString('utf8', p + HDR, p + HDR + il);
+        if (op === OP_PUT) {
+          const ds = p + HDR + il + kl;
+          changes.push({ n: m, id, op: 'put', data: buf.toString('utf8', ds, ds + dl) });
+        } else {
+          changes.push({ n: m, id, op: 'remove' });
+        }
+        p += PREFIX + bodyLen;
       }
-      p += PREFIX + bodyLen;
+    } finally {
+      releaseRead(slot);
     }
     send(res, 200, { changes, last });
   } catch (e) {
@@ -574,6 +649,7 @@ async function handleWrite(req: IncomingMessage, res: ServerResponse, op: number
     send(res, 413, { error: 'request too large' });
     return;
   }
+  addChurn(body.length * 3);
   let o: unknown;
   try {
     o = JSON.parse(body.toString('utf8'));
@@ -615,15 +691,17 @@ async function handleWrite(req: IncomingMessage, res: ServerResponse, op: number
   });
 }
 
-function parseIntParam(v: string | null, maxDigits: number): number | null {
+// Any run of digits is a number; a huge one becomes a large (or infinite)
+// value, so a far-future n is 410 and an out-of-range limit is 400.
+function parseIntParam(v: string | null): number | null {
   if (v === null) return null;
-  if (v.length === 0 || v.length > maxDigits || !/^[0-9]+$/.test(v)) return NaN;
+  if (v.length === 0 || !/^[0-9]+$/.test(v)) return NaN;
   return Number(v);
 }
 
 async function handleSince(qs: string, res: ServerResponse): Promise<void> {
   const sp = new URLSearchParams(qs);
-  const n = parseIntParam(sp.get('n'), 15);
+  const n = parseIntParam(sp.get('n'));
   if (n === null || Number.isNaN(n)) {
     send(res, 400, { error: 'bad n' });
     return;
@@ -631,7 +709,7 @@ async function handleSince(qs: string, res: ServerResponse): Promise<void> {
   const lRaw = sp.get('limit');
   let limit = 100;
   if (lRaw !== null && lRaw !== '') {
-    const l = parseIntParam(lRaw, 7);
+    const l = parseIntParam(lRaw);
     if (l === null || Number.isNaN(l) || l < 1 || l > 1000) {
       send(res, 400, { error: 'bad limit' });
       return;
@@ -641,7 +719,7 @@ async function handleSince(qs: string, res: ServerResponse): Promise<void> {
   const wRaw = sp.get('wait_ms');
   let wait = 0;
   if (wRaw !== null && wRaw !== '') {
-    const w = parseIntParam(wRaw, 7);
+    const w = parseIntParam(wRaw);
     if (w === null || Number.isNaN(w) || w < 0 || w > 30000) {
       send(res, 400, { error: 'bad wait_ms' });
       return;

@@ -7,5 +7,7 @@
 - Idempotency: in-memory open-addressing tables (typed arrays) map hash(key) to n and hash(id) to its latest n. Every hash match is checked against the record on disk, so collisions are harmless. The tables are rebuilt from the log, so keys last for ever.
 - A key retry compares op, id and data with the stored record: equal gives the same n, otherwise 409. A 404 remove writes nothing, so the key stays unused.
 - Memory per change is about 17 bytes plus table slots (offsets, hashes, op). Data stays on disk; each `/since` answer is one positional read, capped at about 1 MB (it can return fewer than `limit`).
+- Write, scan and read buffers are reused (at most 4 reads at once), and a full GC is forced after every ~24 MB of traffic, so RSS stays bounded.
+- Any digit string is a valid `n`; one beyond the end (however large) is 410.
 - Long polls are parked in a set with a timer and are woken after each commit. Nothing blocks on a client, and slow bodies are cut off by the server timeouts.
 - Strings must be well-formed UTF-16 (a lone surrogate is 400), so stored UTF-8 round-trips exactly. Lengths are counted in code points.
