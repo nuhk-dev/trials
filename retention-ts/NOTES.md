@@ -1,0 +1,11 @@
+# How it stays correct
+- Records: one file in `$STATE_DIR` holding a header line, a JSON line and a SHA-256 line over both. Writes go to a temp file, fsync, rename, then fsync the directory, so after a power cut the old or the new version survives whole.
+- A change is answered only after it is on disk. If the write fails (disk full), the temp file is removed, memory is not changed, and the answer is 507. The next change tries again.
+- At start: no file means no policy, so `stopped`. A file that cannot be read, or fails the hash or shape checks, means damaged: delete nothing, answer changes 503, never touch the file. Each second the file is compared with the last version written; any change or removal also counts as damaged.
+- Holds go into memory only after they are stored. Each delete re-checks the holds and then calls lstat and unlink synchronously, so a hold answered 200 cannot race an unlink already under way.
+- Segments: a strict name regex, a real camera directory (dirent type, not a link) and a regular file per lstat with nlink 1. Nothing else is ever deleted, and no link is followed. The directory and file are checked again with lstat just before each unlink.
+- An async rescan every ~0.5 s keeps a sorted index (start, camera, name). Deletes made during a scan are filtered out of its result.
+- Space (rule 2) runs every 100 ms using statfs `bavail*bsize`. Pass 1 deletes past-min segments oldest first, then pass 2 the rest. Free space is checked after every delete, and the pass stops as soon as it reaches the reserve.
+- Age (rule 3) runs every 500 ms and after every scan. The time used is min(clock file, newest segment end + 10 min). If the clock file is unreadable there are no age deletes, and every segment counts as inside its min.
+- A failed unlink is logged and skipped. Work is done in 100 ms slices so the HTTP server stays responsive.
+- The server listens before the first scan, so it starts within 10 s. Memory is about 100 bytes per indexed segment.
