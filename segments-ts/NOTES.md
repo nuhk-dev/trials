@@ -1,0 +1,12 @@
+# How it stays correct
+- Each segment is written to `<camera>/.<start>-<random>.tmp`: ftyp+moov first, then one moof+mdat fragment per frame, written (pwritev) the moment the next frame arrives and fixes its duration.
+- Every file write lands in the page cache at once, so a kill loses only the frame still waiting for its successor.
+- Open temp files are fsynced every 250 ms; new camera dirs and new temp files get their directory fsynced, so a power cut loses well under 2 s.
+- Closing a segment: fsync the file, rename it to `<start>-<length>.mp4` (never over an existing name), fsync the dir. Only fsynced, complete files get a segment name.
+- On start the temp files left behind are listed before listening, then each is cut to its longest valid prefix of fragments (exact box layout, mfhd sequence, contiguous tfdt, first sample a keyframe, NAL lengths fill each sample) and renamed; one with no valid fragment is deleted.
+- The temp name carries the 13-digit start; the length comes from the last tfdt plus its duration, so recovery needs nothing else.
+- Durations: next PTS minus own; at a timeline end (connection end, PTS jump/backwards, config change) the previous frame's duration, else 3600.
+- Splits: keyframe >= 2 s or any frame >= 60 s after the segment start, PTS jump, config change (then wait for a keyframe).
+- Disk full: a failed write is truncated back to the last whole fragment, that segment is closed and named, and the next keyframe tries a new segment; failed renames retry every second.
+- Each connection is isolated: parse errors, bad messages and exceptions end only that connection, which then closes its segment as on a normal close.
+- Memory is bounded: one partial message (max 4 MiB) and one pending frame per connection; no frame queues.
