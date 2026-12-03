@@ -213,16 +213,19 @@ fn on_frame(st: &mut State, ctx: &Ctx, body: &[u8]) -> Result<(), ()> {
         let start = epoch.saturating_add(pts / 90);
         st.seg = Segment::create(&st.dir, &ctx.video_dir, start, pts, &st.init, &ctx.syncer);
     }
-    let mut drop_seg = false;
+    // A frame that cannot be written (disk full) is lost; the segment ends
+    // just before it with everything already written (its last frame lasts
+    // until the lost frame's PTS), and a new segment starts at the next
+    // keyframe that can be written. Never append frames after a hole.
+    let mut end_now = false;
     if let Some(seg) = st.seg.as_mut() {
         if seg.has_frames() || key {
-            let ok = seg.write_frame(pts, dur, key, data);
-            if !ok && !seg.has_frames() {
-                drop_seg = true;
+            if !seg.write_frame(pts, dur, key, data) {
+                end_now = true;
             }
         }
     }
-    if drop_seg {
+    if end_now {
         if let Some(seg) = st.seg.take() {
             seg.finish(&ctx.syncer);
         }

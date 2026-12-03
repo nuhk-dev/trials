@@ -6,5 +6,5 @@
 - Startup: hidden files are listed, the listener is bound at once, then a background thread scans each file fragment by fragment (exact header layout, sequence numbers, tfdt, NAL length chain) and keeps the longest valid prefix that starts with a keyframe, renames it, or deletes the file if nothing valid remains.
 - Rules: timeline breaks (PTS not increasing, step > 5 s, new SPS/PPS) end the segment; keyframe >= 2 s or any frame >= 60 s after the first ends it; a segment only starts on a keyframe.
 - Bad input ends only that connection; its segment is finished as if closed. A second connection for a camera shuts the first socket down.
-- Disk full: a failed write cuts the file back to its last fragment and drops that frame; the segment stays open, so the very next frame that fits is recorded. Failed renames are retried by the syncer.
+- Disk full: a failed write cuts the file back to its last fragment, drops that frame and ends the segment there (its last frame lasts until the lost frame's PTS), so no segment ever holds a hole; the connection stays open and the next keyframe that can be written starts a new segment. Failed renames are retried by the syncer.
 - Memory: a 256 KiB read buffer and one message body (<= 4 MiB) per connection; nothing else is buffered.
