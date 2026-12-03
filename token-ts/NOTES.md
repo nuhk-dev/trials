@@ -1,0 +1,14 @@
+# How it stays correct
+- Default is refusal: every check returns 401 unless each rule passes; any unexpected error also becomes 401.
+- Tokens: canonical base64url is enforced by re-encoding each decoded part and comparing to the input text.
+- JSON (header, payload, request body, key set) goes through a strict hand-written RFC 8259 parser with fatal UTF-8 decoding; repeated names fail, objects have a null prototype.
+- Header: alg allow-list, typ matched case-insensitively, non-empty kid, any `crit` refused; jku/jwk/x5u/x5c are ignored.
+- Keys are parsed once per fetch into node:crypto KeyObjects; kind, curve, RSA size >= 2048, `use`, `alg` are checked per key; a kid seen twice maps to "unusable"; bad keys are skipped, not fatal.
+- Signatures: RS256 PKCS#1 v1.5, ES256 raw r||s (ieee-p1363, 64 bytes), Ed25519 (64 bytes) via crypto.verify.
+- Time comes only from $CLOCK_FILE, read on every check; unreadable or not a whole number gives 503.
+- Key fetch: one at a time, 2 s timeout, 256 KB cap, status must be 200, no redirects (raw node:http); success reschedules 5 s after start, failure 1 s.
+- Last good set is kept on failure; 20 s without a good fetch (monotonic clock) makes every check 503.
+- Unknown kid: joins the running fetch or starts one; unknown kids together start at most one fetch per second (later ones wait for the next slot).
+- Known kids never wait on the key server; claims are checked before an unknown-kid fetch so junk tokens cannot trigger fetches.
+- Clients: fully async server with header/request timeouts and a 64 KB body cap, so slow clients block nothing.
+- Order: 404 path, 405 method, 400 body, 503 clock/staleness, 401 genuineness, 403 grants, 200 {"sub"}.
