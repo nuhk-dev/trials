@@ -1,0 +1,14 @@
+# How it stays correct
+- Default is "no": every parse/validation helper returns `Option`; any `None` becomes 401 (token), 400 (body) or 503 (clock/keys).
+- Own strict JSON parser (`src/json.rs`) keeps members in order so repeated names at any depth are refused; lone surrogates, bad escapes, trailing data refused.
+- Own base64url decoder accepts only `A-Za-z0-9-_`, no padding, length % 4 != 1, and zero unused trailing bits (one canonical spelling).
+- Header: alg in {RS256, ES256, EdDSA}, typ `at+jwt` (ASCII case-insensitive), non-empty kid, no `crit`; jku/jwk/x5u/x5c are ignored, keys only come from `$JWKS_URL`.
+- Signatures via `ring`: RSA PKCS#1 2048-8192 bits (also checked when the JWK is loaded), P-256 fixed-size ECDSA, Ed25519. Key kind must match alg; key `alg`/`use` must agree.
+- JWKS: each key validated on its own; broken keys are skipped, a kid seen twice maps to "unusable". Whole set is replaced on every good fetch, so removed keys vanish within one refresh (5 s).
+- Fetcher: one fetch at a time (async mutex), 2 s total timeout, 256 KB cap, 200 only, redirects never followed. Every 5 s after success, 1 s after failure.
+- Unknown kid: waits on the fetch mutex; reuses any fetch started after it arrived, otherwise fetches, at most one on-demand fetch per second.
+- Known kids read an `Arc` snapshot under a short std RwLock, never touching the fetch mutex, so a hanging key server cannot delay them.
+- No good fetch in 20 s (or ever): 503, checked before and after any key wait. Clock file read per check; non-integer -> 503.
+- Time rules use the clock-file time only; monotonic clock used only for refresh scheduling and staleness.
+- Hand-written HTTP/1.1 with per-connection tasks, 10 s read/write timeouts, size limits, keep-alive, 100-continue, CL/TE conflicts refused.
+- Listener binds before the first fetch, so it accepts at once even if the key server is down.
