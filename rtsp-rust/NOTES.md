@@ -1,0 +1,12 @@
+# How it stays correct
+- One thread per camera (`rtsp.rs`), each session inside `catch_unwind`; nothing is shared between cameras, so one camera's trouble cannot reach another.
+- Every request gets the next CSeq and is remembered in a pending map; responses are matched by CSeq, so out-of-order responses, camera requests (answered 501) and `$` packets can interleave freely.
+- A 401 is answered once with Digest (preferred) or Basic; a later 401 is answered only if `stale=true`, once. Any other non-2xx, unreadable bytes, EOF or 5 s without RTP ends the session; backoff is 1 s doubling to 30 s, reset after a session that passed a frame.
+- GET_PARAMETER keepalives go out every 0.3 x the session timeout (default 60 s).
+- `h264.rs` tracks the 16-bit sequence: a gap drops the unfinished frame and the frame of the next packet and sets `broken`; frames are then dropped until a keyframe that is not lost. Bad FU-A/STAP-A/unknown NAL types lose their frame. Nothing broken is ever emitted.
+- SPS/PPS are pulled out of frames into the config (SDP sprop first, later ones replace); parameter-set-only access units are not frames; frames without a parseable config are treated as lost.
+- Frames before the first RTCP SR are held (up to 4 MB) and released once the SR fixes PTS = unwrapped ts - SR ts and the epoch; negative PTS is dropped.
+- `sink.rs`: one writer thread per session with a byte-counted queue. Over 8 MB, frames are dropped until a keyframe that fits; the camera thread only ever takes a short lock.
+- The writer opens a connection only on a keyframe, sends H then C, sends C again when SPS/PPS change, and reconnects (H again) when the size changes. Write failures retry every second and restart with H, C and a keyframe.
+- On session end the queue drains and the connection closes right after the last frame; if nothing moves for 3 s after the end, the rest is abandoned so memory stays bounded.
+- Memory: at most 8 MB queued + 4 MB early buffer per camera, plus a 16 MB per-frame cap.
