@@ -1,8 +1,9 @@
 # How it stays correct
 - Records (policy + holds) live in one file `$STATE_DIR/records`: header with length and CRC32, JSON body, `END` trailer. Any changed byte, missing end or empty file fails the check.
-- Changes are written to `records.tmp`, fsynced, renamed over `records`, then the directory is fsynced, and only then answered 200. A failed write removes the temp file, changes nothing in memory and answers 507; the next request simply tries again.
-- No file means no policy yet (state `stopped`, nothing deleted). An unreadable or damaged file means `stopped`, changes answer 503 and the file is never touched. The file is re-checked every second against the bytes last written.
-- Every unlink happens while holding the state lock, after re-checking the live holds; a hold is answered only while holding that same lock, so no segment it covers can be deleted after the answer.
+- Changes are written to `records.tmp`, fsynced, renamed over `records`, then the directory and the final file are fsynced, and only then answered 200. A power cut mid-save leaves the old or the new file whole. A failed write removes the temp file, changes nothing in memory and answers 507.
+- Saves are serialised by their own lock and do disk I/O without the state lock, so a slow or stalled state disk never blocks deleting, status or holds.
+- No file means no policy yet (state `stopped`, nothing deleted). An unreadable or damaged file means `stopped`, changes answer 503 and the file is never touched. A separate thread re-checks the file every second against the bytes last written (skipped while a save is running).
+- Every unlink happens while holding the state lock, after re-checking the live holds; a new hold is installed under that lock after it is stored and before it is answered, so no segment it covers can be deleted after the answer.
 - Unlinks open the camera directory with O_NOFOLLOW, check the entry is a regular file with fstatat(AT_SYMLINK_NOFOLLOW), then unlinkat; links, directories and other names are never touched.
 - A scanner thread rebuilds the segment index every 0.5 s (sorted by start); status uses it plus a live statvfs (`f_bavail * f_frsize`).
 - A janitor thread runs every 100 ms: if free < reserve it deletes oldest-first, first segments past their camera's min, then the rest, re-measuring free space before each unlink and stopping once the measured or estimated free space reaches the reserve.

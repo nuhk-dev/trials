@@ -100,8 +100,13 @@ struct Index {
 
 struct Shared {
     cfg: Config,
+    // Held only briefly, never across state-disk I/O.
     state: Mutex<State>,
     index: Mutex<Index>,
+    // Serialises every write (and the integrity check) of the records file.
+    // Held across state-disk I/O so a slow or stalled save never blocks
+    // deleting, status or holds.
+    save: Mutex<()>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -270,6 +275,15 @@ fn store_records(dir: &Path, data: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
+    // The rename is done; from here the new records are in place, so errors
+    // are ignored (the old contents can no longer come back by our doing).
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    // Force the file again under its final name as well.
+    if let Ok(f) = fs::File::open(&fin) {
+        let _ = f.sync_all();
+    }
     if let Ok(d) = fs::File::open(dir) {
         let _ = d.sync_all();
     }
@@ -307,20 +321,37 @@ fn damaged_state() -> State {
 }
 
 /// If the records file no longer matches what we wrote, treat it as damaged.
+/// Runs without the state lock held across I/O, and skips a round while a
+/// save is in progress (the file is then legitimately changing).
 fn integrity_check(sh: &Shared) {
-    let mut st = lock(&sh.state);
-    if st.damaged {
-        return;
-    }
-    let bad = match &st.expected {
-        None => false,
-        Some(exp) => match fs::read(sh.cfg.state_dir.join(RECORDS)) {
-            Ok(d) => &d != exp,
-            Err(e) => e.kind() == io::ErrorKind::NotFound,
-        },
+    let _g = match sh.save.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    let expected = {
+        let st = lock(&sh.state);
+        if st.damaged {
+            return;
+        }
+        match &st.expected {
+            None => return,
+            Some(e) => e.clone(),
+        }
+    };
+    let bad = match fs::read(sh.cfg.state_dir.join(RECORDS)) {
+        Ok(d) => d != expected,
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
     };
     if bad {
-        st.damaged = true;
+        lock(&sh.state).damaged = true;
+    }
+}
+
+fn integrity_loop(sh: Arc<Shared>) {
+    loop {
+        thread::sleep(Duration::from_secs(1));
+        integrity_check(&sh);
     }
 }
 
@@ -697,13 +728,8 @@ fn age_pass(sh: &Shared) {
 
 fn janitor(sh: Arc<Shared>) {
     let mut last_age: Option<Instant> = None;
-    let mut last_check = Instant::now();
     loop {
         thread::sleep(Duration::from_millis(100));
-        if last_check.elapsed() >= Duration::from_secs(1) {
-            integrity_check(&sh);
-            last_check = Instant::now();
-        }
         space_pass(&sh);
         let due = match last_age {
             None => true,
@@ -969,17 +995,23 @@ fn put_policy(sh: &Shared, body: &[u8]) -> (u16, Value) {
         Some(p) => p,
         None => return err(400, "malformed"),
     };
-    let mut st = lock(&sh.state);
-    if st.damaged {
-        return err(503, "records damaged");
-    }
-    if st.policy.as_ref() == Some(&p) {
-        return ok_empty();
-    }
+    let _g = lock(&sh.save);
     let newp = Some(p);
-    let data = encode_records(&newp, &st.holds);
+    let data = {
+        let st = lock(&sh.state);
+        if st.damaged {
+            return err(503, "records damaged");
+        }
+        if st.policy == newp {
+            return ok_empty();
+        }
+        encode_records(&newp, &st.holds)
+    };
+    // Only writers change policy/holds, and they all hold `save`, so the
+    // state read above is still current when we install below.
     match store_records(&sh.cfg.state_dir, &data) {
         Ok(()) => {
+            let mut st = lock(&sh.state);
             st.policy = newp;
             st.expected = Some(data);
             ok_empty()
@@ -997,22 +1029,30 @@ fn put_hold(sh: &Shared, body: &[u8]) -> (u16, Value) {
         Some(h) => h,
         None => return err(400, "malformed"),
     };
-    let mut st = lock(&sh.state);
-    if st.damaged {
-        return err(503, "records damaged");
-    }
-    if let Some(ex) = st.holds.get(&h.id) {
-        return if *ex == h {
-            ok_empty()
-        } else {
-            err(409, "conflict")
-        };
-    }
-    let mut nh = st.holds.clone();
-    nh.insert(h.id.clone(), h);
-    let data = encode_records(&st.policy, &nh);
+    let _g = lock(&sh.save);
+    let (nh, data) = {
+        let st = lock(&sh.state);
+        if st.damaged {
+            return err(503, "records damaged");
+        }
+        if let Some(ex) = st.holds.get(&h.id) {
+            return if *ex == h {
+                ok_empty()
+            } else {
+                err(409, "conflict")
+            };
+        }
+        let mut nh = st.holds.clone();
+        nh.insert(h.id.clone(), h);
+        let data = encode_records(&st.policy, &nh);
+        (nh, data)
+    };
     match store_records(&sh.cfg.state_dir, &data) {
         Ok(()) => {
+            // Installed under the state lock before answering: any unlink
+            // re-checks holds under that lock, so after this no covered
+            // segment can be deleted.
+            let mut st = lock(&sh.state);
             st.holds = nh;
             st.expected = Some(data);
             ok_empty()
@@ -1022,18 +1062,23 @@ fn put_hold(sh: &Shared, body: &[u8]) -> (u16, Value) {
 }
 
 fn delete_hold(sh: &Shared, id: &str) -> (u16, Value) {
-    let mut st = lock(&sh.state);
-    if st.damaged {
-        return err(503, "records damaged");
-    }
-    if !st.holds.contains_key(id) {
-        return err(404, "not found");
-    }
-    let mut nh = st.holds.clone();
-    nh.remove(id);
-    let data = encode_records(&st.policy, &nh);
+    let _g = lock(&sh.save);
+    let (nh, data) = {
+        let st = lock(&sh.state);
+        if st.damaged {
+            return err(503, "records damaged");
+        }
+        if !st.holds.contains_key(id) {
+            return err(404, "not found");
+        }
+        let mut nh = st.holds.clone();
+        nh.remove(id);
+        let data = encode_records(&st.policy, &nh);
+        (nh, data)
+    };
     match store_records(&sh.cfg.state_dir, &data) {
         Ok(()) => {
+            let mut st = lock(&sh.state);
             st.holds = nh;
             st.expected = Some(data);
             ok_empty()
@@ -1172,6 +1217,7 @@ fn main() {
             scanned: false,
             deleted: HashSet::new(),
         }),
+        save: Mutex::new(()),
     });
 
     {
@@ -1187,6 +1233,13 @@ fn main() {
             .name("janitor".into())
             .spawn(move || janitor(s))
             .expect("spawn janitor");
+    }
+    {
+        let s = sh.clone();
+        thread::Builder::new()
+            .name("integrity".into())
+            .spawn(move || integrity_loop(s))
+            .expect("spawn integrity");
     }
 
     for conn in listener.incoming() {
