@@ -1,0 +1,15 @@
+# How it stays correct
+- One asyncio loop, standard library only; HTTP and RFC 6455 are hand-written so every close code is under our control.
+- Shared state (topic counters, subscriber sets) changes only in synchronous code between awaits, so publish and sub are atomic.
+- Publish: increment the topic counter, encode the frame once, append it to every subscriber's queue, then answer 200.
+- Sub: add to the topic's set and queue `{"sub", "last"}` in the same step, so exactly the messages above `last` follow, in order.
+- Unsub removes from the set before queueing its answer, so nothing of that topic follows the answer.
+- Each client has one FIFO queue (replies + messages) drained by its own writer task; publishers never await a client.
+- The queue counts messages and data size; over 1000 or 1 MiB the client is dropped at once: close 1013 written, abort after 1.5 s.
+- Writes are whole frames, so pings, pongs and close frames go straight to the transport without splitting a frame.
+- Transport buffer is capped at 256 KiB per client; frames are shared bytes, so slow clients cost little memory.
+- Heartbeat: ping every 2 s; nothing received for 10 s closes the client; every server close aborts after 1.5 s.
+- Frame checks (mask, RSV, opcodes, fragmentation, control size) give 1002; UTF-8 is decoded incrementally (1007).
+- Size is checked from the frame header, so 1009 is sent before the payload arrives; binary gives 1003.
+- HTTP reads have a 10 s deadline; a closed client is removed from every topic and its tasks are cancelled.
+- SIGTERM: stop accepting, close every WebSocket with 1001, wait up to 2 s, then exit with status 0.
