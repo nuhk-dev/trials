@@ -31,11 +31,15 @@ MAX_LINE = 16384  # bytes per request/header line
 MAX_HEADERS = 100
 REQUEST_TIMEOUT = 60.0  # seconds to receive a whole request (incl. keep-alive idle)
 WRITE_TIMEOUT = 60.0  # seconds to hand a response to a slow client
-RESPONSE_CAP = 1_000_000  # bytes of encoded changes per /since answer (at least one change)
+# Bytes of encoded changes per /since answer (at least one change). Large
+# enough that `limit` full-size changes of plain text always fit, so a reader
+# asking for 1000 changes gets 1000 when they exist.
+RESPONSE_CAP = 48_000_000
 MAX_BATCH = 512
 READ_THREADS = 8
+READ_SLOTS = 3  # concurrent /since reads building answers (bounds memory)
 
-INT_RE = re.compile(r"[0-9]{1,15}")
+INT_RE = re.compile(r"[0-9]{1,1000}")
 CL_RE = re.compile(r"[0-9]{1,15}")
 
 REASONS: dict[int, str] = {
@@ -55,6 +59,8 @@ REASONS: dict[int, str] = {
 Op = tuple[int, bytes, bytes | None, bytes]
 # (status, n)
 Result = tuple[int, int]
+# An HTTP answer body: one buffer, or chunks written in order (not joined).
+Body = bytes | list[bytes]
 
 
 def enc(s: str) -> bytes:
@@ -162,16 +168,17 @@ class Store:
             try:
                 for cn, op, ident, data in cur:
                     id_json = json.dumps(dec(ident))
+                    sep = "," if parts else ""
                     if op == OP_PUT:
                         data_json = json.dumps(dec(data if data is not None else b""))
                         item = (
-                            f'{{"n":{int(cn)},"id":{id_json},"op":"put","data":{data_json}}}'
+                            f'{sep}{{"n":{int(cn)},"id":{id_json},"op":"put","data":{data_json}}}'
                         )
                     else:
-                        item = f'{{"n":{int(cn)},"id":{id_json},"op":"remove"}}'
+                        item = f'{sep}{{"n":{int(cn)},"id":{id_json},"op":"remove"}}'
                     b = item.encode("ascii")
                     parts.append(b)
-                    total += len(b) + 1
+                    total += len(b)
                     if total >= RESPONSE_CAP:
                         break
             finally:
@@ -466,7 +473,7 @@ def parse_json_object(body: bytes) -> dict[str, Any]:
 
 
 def int_param(
-    qs: dict[str, list[str]], name: str, default: int | None, lo: int, hi: int
+    qs: dict[str, list[str]], name: str, default: int | None, lo: int, hi: int | None
 ) -> int:
     vals = qs.get(name)
     if vals is None:
@@ -476,7 +483,7 @@ def int_param(
     if len(vals) != 1 or not INT_RE.fullmatch(vals[0]):
         raise HttpError(400, f"bad {name}")
     v = int(vals[0])
-    if v < lo or v > hi:
+    if v < lo or (hi is not None and v > hi):
         raise HttpError(400, f"{name} out of range")
     return v
 
@@ -490,6 +497,7 @@ class App:
         self.store: Store | None = None
         self.writer: Writer | None = None
         self.pool = ThreadPoolExecutor(max_workers=READ_THREADS, thread_name_prefix="reader")
+        self.read_slots = asyncio.Semaphore(READ_SLOTS)
 
     def notify(self, last: int) -> None:
         if last > self.last_seen:
@@ -513,19 +521,25 @@ class App:
             await server.serve_forever()
 
     async def send(
-        self, w: asyncio.StreamWriter, status: int, body: bytes, close: bool
+        self, w: asyncio.StreamWriter, status: int, body: Body, close: bool
     ) -> None:
+        length = len(body) if isinstance(body, bytes) else sum(len(c) for c in body)
         head = (
             f"HTTP/1.1 {status} {REASONS.get(status, 'Unknown')}\r\n"
             f"Content-Type: application/json\r\n"
-            f"Content-Length: {len(body)}\r\n"
+            f"Content-Length: {length}\r\n"
         )
         if status == 405:
             head += "Allow: GET, POST\r\n"
         if close:
             head += "Connection: close\r\n"
         head += "\r\n"
-        w.write(head.encode("latin-1") + body)
+        if isinstance(body, bytes):
+            w.write(head.encode("latin-1") + body)
+        else:
+            w.write(head.encode("latin-1"))
+            for chunk in body:
+                w.write(chunk)
         await asyncio.wait_for(w.drain(), WRITE_TIMEOUT)
 
     async def client(self, reader: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
@@ -540,6 +554,7 @@ class App:
                     break
                 if req is None:
                     break
+                body: Body
                 try:
                     status, body = await self.dispatch(req)
                 except HttpError as e:
@@ -557,7 +572,7 @@ class App:
             except Exception:
                 pass
 
-    async def dispatch(self, req: Request) -> tuple[int, bytes]:
+    async def dispatch(self, req: Request) -> tuple[int, Body]:
         path, _, query = req.target.partition("?")
         if path == "/put":
             if req.method != "POST":
@@ -607,12 +622,13 @@ class App:
         assert isinstance(ident, str) and isinstance(key, str)
         return await self.write((OP_REMOVE, enc(ident), None, enc(key)))
 
-    async def do_since(self, query: str) -> tuple[int, bytes]:
+    async def do_since(self, query: str) -> tuple[int, Body]:
         try:
             qs = parse_qs(query, keep_blank_values=True, max_num_fields=50)
         except ValueError:
             raise HttpError(400, "bad query")
-        n = int_param(qs, "n", None, 0, 10**15)
+        # No upper bound: any n above the last number is 410, however large.
+        n = int_param(qs, "n", None, 0, None)
         limit = int_param(qs, "limit", 100, 1, 1000)
         wait_ms = int_param(qs, "wait_ms", 0, 0, 30000)
         assert self.store is not None
@@ -620,7 +636,10 @@ class App:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait_ms / 1000.0
         while True:
-            last, parts = await loop.run_in_executor(self.pool, store.read_since, n, limit)
+            async with self.read_slots:
+                last, parts = await loop.run_in_executor(
+                    self.pool, store.read_since, n, limit
+                )
             if parts is None:
                 return 410, (
                     b'{"error":"n is above the last change","last":'
@@ -642,14 +661,13 @@ class App:
                 self.waiters.discard(fut)
                 if not fut.done():
                     fut.cancel()
-        body = (
-            b'{"changes":['
-            + b",".join(parts)
-            + b'],"last":'
-            + str(last).encode("ascii")
-            + b"}"
-        )
-        return 200, body
+        tail = b'],"last":' + str(last).encode("ascii") + b"}"
+        if not parts:
+            return 200, b'{"changes":[' + tail
+        chunks: list[bytes] = [b'{"changes":[']
+        chunks.extend(parts)
+        chunks.append(tail)
+        return 200, chunks
 
 
 def raise_fd_limit() -> None:

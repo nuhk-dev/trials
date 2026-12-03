@@ -6,7 +6,7 @@
 - Current ids live in an `ids` table so `remove` can answer `404` without scanning the feed.
 - `/since` reads `MAX(n)` and the changes in one read snapshot, so `last` and the `410` check match what is returned. Readers never see uncommitted rows, so rule 3 holds.
 - Long polls wait on an in-loop future list woken after each commit; a check of the last notified `n` closes the race between query and wait.
-- Memory: data stays on disk; SQLite caches are capped (4 MB per connection, 8 reader threads + 1 writer); a `/since` answer stops at about 1 MB (always at least one change), which `limit` allows.
+- Memory: data stays on disk; SQLite caches are capped (4 MB per connection, 8 reader threads + 1 writer); a `/since` answer is sent as unjoined chunks, at most 3 are built at once, and one stops at 48 MB (so `limit` full-size changes always fit). Any `n` above `last`, however large, is `410`.
 - A keeper connection stays open for the process lifetime so the WAL/shm files are never deleted, so restart and reads need no new disk space when full. `temp_store=MEMORY` keeps SQLite from writing outside the folder.
 - HTTP is a small asyncio server: every client is a coroutine with read/write timeouts, so slow or silent clients only hold their own socket.
 - Strings are stored as UTF-8 with `surrogatepass` and returned with ASCII JSON escapes, so any JSON string (even with lone surrogates) round-trips exactly.
