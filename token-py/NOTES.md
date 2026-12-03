@@ -1,0 +1,13 @@
+# How it stays correct
+- Default is no: every parse or check helper returns None/False on any doubt, and any unexpected exception in a check becomes 401.
+- Order per request: path (404), method (405), body (400, strict JSON, exactly three string fields, 64 KB cap, 10 s read limit), clock file (503), key freshness (503), token (401), grants (403), else 200.
+- Base64url is decoded strictly and re-encoded; the result must equal the input, so only the canonical spelling passes.
+- All JSON uses a pairs hook that rejects repeated names at any depth, plus a hook that rejects NaN/Infinity; UTF-8 decoding is strict.
+- Time rules use the clock file only and exact `Fraction` arithmetic, so float rounding cannot widen a window.
+- Keys are parsed once per fetch into kid -> key, or kid -> None when the kid is duplicated or the key is broken; one bad key never spoils the set.
+- Key type, curve, RSA size (>= 2048), key `alg` and `use` are checked against the header `alg` before verifying (cryptography library).
+- One shared fetch task at a time (2 s timeout, no redirects, 256 KB cap, status must be 200); failures keep the last good set.
+- Background refresh runs every 5 s start-to-start (1 s after a failure), so a removed key is gone within about 5 s.
+- Unknown kids join an in-flight fetch or start one, at most one per second across all requests; known kids never wait on the key server.
+- No good fetch for 20 s (monotonic clock), or never, makes every check 503.
+- asyncio + aiohttp low-level server: slow clients only hold their own coroutine; nothing is written to disk.
