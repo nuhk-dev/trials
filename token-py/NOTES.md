@@ -1,0 +1,12 @@
+# How it stays correct
+- Fail closed: every parse/verify path returns "not genuine" on any doubt; an unexpected exception in a check gives 401, never 200.
+- Order: 404/405, then body shape (400), then clock file (503), then key-set freshness (503), then token (401), then grants (403/200).
+- Base64url is decoded and re-encoded; only the identical canonical spelling is accepted. JSON uses a hook that rejects repeated names at any depth, NaN/Infinity and lone surrogates.
+- Header: alg in {RS256, ES256, EdDSA}, typ ASCII case-insensitive `at+jwt`, non-empty kid, no `crit`; jku/jwk/x5u/x5c are ignored (keys come only from $JWKS_URL).
+- Keys are parsed once per fetch into kid -> key; each key is bound to the one alg it can serve (RSA >= 2048 bits, P-256, Ed25519). Stated `alg` must match, `use` must be `sig`. Duplicate kids map to "unusable"; bad keys are skipped individually.
+- Time rules use only $CLOCK_FILE, read per check; comparisons are exact (int/float compare, Fraction for exp - iat).
+- Fetching: one shared in-flight fetch at a time, 2 s hard timeout, no redirects, 256 KB cap, status must be 200. Success swaps the whole map atomically; failure keeps the old one.
+- Schedule: every 5 s from fetch start (so a removed key is gone within ~5 s), every 1 s after a failure. No good fetch for 20 s (or ever) means 503.
+- Unknown kid: waits for a fetch started after the request arrived; such fetches are started at most once per second across all requests (waiters share them). Known kids never wait on the network.
+- asyncio + aiohttp: slow clients only park their own coroutine; signature checks are a few tens of microseconds, well above 300/s.
+- Nothing is written to disk.
