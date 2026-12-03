@@ -1,0 +1,14 @@
+# How it stays correct
+- Default is no: every check path returns 401 unless each rule passes; any exception during a check is 401.
+- Order: bad body 400; clock file unreadable or not a whole number 503; no good key fetch in 20 s (or ever) 503; then token rules 401; grants 403; else 200.
+- Own strict JSON parser: rejects repeated names at any depth, trailing data, bad escapes; UTF-8 decoded with a fatal decoder, BOM not skipped.
+- Base64url is canonical only if it round-trips byte-for-byte through Node's encoder (no padding, unused bits zero, alphabet only).
+- Header: alg allow-list, typ compared ASCII case-insensitively, non-empty kid, any `crit` refused; jku/jwk/x5u/x5c ignored.
+- Claims checked against the clock file read fresh per check; times must be finite numbers >= 0; 30 s skew; exp - iat <= 3600.
+- Keys: each JWK validated alone (kty/crv/alg/use, base64url sizes, RSA >= 2048 bits); a bad key is skipped, a kid seen twice is unusable.
+- The key's kind fixes its alg, so a token alg can only verify under a key of the matching type; signature length is checked first.
+- Fetch: plain http.get, no redirects, 2 s overall timeout, 256 KiB cap, status must be 200, set must parse with a `keys` array.
+- Refresh every 5 s after success, 1 s after failure; failures keep the last good set. A sequence number stops an older fetch overwriting a newer one.
+- Unknown kid: joins a single shared fetch, started at most once a second; known kids never wait on the network.
+- Removed keys vanish at the next 5 s refresh (well inside 6 s). Freshness uses a monotonic clock, not the clock file.
+- Server listens at once; fetching runs in the background. Request/header timeouts bound slow clients; nothing is written to disk.
