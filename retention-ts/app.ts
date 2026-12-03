@@ -5,7 +5,20 @@ import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
+import * as v8 from 'node:v8';
+import * as vm from 'node:vm';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+
+// A full garbage collection after each scan keeps the heap close to the live set
+// (V8 otherwise lets it grow far past what 60,000 segments need).
+let forceGc: (() => void) | null = null;
+try {
+  v8.setFlagsFromString('--expose-gc');
+  const g = vm.runInNewContext('gc');
+  if (typeof g === 'function') forceGc = g as () => void;
+} catch {
+  forceGc = null;
+}
 
 const PORT = Number(process.env.PORT ?? '8080');
 const VIDEO_DIR = process.env.VIDEO_DIR ?? '.';
@@ -26,7 +39,8 @@ const MAX_BODY = 1024 * 1024;
 type Limits = { min: number; max: number };
 type Policy = { reserve: number; cameras: Map<string, Limits> };
 type Hold = { id: string; camera: string; from: number; to: number };
-type Segment = { cam: string; name: string; start: number; end: number; size: number; gone: boolean };
+type Segment = { cam: string; name: string; start: number; end: number; size: number; gone: boolean; gen: number };
+type CamIndex = { name: string; segs: Map<string, Segment> };
 
 // ---------------------------------------------------------------- state
 
@@ -37,6 +51,10 @@ let damaged = false; // records unreadable or damaged: delete nothing, refuse ch
 let expected: Buffer | null = null; // exact bytes of the records file as last written/loaded
 
 let segs: Segment[] = [];
+// Segment objects are kept between scans (camera -> file name -> segment) so a scan
+// only allocates for new files instead of rebuilding 60,000 objects every second.
+const camIndex = new Map<string, CamIndex>();
+let scanGen = 0;
 let segCount = 0;
 let segBytes = 0;
 let heldCount = 0;
@@ -163,6 +181,22 @@ function loadRecords(): void {
     buf = fs.readFileSync(RECORD_FILE);
   } catch (e: any) {
     if (e && e.code === 'ENOENT') {
+      // A power cut after the temp file was synced but before its rename reached the disk
+      // leaves a complete temp file and no records file: finish that save.
+      let tb: Buffer | null = null;
+      try {
+        tb = fs.readFileSync(TMP_FILE);
+      } catch {
+        tb = null;
+      }
+      const td = tb ? decode(tb) : null;
+      if (tb && td && persist(tb)) {
+        policy = td.p;
+        holds = td.hs;
+        rebuildHoldIndex();
+        log('finished an interrupted save');
+        return;
+      }
       log('no records yet; stopped until a policy is set');
       return;
     }
@@ -233,19 +267,28 @@ function persist(buf: Buffer): boolean {
     }
     return false;
   }
-  // The rename is done; make it durable.
+  // The rename is done; make it durable: the file under its final name, then the directory.
   try {
-    const dfd = fs.openSync(STATE_DIR, 'r');
-    try {
-      fs.fsyncSync(dfd);
-    } finally {
-      fs.closeSync(dfd);
-    }
+    syncPath(RECORD_FILE);
+  } catch (e: any) {
+    log(`records fsync failed (${e && e.code})`);
+  }
+  try {
+    syncPath(STATE_DIR);
   } catch (e: any) {
     log(`directory fsync failed (${e && e.code})`);
   }
   expected = buf;
   return true;
+}
+
+function syncPath(p: string): void {
+  const fd = fs.openSync(p, 'r');
+  try {
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 // ---------------------------------------------------------------- holds
@@ -326,6 +369,7 @@ function recount(): void {
 }
 
 function scan(): void {
+  const gen = ++scanGen;
   const out: Segment[] = [];
   let cams: fs.Dirent[] = [];
   try {
@@ -333,33 +377,56 @@ function scan(): void {
   } catch (e: any) {
     log(`cannot read video dir (${e && e.code})`);
   }
+  const seenCams = new Set<string>();
   for (const d of cams) {
     // Dirent types come from lstat semantics: a link to a directory is not a directory.
     if (!d.isDirectory() || !NAME_RE.test(d.name)) continue;
-    const cam = d.name;
-    const cdir = path.join(VIDEO_DIR, cam);
-    let ents: fs.Dirent[];
+    const cdir = path.join(VIDEO_DIR, d.name);
+    let names: string[];
     try {
-      ents = fs.readdirSync(cdir, { withFileTypes: true });
+      names = fs.readdirSync(cdir);
     } catch {
       continue;
     }
-    for (const e of ents) {
-      if (!e.isFile()) continue;
-      const m = SEG_RE.exec(e.name);
+    let ci = camIndex.get(d.name);
+    if (!ci) {
+      ci = { name: d.name, segs: new Map<string, Segment>() };
+      camIndex.set(d.name, ci);
+    }
+    seenCams.add(ci.name);
+    const cam = ci.name;
+    const known = ci.segs;
+    for (const name of names) {
+      const m = SEG_RE.exec(name);
       if (!m) continue;
       const len = Number(m[2]);
       if (len < 1 || len > 60000) continue;
-      const start = Number(m[1]);
       let st: fs.Stats | undefined;
       try {
-        st = fs.lstatSync(path.join(cdir, e.name), { throwIfNoEntry: false });
+        // lstat: a link is never followed and never counts as a segment.
+        st = fs.lstatSync(path.join(cdir, name), { throwIfNoEntry: false });
       } catch {
         continue;
       }
       if (!st || !st.isFile()) continue;
-      out.push({ cam, name: e.name, start, end: start + len, size: st.size, gone: false });
+      let s = known.get(name);
+      if (s) {
+        s.size = st.size;
+        s.gone = false;
+        s.gen = gen;
+      } else {
+        const start = Number(m[1]);
+        s = { cam, name, start, end: start + len, size: st.size, gone: false, gen };
+        known.set(name, s);
+      }
+      out.push(s);
     }
+    for (const [k, s] of known) {
+      if (s.gen !== gen) known.delete(k);
+    }
+  }
+  for (const k of [...camIndex.keys()]) {
+    if (!seenCams.has(k)) camIndex.delete(k);
   }
   out.sort((a, b) => a.start - b.start || cmpStr(a.cam, b.cam) || a.end - b.end);
   segs = out;
@@ -469,6 +536,13 @@ function scanLoop(): void {
     spacePass(false);
   } catch (e: any) {
     log(`scan error: ${e && e.stack ? e.stack : e}`);
+  }
+  if (forceGc) {
+    try {
+      forceGc();
+    } catch {
+      // ignore
+    }
   }
   setTimeout(scanLoop, SCAN_GAP_MS);
 }
