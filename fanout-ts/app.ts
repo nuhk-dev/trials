@@ -6,6 +6,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import { createHash, randomUUID } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
+import v8 from 'node:v8';
+import vm from 'node:vm';
 
 const PORT = Number(process.env.PORT) || 8080;
 const EPOCH = randomUUID() + '-' + Date.now().toString(36);
@@ -25,29 +27,43 @@ const OPEN = 0;
 const CLOSING = 1;
 const CLOSED = 2;
 
-interface Topic {
-  last: number;
-  subs: Set<Client>;
-}
-
-const topics = new Map<string, Topic>();
+// Per topic: the highest number handed out (kept for the life of the process,
+// so numbering never restarts), and the set of subscribers, which exists only
+// while it is not empty.
+const counters = new Map<string, number>();
+const subsByTopic = new Map<string, Set<Client>>();
 const clients = new Set<Client>();
 let dropped = 0;
 let shuttingDown = false;
 
-function getTopic(name: string): Topic {
-  let t = topics.get(name);
-  if (t === undefined) {
-    t = { last: 0, subs: new Set<Client>() };
-    topics.set(name, t);
+function addSub(name: string, c: Client): void {
+  let s = subsByTopic.get(name);
+  if (s === undefined) {
+    s = new Set<Client>();
+    subsByTopic.set(name, s);
   }
-  return t;
+  s.add(c);
 }
 
-// A topic that never had a message and has no subscribers carries no state.
-function maybeDropTopic(name: string, t: Topic): void {
-  if (t.last === 0 && t.subs.size === 0) topics.delete(name);
+function removeSub(name: string, c: Client): void {
+  const s = subsByTopic.get(name);
+  if (s === undefined) return;
+  s.delete(c);
+  if (s.size === 0) subsByTopic.delete(name);
 }
+
+// ---------- memory reclaim ----------
+// When clients go away, ask V8 for a full collection soon after, so the
+// buffers they held are actually released instead of waiting for pressure.
+let gcFn: (() => void) | null = null;
+try {
+  v8.setFlagsFromString('--expose-gc');
+  const f = vm.runInNewContext('gc');
+  if (typeof f === 'function') gcFn = f as () => void;
+} catch {
+  gcFn = null;
+}
+let freedSinceGc = 0;
 
 // ---------- frame encoding ----------
 
@@ -175,18 +191,14 @@ class Client {
   // Forget subscriptions and pending output; no longer counted as open.
   detach(): void {
     clients.delete(this);
-    for (const name of this.topics) {
-      const t = topics.get(name);
-      if (t !== undefined) {
-        t.subs.delete(this);
-        maybeDropTopic(name, t);
-      }
-    }
+    for (const name of this.topics) removeSub(name, this);
     this.topics.clear();
     this.queue = [];
     this.qHead = 0;
     this.qBytes = 0;
     this.fragParts = [];
+    this.fragLen = 0;
+    this.fragActive = false;
     this.rbuf = EMPTY;
   }
 
@@ -198,8 +210,13 @@ class Client {
     if (!s.destroyed && s.writable) {
       s.write(frame);
       s.end();
+      if (this.killTimer === null) {
+        this.killTimer = setTimeout(() => s.destroy(), KILL_MS);
+      }
+    } else {
+      // Cannot be told any more: break the connection now.
+      s.destroy();
     }
-    this.killTimer = setTimeout(() => s.destroy(), KILL_MS);
   }
 
   close(code: number): void {
@@ -207,12 +224,16 @@ class Client {
   }
 
   cleanup(): void {
+    if (this.state === CLOSED) return;
     this.state = CLOSED;
     this.detach();
     if (this.killTimer !== null) {
       clearTimeout(this.killTimer);
       this.killTimer = null;
     }
+    this.inflightCount = 0;
+    this.inflightBytes = 0;
+    freedSinceGc++;
   }
 
   onData(chunk: Buffer): void {
@@ -220,6 +241,10 @@ class Client {
     if (this.state !== OPEN) return;
     this.rbuf = this.rbuf.length === 0 ? chunk : Buffer.concat([this.rbuf, chunk]);
     this.parse();
+    // Do not keep a whole socket chunk alive for a few leftover bytes.
+    if (this.state === OPEN && this.rbuf.length > 0 && this.rbuf.buffer.byteLength > this.rbuf.length) {
+      this.rbuf = Buffer.from(this.rbuf);
+    }
   }
 
   parse(): void {
@@ -334,24 +359,17 @@ class Client {
 
   subscribe(name: string): void {
     if (!this.topics.has(name) && this.topics.size >= MAX_TOPICS) return this.close(1008);
-    const t = getTopic(name);
+    const last = counters.get(name) ?? 0;
     // Reply and registration happen in the same synchronous step, so every
     // message numbered above `last` is queued after this reply, exactly once.
-    this.send(textFrame(JSON.stringify({ sub: name, last: t.last })));
-    if (this.state !== OPEN) {
-      maybeDropTopic(name, t);
-      return;
-    }
-    t.subs.add(this);
+    this.send(textFrame(JSON.stringify({ sub: name, last })));
+    if (this.state !== OPEN) return;
+    addSub(name, this);
     this.topics.add(name);
   }
 
   unsubscribe(name: string): void {
-    const t = topics.get(name);
-    if (t !== undefined) {
-      t.subs.delete(this);
-      maybeDropTopic(name, t);
-    }
+    removeSub(name, this);
     this.topics.delete(name);
     this.send(textFrame(JSON.stringify({ unsub: name })));
   }
@@ -409,11 +427,13 @@ function publish(text: string, res: ServerResponse): void {
   if (data.length > MAX_DATA && codePoints(data) > MAX_DATA) return err(res, 413);
   // Numbering and hand-off to every current subscriber happen synchronously,
   // before the 200 is written.
-  const t = getTopic(topic);
-  const n = ++t.last;
-  if (t.subs.size > 0) {
+  const n = (counters.get(topic) ?? 0) + 1;
+  counters.set(topic, n);
+  const subs = subsByTopic.get(topic);
+  if (subs !== undefined && subs.size > 0) {
     const frame = textFrame(JSON.stringify({ topic, n, data }));
-    for (const c of t.subs) c.send(frame);
+    // Copy first: a send may close a slow client, which removes it from the set.
+    for (const c of Array.from(subs)) c.send(frame);
   }
   reply(res, 200, { n });
 }
@@ -495,6 +515,11 @@ function onUpgrade(req: IncomingMessage, socket: Socket, head: Buffer): void {
     /^[A-Za-z0-9+/]{22}==$/.test(key) &&
     Buffer.from(key, 'base64').length === 16;
   if (!ok) return rawReply(socket, 400);
+  // The peer already went away: nothing to set up.
+  if (socket.destroyed || !socket.writable || socket.readableEnded) {
+    socket.destroy();
+    return;
+  }
   const accept = createHash('sha1').update(key + WS_GUID).digest('base64');
   socket.setTimeout(0);
   socket.setNoDelay(true);
@@ -539,6 +564,14 @@ setInterval(() => {
       continue;
     }
     if (tick % 2 === 0) c.writeCtl(PING_FRAME);
+  }
+  if (gcFn !== null && freedSinceGc > 0 && tick % 2 === 1) {
+    freedSinceGc = 0;
+    try {
+      gcFn();
+    } catch {
+      gcFn = null;
+    }
   }
 }, 1000);
 

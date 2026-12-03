@@ -9,5 +9,5 @@
 - A timer every second sends a ping every 2 s and closes clients that have sent nothing for 10 s. Closing ones are destroyed 1 s later.
 - The frame parser rejects reserved bits, unknown opcodes, unmasked frames, bad fragmentation, and control frames that are too long or fragmented (1002). It checks message size from the header (1009, before the payload arrives), rejects binary (1003) and checks UTF-8 when a message completes (1007).
 - HTTP: Node's `headersTimeout`/`requestTimeout`/socket timeout of 9 s, checked every 0.5 s, so an unfinished request or upgrade is closed in under 10 s.
-- When a socket closes, the client leaves every topic set and the client set. A topic with no messages and no subscribers is deleted.
+- When a socket closes or is closed, the client leaves every topic set and the client set, its queues and read buffers are dropped, and a socket that cannot be told is destroyed at once. A topic keeps only its counter; its subscriber set is deleted when empty. A full GC is asked for within 2 s after clients go away.
 - SIGTERM: close 1001 to every client, close the listener, exit 0 after 0.8 s.
