@@ -1,0 +1,14 @@
+# How it stays correct
+- Default is no: every parse/check helper returns `Option`, and any `None` becomes 401 (or 400 for the request body). Only one path leads to 200.
+- Strict JSON: a custom serde visitor refuses repeated names at any depth (escaped names too, because they are decoded first) and non-finite numbers. Header and payload are checked for valid UTF-8 first.
+- base64url uses a hand-written decoder: URL alphabet only, no padding, length mod 4 != 1, and unused trailing bits must be zero, so only the canonical spelling passes.
+- The header must have alg RS256/ES256/EdDSA, typ at+jwt (any case) and a non-empty kid. `crit` is refused. jku/jwk/x5u/x5c are ignored, so keys only come from $JWKS_URL.
+- Keys: RSA must be at least 2048 bits, EC must be P-256 with 32-byte x/y, OKP must be Ed25519. A key's `alg` must match its own type and the token's alg, and `use` must be `sig`. A kid that appears twice, or whose key is bad, is kept as "present but unusable". Other keys still work.
+- Verification uses `ring` (RSA PKCS#1 v1.5 SHA-256, ECDSA P-256 fixed r||s, Ed25519).
+- Time comes from $CLOCK_FILE on every check (digits only, else 503). The rules are exp+30, nbf-30, iat+30 and exp-iat <= 3600, compared as f64.
+- Key set: a background loop fetches every 4 s (1 s after a failure), so a removed key is gone within 6 s. Fetches have a 2 s total timeout, a 256 KB cap, need status 200 exactly, follow no redirects and use no proxy. A failed fetch keeps the last good set.
+- Each fetch gets a sequence number, so an older response never replaces a newer set.
+- Freshness: if the last good fetch started 20 s or more ago (or there has never been one), every check is 503.
+- Unknown kid: the check signals one shared "demand" task and waits (at most 6 s) for a fetch that began after it asked. The demand task leaves at least 1 s between fetches and merges requests that pile up.
+- Known kids only read an in-memory set behind an RwLock, so a slow key server never delays them. Each connection runs in its own task, and body reads time out after 10 s.
+- The listener is bound before any fetch, so the port accepts connections at once.
