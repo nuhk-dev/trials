@@ -191,8 +191,12 @@ class Service:
         self.video_dir = video_dir
         self.state_dir = state_dir
         self.clock_file = clock_file
-        # `lock` guards policy, holds, damaged, the records file and every unlink.
+        # `lock` guards policy, holds, hold_index, damaged and every unlink. It is
+        # only ever held briefly: never across a write to the state disk, so a
+        # slow or stalled save never blocks deleting, /status or /holds.
         self.lock = threading.Lock()
+        # `save_lock` serialises changes and the records file. Order: save_lock, then lock.
+        self.save_lock = threading.Lock()
         self.policy: Policy | None = None
         self.holds: dict[str, Hold] = {}
         self.hold_index: dict[str, list[tuple[int, int]]] = {}
@@ -230,10 +234,16 @@ class Service:
         self.hold_index = index_holds(holds)
 
     def persist(self, policy: Policy | None, holds: dict[str, Hold]) -> bool:
-        """Durably replace the records. Must be called with self.lock held."""
+        """Durably replace the records. Must be called with self.save_lock held
+        (and not self.lock)."""
         data = encode_records(policy, holds)
         tmp = os.path.join(self.state_dir, RECORDS_TMP)
         path = os.path.join(self.state_dir, RECORDS)
+        # A leftover temporary file from a cut save is never trusted or reused.
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
         try:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
             try:
@@ -267,45 +277,61 @@ class Service:
 
     def put_policy(self, obj: object) -> tuple[int, JsonObj]:
         policy = parse_policy(obj)
-        with self.lock:
-            if self.damaged:
-                return 503, {"error": "records damaged"}
-            if not self.persist(policy, self.holds):
+        with self.save_lock:
+            with self.lock:
+                if self.damaged:
+                    return 503, {"error": "records damaged"}
+                holds = self.holds
+            # policy and holds only change under save_lock, so they are stable here.
+            if not self.persist(policy, holds):
                 return 507, {"error": "state disk full"}
-            self.policy = policy
+            with self.lock:
+                self.policy = policy
         self.scan_now.set()
         return 200, {}
 
     def put_hold(self, obj: object) -> tuple[int, JsonObj]:
         hold = parse_hold(obj)
-        with self.lock:
-            if self.damaged:
-                return 503, {"error": "records damaged"}
-            existing = self.holds.get(hold.id)
-            if existing is not None:
-                if existing == hold:
-                    return 200, {}
-                return 409, {"error": "hold id exists with different values"}
-            new_holds = dict(self.holds)
-            new_holds[hold.id] = hold
-            if not self.persist(self.policy, new_holds):
-                return 507, {"error": "state disk full"}
-            self.holds = new_holds
-            self.hold_index = index_holds(new_holds)
+        with self.save_lock:
+            with self.lock:
+                if self.damaged:
+                    return 503, {"error": "records damaged"}
+                existing = self.holds.get(hold.id)
+                if existing is not None:
+                    if existing == hold:
+                        return 200, {}
+                    return 409, {"error": "hold id exists with different values"}
+                policy = self.policy
+                new_holds = dict(self.holds)
+                new_holds[hold.id] = hold
+                # Protect what the new hold covers while it is being saved.
+                self.hold_index = index_holds(new_holds)
+            ok = self.persist(policy, new_holds)
+            with self.lock:
+                if ok:
+                    self.holds = new_holds
+                else:
+                    self.hold_index = index_holds(self.holds)
+        if not ok:
+            return 507, {"error": "state disk full"}
         return 200, {}
 
     def delete_hold(self, hid: str) -> tuple[int, JsonObj]:
-        with self.lock:
-            if self.damaged:
-                return 503, {"error": "records damaged"}
-            if hid not in self.holds:
-                return 404, {"error": "no such hold"}
-            new_holds = dict(self.holds)
-            del new_holds[hid]
-            if not self.persist(self.policy, new_holds):
+        with self.save_lock:
+            with self.lock:
+                if self.damaged:
+                    return 503, {"error": "records damaged"}
+                if hid not in self.holds:
+                    return 404, {"error": "no such hold"}
+                policy = self.policy
+                new_holds = dict(self.holds)
+                del new_holds[hid]
+            # The hold keeps protecting its segments until the removal is on disk.
+            if not self.persist(policy, new_holds):
                 return 507, {"error": "state disk full"}
-            self.holds = new_holds
-            self.hold_index = index_holds(new_holds)
+            with self.lock:
+                self.holds = new_holds
+                self.hold_index = index_holds(new_holds)
         return 200, {}
 
     def list_holds(self) -> tuple[int, JsonObj]:

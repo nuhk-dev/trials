@@ -2,7 +2,8 @@
 - Records (policy + holds) are one file `$STATE_DIR/records`: a header with length and SHA-256, then JSON. Writes go to `records.tmp`, fsync, rename, fsync dir; a power cut leaves the old or the new file, never a mix.
 - At start any read error, bad header, wrong length, wrong hash or bad JSON marks the records damaged: nothing is deleted, `state` is `stopped`, changes get 503, and the file is never rewritten. No file means no policy yet: also `stopped`.
 - A change is applied in memory only after it is on disk; a failed write (disk full) is 507 and leaves memory and the old file unchanged.
-- One lock covers hold/policy changes and every single unlink; the hold check is made inside that lock just before unlinking, so once a hold is answered 200 nothing it covers can be deleted.
+- Changes are serialised by a save lock; a short state lock covers the in-memory holds and every single unlink, and is never held across a disk write, so a slow or stalled save never blocks deleting, `/status` or `/holds`.
+- A new hold protects its segments from before its save starts; a removed hold keeps protecting until the removal is on disk. The hold check is made inside the state lock just before unlinking, so once a hold is answered 200 nothing it covers can be deleted.
 - Segments are only `<cam>/<13 digits>-<1..60000>.mp4` regular files in real camera dirs; the camera dir is opened with O_NOFOLLOW and the file lstat-ed via dir_fd right before unlink, so links and other files are never touched.
 - A scanner thread lists segments about once a second (feeds `/status` and the deleter). A deleter thread runs every 100 ms: if statvfs free < reserve it deletes oldest-start first, first those past their camera's `min`, then the rest, re-checking free after each delete and stopping once it is enough.
 - Every 0.5 s it deletes segments ended more than their camera's `max` ago.
