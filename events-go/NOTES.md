@@ -1,0 +1,13 @@
+# How it stays correct
+- All state lives in PostgreSQL; nothing is cached, so every copy sees every committed user/grant change on its next request.
+- Listening starts before the database is touched; schema creation runs under an advisory lock (safe for many copies) and is retried in the background and on each request until it succeeds.
+- The pool holds at most 10 connections, connects with a 1 s timeout and pings idle connections; each request's database work has a 1.7 s deadline, so an unreachable database gives `503` within 2 s and new connections recover it without a restart.
+- Reads retry on connection errors; writes retry only when pgx says nothing was sent (or on serialization/deadlock aborts), so a retry never applies a change twice.
+- Every `2xx` is sent only after `COMMIT` returns (synchronous commit), so it survives a crash.
+- User, role and grant changes take one transaction-scoped advisory lock: "last admin" and "device with manage" checks cannot race (`409`/`422`).
+- `$ADMIN` is inserted with `INSERT ... WHERE NOT EXISTS (SELECT 1 FROM users) ON CONFLICT DO NOTHING` at start-up and whenever a caller is unknown.
+- Idempotent POSTs lock `hash(user:key)` for the transaction, then read the stored body hash and response: same body replays the stored `201`, different body is `409`, none (or older than 24 h) inserts event and record together.
+- PATCH is `UPDATE ... WHERE id = $id AND version = $ifmatch`; no row means `412` (or `404` if gone).
+- Listing is keyset paging on `(at DESC, id DESC)` with `id` in "C" collation; the cursor encodes the last `(at, id)`, so inserts/deletes never cause repeats or skips; `at` never changes.
+- Event visibility is decided in SQL against the caller's grants (`camera` or `*`), so hidden events never appear; a single hidden event is `404`.
+- Labels and note are stored JSON-encoded, so any text (even NUL) round-trips exactly.
