@@ -1,0 +1,13 @@
+# How it stays correct
+- aiohttp + asyncpg; one pool per process with max_size=10 and min_size=0, so the HTTP port opens before any database contact.
+- Schema is created lazily (startup task and first request) under a transaction-scoped advisory lock, so many copies can start at once.
+- Every request re-reads the caller's role and grants from PostgreSQL, so user/grant changes apply everywhere at once (no cache).
+- $ADMIN is inserted as admin whenever an auth lookup misses and the users table is empty (INSERT ... WHERE NOT EXISTS ... ON CONFLICT DO NOTHING).
+- User and grant mutations take one global advisory xact lock and then check "last admin" and "device with manage", so concurrent demotions/deletes cannot remove every admin.
+- Idempotency: (user, key) primary key; INSERT ... ON CONFLICT DO UPDATE ... WHERE expired. Concurrent duplicates block on the row, then read the winner's fingerprint (409 if different) and event.
+- PATCH/DELETE lock the event row (SELECT ... FOR UPDATE) before checking version and permission; version increments in the same UPDATE.
+- Listing is keyset paging on (at DESC, id DESC); the cursor is "<at>.<id>" and the next page is (at, id) < cursor, so inserts/deletes never shift pages.
+- Labels and note are stored as ASCII-escaped JSON text, so NUL characters and lone surrogates cannot break PostgreSQL.
+- Each request runs under a 1.8 s budget; connect timeout 1.5 s, command timeout 1.7 s; timeouts and connection errors give 503 and expire pooled connections so a restarted database is used again on the next request.
+- 2xx is sent only after the transaction (or autocommit statement) has returned from COMMIT; PostgreSQL's default fsync/synchronous_commit makes it durable.
+- Routing is a single catch-all handler: 404 unknown path, 405 wrong method, 413 above 64 KiB (Content-Length or streamed count), then 401, then 400/403/404.
