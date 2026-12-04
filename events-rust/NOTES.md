@@ -1,0 +1,11 @@
+# How it stays correct
+- All state lives in PostgreSQL; nothing about users, grants or events is cached, so every request sees every change committed before it started, in every copy.
+- Schema is created with `IF NOT EXISTS` under a transaction-scoped advisory lock, so several copies starting at once do not race. A background task retries until the database is reachable; requests also retry it.
+- `$ADMIN` is inserted with `INSERT ... WHERE NOT EXISTS (SELECT 1 FROM users) ON CONFLICT DO NOTHING` at startup and whenever an unknown user calls.
+- Every user/grant change runs in one transaction holding one advisory lock, so "last admin", "device with manage" checks and the write are serialised across copies.
+- Idempotency: `INSERT ... ON CONFLICT DO NOTHING` on (user, key) in the same transaction as the event insert; a concurrent duplicate blocks on the row, then reads the committed result. Body mismatch is 409; rows older than 24 h are replaced.
+- PATCH is a conditional `UPDATE ... WHERE version = $n`, so concurrent writers cannot both win.
+- Listing orders by (at DESC, id DESC); the `next` cursor is the last (at, id) and the next page is a keyset `(at, id) < cursor`, so inserts/deletes never cause repeats or skips.
+- Pool: at most 10 connections, 1.5 s acquire timeout, test-before-acquire; each request has a 1.9 s budget, so a lost database gives 503 within 2 s and reconnects as soon as it is back.
+- 2xx is only sent after `COMMIT` returns (synchronous commit), so answered changes are durable.
+- Routing is manual: unknown path 404, wrong method 405, bodies over 64 KiB 413, then 401 for a missing/unknown `X-User`.
