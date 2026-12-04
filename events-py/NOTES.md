@@ -1,0 +1,12 @@
+# How it stays correct
+- No in-process caches: every request reads its caller's role and grants from PostgreSQL in one query, so user and grant changes apply at once in every copy.
+- Schema is created with `IF NOT EXISTS` under an advisory lock, so several copies can start together; the `$ADMIN` admin is inserted whenever the users table is empty (`ON CONFLICT DO NOTHING`).
+- All user and grant changes take one transaction-scoped advisory lock, so last-admin (409), device-with-manage (409/422) checks cannot race.
+- Idempotent POST takes an advisory lock on (user, key), looks up a fresh (< 24 h, DB clock) record, and inserts the event plus the record in one transaction; same key with a different body is 409.
+- PATCH and DELETE lock the event row (`FOR UPDATE`); PATCH compares `If-Match` with the locked version before bumping it.
+- Listing is keyset-paged on (at DESC, id DESC); `next` is `<at>_<id>` of the last row, so inserts and deletes never shift pages.
+- Labels and notes are stored as ASCII JSON text, so any Unicode (even NUL or lone surrogates) round-trips.
+- Pool: asyncpg with min 0 / max 8 connections, 1.5 s connect timeout; the HTTP server starts without touching the database.
+- Each request's database work runs under a 1.8 s timeout; any database failure answers 503 and expires pooled connections so fresh ones are opened once the database is back.
+- 2xx is only sent after the transaction commits (PostgreSQL default synchronous commit).
+- Bodies are streamed and cut off at 64 KiB (413); routing gives 404/405 before any database access.
