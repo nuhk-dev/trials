@@ -1,0 +1,12 @@
+# How it stays correct
+- No state lives in the process: every request reads the caller's role and grants fresh from PostgreSQL, so user/grant changes reach every copy on the next request.
+- Schema is created with `IF NOT EXISTS` inside a transaction holding an advisory lock, so several copies starting at once do not race; it is retried on each request until it succeeds.
+- `$ADMIN` is inserted with `INSERT ... WHERE NOT EXISTS (SELECT 1 FROM users) ON CONFLICT DO NOTHING` at startup and whenever a caller is not found.
+- All user and grant changes take one transaction-scoped advisory lock, so "last admin" and "device with manage" checks cannot be raced by concurrent requests.
+- Idempotency: a row keyed by (user, key) is inserted `ON CONFLICT DO NOTHING` in the same transaction as the event; concurrent duplicates block on the unique index and then read the winner's row. A different body fingerprint is 409; rows older than 24 h are replaced.
+- PATCH is a single `UPDATE ... WHERE version = $v`; no row means 404 or 412.
+- Listing uses keyset paging on (at DESC, id DESC) with ids in "C" collation; the cursor is the last (at, id), so inserts and deletes never shift pages.
+- Labels and note are stored as JSON text, so any string (including NUL) survives.
+- Every 2xx is sent only after COMMIT (synchronous_commit default), so it survives crashes.
+- Pool max 10, connect timeout 1.5 s, query timeout 1.7 s and a 1.8 s per-request deadline give 503 within 2 s while the database is down; broken clients are destroyed so the pool reconnects as soon as it is back.
+- The server listens before touching the database.
