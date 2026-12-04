@@ -1,0 +1,12 @@
+# How it stays correct
+- The listener is bound before any database work. The schema is created lazily, under a Postgres advisory lock, so several copies can start at once.
+- No state is cached between requests. Every request runs in one transaction that re-reads the caller's role and grants, so changes take effect at once in every copy.
+- If no users exist, the request bootstraps `$ADMIN` with `INSERT ... WHERE NOT EXISTS ... ON CONFLICT DO NOTHING`. This is committed even when the answer is 401.
+- Every change to users or grants takes a global transaction-scoped advisory lock. That serialises the last-admin check, the device/manage checks and the writes across copies.
+- PATCH and DELETE lock the event row (`SELECT ... FOR UPDATE`) and then check permission and version. `If-Match` races resolve to one winner and 412 for the rest.
+- Idempotency: the (user, key) row is claimed with `INSERT ... ON CONFLICT DO UPDATE ... WHERE expired`. Concurrent duplicates block on the row lock, then read the committed row and return the same event, or 409 if the body differs.
+- Paging is keyset on (at DESC, id DESC) with `COLLATE "C"` ids. The cursor is `at.id`, so inserts and deletes never cause repeats or skips.
+- A 2xx is sent only after COMMIT (synchronous_commit is on by default).
+- The pool (deadpool) is capped at 10 connections, with 1 s connect, wait and create timeouts. Every request has a 1.8 s budget, after which it answers 503.
+- Broken connections fail the recycle check and are replaced, so the service recovers within seconds of the database coming back, without a restart.
+- Inputs are validated by hand from `serde_json::Value`. Strings with NUL bytes are rejected with 400. Bodies over 64 KiB get 413.
