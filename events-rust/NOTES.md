@@ -1,0 +1,12 @@
+# How it stays correct
+- All state lives in PostgreSQL; nothing is cached, so every request reads current users and grants (changes apply across all copies at once).
+- The listener binds before any database work; the pool is lazy (max 10 connections, 1.5 s acquire timeout) and every request has a 1.9 s deadline, so an unreachable database gives 503 fast and recovers without restart (connections are pinged before reuse).
+- Schema creation runs under an advisory lock (safe with many copies starting together) and retries until it succeeds.
+- If the users table is empty, `$ADMIN` is inserted as admin (`INSERT ... WHERE NOT EXISTS`, `ON CONFLICT DO NOTHING`), at startup and whenever an unknown caller arrives.
+- All user and grant writes take one transaction-scoped advisory lock, so "last admin" (409), "device with manage" (409/422) checks cannot race.
+- Grants cascade on user delete (foreign key). Access = max of the camera grant and the `*` grant; admins have manage everywhere.
+- Event ids are a bigserial; lists are ordered by (at DESC, seq DESC) and `next` is the keyset `at_seq` of the last row, so paging never repeats or skips regardless of inserts/deletes.
+- PATCH is a single `UPDATE ... WHERE version = $n`; no row means 412 (or 404 if it vanished).
+- Idempotency: per (user, key) advisory lock in the same transaction that inserts the event and the key record, so concurrent retries see one event; differing canonical body gives 409; records expire after 24 h.
+- A 2xx is sent only after COMMIT returns; PostgreSQL's default synchronous commit makes it durable.
+- Bodies over 64 KiB are rejected with 413 before parsing; all validation is explicit on parsed JSON values.
