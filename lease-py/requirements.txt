@@ -1,0 +1,2 @@
+# The lease service depends only on the Python 3.13 standard library; there is
+# nothing third-party to install. (pytest is added by the build harness.)
