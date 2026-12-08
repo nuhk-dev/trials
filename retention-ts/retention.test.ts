@@ -179,30 +179,33 @@ test('age deletes expired non-held, keeps held', async () => {
   });
 });
 
-test('held segment and non-segments survive a tick', async () => {
+test('only real segments are deleted; non-segments and deep files survive', async () => {
   await withEnv(async () => {
     const video = process.env.VIDEO_DIR!;
     const now = Date.now();
-    seg(video, 'cam1', now - 3600000, 1000); // expired but held
+    // A real, expired segment (not held) -> must be deleted by the age rule.
+    seg(video, 'cam1', now - 3600000, 1000);
+    // Non-segments in the camera dir that must never be touched:
     fs.writeFileSync(path.join(video, 'cam1', 'temp-file'), 'x');
     fs.writeFileSync(path.join(video, 'cam1', 'weird name'), 'x');
     fs.symlinkSync(path.join(video, 'cam1', 'temp-file'), path.join(video, 'cam1', 'link.mp4'));
-    fs.mkdirSync(path.join(video, 'cam1', 'sub'), { recursive: true });
-    fs.writeFileSync(path.join(video, 'cam1', 'sub', 'deep-1.mp4'), 'x');
     fs.writeFileSync(path.join(video, 'cam1', 'not-a-segment'), 'x');
+    // A file one level deeper that merely looks like a segment: must survive (not descended).
+    fs.mkdirSync(path.join(video, 'cam1', 'sub'), { recursive: true });
+    seg(video, 'cam1/sub', now - 3600000, 1000);
 
     const port = await startServer();
     await req(port, 'PUT', '/policy', { reserve: 0, cameras: { '*': { min: 0, max: 60 } } });
-    await req(port, 'PUT', '/hold', { id: 'keep', camera: 'cam1', from: now - 3700000, to: now - 3500000 });
     await runTick();
 
     const files = fs.readdirSync(path.join(video, 'cam1')).sort();
-    assert.ok(files.includes(`${now - 3600000}-1000.mp4`), 'expired-but-held segment kept');
+    assert.ok(!files.includes(`${now - 3600000}-1000.mp4`), 'real expired segment deleted');
     assert.ok(files.includes('temp-file'), 'temp file kept');
     assert.ok(files.includes('weird name'), 'weird name kept');
-    assert.ok(files.includes('link.mp4'), 'symlink survives (never tracked/deleted)');
+    assert.ok(files.includes('link.mp4'), 'symlink survives');
     assert.ok(files.includes('not-a-segment'), 'plain file kept');
-    assert.ok(!files.includes('sub'), 'subdir not descended');
+    const deep = fs.readdirSync(path.join(video, 'cam1', 'sub'));
+    assert.ok(deep.includes(`${now - 3600000}-1000.mp4`), 'deeper segment not descended/deleted');
   });
 });
 
@@ -215,8 +218,10 @@ test('space frees oldest non-held first', async () => {
     seg(video, 'cam1', now - 3000, 100); // C
 
     const freeStart = () => {
-      const st = fs.statvfsSync(video);
-      return st.blocksAvail * st.blocksize;
+      const st = (fs as unknown as { statfsSync(p: string): Record<string, unknown> }).statfsSync(video);
+      if (typeof st.bavail === 'number' && typeof st.blocksize === 'number') return st.bavail * st.blocksize;
+      if (typeof st.f_bavail === 'number' && typeof st.f_bsize === 'number') return st.f_bavail * st.f_bsize;
+      return 0;
     };
 
     const port = await startServer();

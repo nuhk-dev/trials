@@ -172,15 +172,45 @@ async function scanSegments(): Promise<Segment[]> {
   return segs;
 }
 
+function freeBytes(v: string): number {
+  const f = fs as unknown as Record<string, unknown>;
+  const candidates: Array<() => number> = [];
+  if (typeof f.statfsSync === 'function') {
+    candidates.push(() => {
+      const st = (fs as unknown as { statfsSync(p: string): Record<string, unknown> }).statfsSync(v);
+      if (typeof st.bavail === 'number' && typeof st.blocksize === 'number') return st.bavail * st.blocksize;
+      if (typeof st.f_bavail === 'number' && typeof st.f_bsize === 'number') return st.f_bavail * st.f_bsize;
+      return -1;
+    });
+  }
+  const pv = process as unknown as { vfs?: { statvfsSync?: (p: string) => Record<string, number> } };
+  if (pv.vfs && typeof pv.vfs.statvfsSync === 'function') {
+    candidates.push(() => {
+      const st = pv.vfs!.statvfsSync!(v);
+      return st.blocksAvail * st.blocksize;
+    });
+  }
+  if (typeof f.statvfsSync === 'function') {
+    candidates.push(() => {
+      const st = (fs as unknown as { statvfsSync(p: string): Record<string, number> }).statvfsSync(v);
+      return st.blocksAvail * st.blocksize;
+    });
+  }
+  for (const c of candidates) {
+    try {
+      const r = c();
+      if (r >= 0) return r;
+    } catch {
+      /* try next */
+    }
+  }
+  return 0;
+}
+
 function getFree(): number {
   const v = process.env.VIDEO_DIR;
   if (!v) return 0;
-  try {
-    const st = (fs as unknown as { statvfsSync(p: string): { blocksAvail: number; blocksize: number } }).statvfsSync(v);
-    return st.blocksAvail * st.blocksize;
-  } catch {
-    return 0;
-  }
+  return freeBytes(v);
 }
 
 function isProtected(seg: Segment, holds: Hold[]): boolean {
