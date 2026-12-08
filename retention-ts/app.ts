@@ -1,5 +1,6 @@
 import http from 'node:http';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -175,6 +176,17 @@ async function scanSegments(): Promise<Segment[]> {
 function freeBytes(v: string): number {
   const f = fs as unknown as Record<string, unknown>;
   const candidates: Array<() => number> = [];
+  const osf = os as unknown as {freediskspace?: (p: string) => number};
+  if (typeof osf.freediskspace === 'function') {
+    candidates.push(() => {
+      try {
+        const r = osf.freediskspace!(v);
+        return typeof r === 'number' && r >= 0 ? r : -1;
+      } catch {
+        return -1;
+      }
+    });
+  }
   if (typeof f.statfsSync === 'function') {
     candidates.push(() => {
       const st = (fs as unknown as { statfsSync(p: string): Record<string, unknown> }).statfsSync(v);
