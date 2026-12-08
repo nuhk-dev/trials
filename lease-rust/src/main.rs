@@ -236,17 +236,17 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<ReadOutcome>> 
         }
     }
 
-    let body = match content_length {
-        Some(len) => {
-            if len > MAX_BODY {
-                return Ok(Some(ReadOutcome::TooLarge));
-            }
-            let mut b = vec![0u8; len];
-            read_full(stream, &mut b)?;
-            b
-        }
-        None => Vec::new(),
-    };
+    let body_start = end + 4;
+    let mut body = buf[body_start..].to_vec();
+    let target_len = content_length.unwrap_or(0);
+    if target_len > MAX_BODY {
+        return Ok(Some(ReadOutcome::TooLarge));
+    }
+    if body.len() < target_len {
+        let mut extra = vec![0u8; target_len - body.len()];
+        read_full(stream, &mut extra)?;
+        body.extend_from_slice(&extra);
+    }
 
     Ok(Some(ReadOutcome::Request(HttpRequest {
         method,
