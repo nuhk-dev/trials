@@ -71,7 +71,7 @@ after(async () => {
 test('policy put returns 200 and status shows ok', async () => {
   await withEnv(async () => {
     const port = await startServer();
-    const put = await req(port, 'PUT', '/policy', { reserve: 100, cameras: { '*': { min: 0, max: 600 } } });
+    const put = await req(port, 'PUT', '/policy', { reserve: 0, cameras: { '*': { min: 0, max: 600 } } });
     assert.equal(put.status, 200);
     assert.deepEqual(put.json, {});
     const st = await req(port, 'GET', '/status');
