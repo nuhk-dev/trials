@@ -1,0 +1,11 @@
+{
+  "name": "feed-ts",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "description": "Ordered change feed HTTP service (TypeScript, Node 24).",
+  "scripts": {
+    "build": "true",
+    "test": "node --test --test-force-exit test/app.test.ts"
+  }
+}
