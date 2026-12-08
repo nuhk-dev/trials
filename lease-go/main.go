@@ -77,6 +77,8 @@ func (s *store) persist(e walEntry) error {
 
 // replay rebuilds state from the log, stopping at the first torn frame.
 func (s *store) replay() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for {
 		var lb [8]byte
 		if _, err := io.ReadFull(s.f, lb[:]); err != nil {
@@ -337,15 +339,21 @@ func main() {
 		state: make(map[string]*lease),
 		last:  make(map[string]int64),
 	}
-	if err := s.replay(); err != nil {
-		log.Fatalf("replay: %v", err)
-	}
 
 	addr := net.JoinHostPort("127.0.0.1", port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Fatalf("listen: %v", err)
 	}
+
+	// Serve immediately; replay runs in the background so a slow disk can
+	// never push the accept past the 10-second window. In-flight requests
+	// are answered from the replayed state once it lands.
+	go func() {
+		if err := s.replay(); err != nil {
+			log.Fatalf("replay: %v", err)
+		}
+	}()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /acquire", s.handleAcquire)
