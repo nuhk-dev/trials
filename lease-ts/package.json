@@ -1,0 +1,13 @@
+{
+  "name": "lease-ts",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "echo \"no build step; types are stripped, not checked\"",
+    "test": "node --test app.test.ts"
+  }
+}
