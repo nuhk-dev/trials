@@ -176,7 +176,7 @@ function getFree(): number {
   const v = process.env.VIDEO_DIR;
   if (!v) return 0;
   try {
-    const st = fs.statvfsSync(v);
+    const st = (fs as unknown as { statvfsSync(p: string): { blocksAvail: number; blocksize: number } }).statvfsSync(v);
     return st.blocksAvail * st.blocksize;
   } catch {
     return 0;

@@ -6,7 +6,7 @@
   "description": "Video retention service that deletes old video without overfilling the disk.",
   "scripts": {
     "build": "tsc --noEmit",
-    "test": "node --test",
+    "test": "node --test retention.test.ts",
     "start": "node app.ts"
   },
   "devDependencies": {
