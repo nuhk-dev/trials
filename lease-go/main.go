@@ -11,7 +11,7 @@ import (
 	"log"
 	"os"
 
-	"lease-go/app"
+	"lease-go/lease"
 )
 
 func main() {
