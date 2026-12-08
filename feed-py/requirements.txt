@@ -1,0 +1,3 @@
+# Change feed depends only on the Python 3.13 standard library.
+# Nothing below is required; listed for clarity.
+# (The harness installs pytest separately for the test run.)
