@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { startServer, httpReq, rawRequest, clientFrame, Ws } from './lib.ts';
+import type { Server } from './lib.ts';
 
-async function expectCode(s: { port: number }, make: (w: Ws) => void, code: number, label: string): Promise<void> {
+async function expectCode(s: Server, make: (w: Ws) => void, code: number, label: string): Promise<void> {
   const w = await Ws.connect(s.port);
   await w.nextJson(); // hello
   make(w);
-  assert.equal(await w.expectClose(3000), code, label);
+  const got = await w.expectClose(3000);
+  assert.equal(got, code, label + (got === code ? '' : ' | server log: ' + s.log));
 }
 
 // Read frames until a pong (ignoring heartbeat pings from the server).
@@ -71,7 +73,13 @@ test('protocol: ping echo, close echo, fragmentation with control frames', async
     // fragmented message accepted
     w.sendFrame(0x01, Buffer.from('{"sub":"fr"'), { fin: false });
     w.sendFrame(0x00, Buffer.from('ag"}'));
-    assert.deepEqual(await w.nextJson(), { sub: 'fr', last: 0 });
+    let ack: unknown;
+    try {
+      ack = await w.nextJson(3000);
+    } catch (e) {
+      assert.fail('no sub ack: ' + (e as Error).message + ' | server log: ' + s.log);
+    }
+    assert.deepEqual(ack, { sub: 'frag', last: 0 }); // fragments join as one message
 
     // control frame between fragments
     w.sendFrame(0x01, Buffer.from('{"uns'), { fin: false });

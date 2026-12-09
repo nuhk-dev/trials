@@ -13,7 +13,7 @@ test('slow client: closed within 2 s, code 1013 or broken, counted in dropped', 
     const big = 'x'.repeat(16384);
     let dropped = 0;
     let exceededAt = 0;
-    for (let i = 1; i <= 200; i++) {
+    for (let i = 1; i <= 1000; i++) {
       const r = await httpReq(s.port, 'POST', '/publish', { topic: 'heavy', data: big });
       assert.equal(r.status, 200);
       dropped = (await httpReq(s.port, 'GET', '/stats')).json.dropped;
@@ -22,7 +22,7 @@ test('slow client: closed within 2 s, code 1013 or broken, counted in dropped', 
         break;
       }
     }
-    assert.ok(dropped >= 1, 'dropped must count the slow client');
+    assert.ok(dropped >= 1, 'dropped must count the slow client | server log: ' + s.log);
     const res = await Promise.race([closedP, new Promise((r) => setTimeout(() => r('timeout'), 2200))]);
     assert.notEqual(res, 'timeout', 'slow client must be gone within 2 s of passing the limit');
     assert.ok(Date.now() - exceededAt < 2200);

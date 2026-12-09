@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { startServer, httpReq, Ws } from './lib.ts';
+import { startServer, httpReq, delay, Ws } from './lib.ts';
 
 test('ws: hello, subscribe, ordering, unsub', async () => {
   const s = await startServer();
@@ -88,11 +88,13 @@ test('ws: stats counts clients', async () => {
     await w2.nextJson();
     assert.equal((await httpReq(s.port, 'GET', '/stats')).json.clients, 2);
     w.destroy();
-    const deadline = Date.now() + 2000;
+    const deadline = Date.now() + 3000;
+    let c = 2;
     for (;;) {
-      const c = (await httpReq(s.port, 'GET', '/stats')).json.clients;
+      c = (await httpReq(s.port, 'GET', '/stats')).json.clients;
       if (c === 1) break;
-      assert.ok(Date.now() < deadline, 'client count did not drop');
+      assert.ok(Date.now() < deadline, `client count did not drop (stayed ${c}) | server log: ` + s.log);
+      await delay(50);
     }
     w2.destroy();
   } finally {

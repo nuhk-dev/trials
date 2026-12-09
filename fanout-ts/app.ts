@@ -19,7 +19,7 @@ const TOPIC_RE = /^[a-z0-9.-]{1,60}$/;
 const MAX_DATA = 16384; // chars
 const MAX_BODY = 65536; // request body guard
 
-type Entry = { chunks: Buffer[]; bytes: number };
+type Entry = { buf: Buffer; bytes: number };
 type Frag = { parts: Buffer[] };
 
 type Client = {
@@ -46,26 +46,30 @@ let shuttingDown = false;
 
 // ---------- frame building (server frames are never masked) ----------
 
-function frameChunks(opcode: number, payload: Buffer | null): Buffer[] {
+// One buffer per frame: a frame must be a single atomic write so control
+// frames can interleave between frames but never inside one.
+function frameChunks(opcode: number, payload: Buffer | null): Buffer {
   const len = payload === null ? 0 : payload.length;
   const finOpcode = 0x80 | opcode;
   if (len < 126) {
-    const h = Buffer.allocUnsafe(2);
-    h[0] = finOpcode;
-    h[1] = len;
-    return payload === null ? [h] : [h, payload];
+    const b = Buffer.allocUnsafe(2 + len);
+    b[0] = finOpcode;
+    b[1] = len;
+    if (payload !== null) payload.copy(b, 2);
+    return b;
   }
-  const h = Buffer.allocUnsafe(4);
-  h[0] = finOpcode;
-  h[1] = 126;
-  h.writeUInt16BE(len, 2);
-  return payload === null ? [h] : [h, payload];
+  const b = Buffer.allocUnsafe(4 + len);
+  b[0] = finOpcode;
+  b[1] = 126;
+  b.writeUInt16BE(len, 2);
+  if (payload !== null) payload.copy(b, 4);
+  return b;
 }
 
-function tryWrite(c: Client, chunks: Buffer[]): boolean {
+function tryWrite(c: Client, buf: Buffer): boolean {
   if (c.done) return false;
   try {
-    c.socket.write(chunks);
+    c.socket.write(buf);
     return true;
   } catch {
     return false;
@@ -137,6 +141,7 @@ function closeClient(c: Client, code: number, destroyMs: number): void {
 
 // Protocol violation: best-effort close with `code`, then gone.
 function closeProto(c: Client, code: number): void {
+  console.error('[diagproto] close code=' + code + ' frag=' + (c.frag !== null));
   closeClient(c, code, 800);
 }
 
@@ -169,7 +174,7 @@ async function pump(c: Client): Promise<void> {
       const e = c.queue[0];
       let ok = true;
       try {
-        ok = c.socket.write(e.chunks);
+        ok = c.socket.write(e.buf);
       } catch {
         return;
       }
@@ -202,7 +207,7 @@ async function pump(c: Client): Promise<void> {
 
 function sendJson(c: Client, obj: unknown): void {
   const p = Buffer.from(JSON.stringify(obj), 'utf8');
-  enqueue(c, { chunks: frameChunks(0x01, p), bytes: 0 });
+  enqueue(c, { buf: frameChunks(0x01, p), bytes: 0 });
 }
 
 // ---------- publish ----------
@@ -218,9 +223,9 @@ function publishNow(topic: string, data: string): number {
   if (subs !== undefined && subs.size > 0) {
     const json = JSON.stringify({ topic, n, data });
     const payload = Buffer.from(json, 'utf8');
-    const chunks = frameChunks(0x01, payload); // shared across subscribers
+    const buf = frameChunks(0x01, payload); // one frame, shared across subscribers
     const bytes = Buffer.byteLength(data, 'utf8');
-    for (const c of [...subs]) enqueue(c, { chunks, bytes });
+    for (const c of [...subs]) enqueue(c, { buf, bytes });
   }
   return n;
 }
@@ -299,6 +304,7 @@ function deliverText(c: Client, payload: Buffer): void {
   try {
     msg = JSON.parse(payload.toString('utf8'));
   } catch {
+    console.error('[diag1008] text=' + JSON.stringify(payload.subarray(0, 120).toString('latin1')));
     return closeProto(c, 1008);
   }
   handleCommand(c, msg);
@@ -444,7 +450,11 @@ function onUpgrade(
   };
   clients.add(c);
   socket.on('data', (chunk: Buffer) => onData(c, chunk));
-  socket.on('close', () => cleanup(c, true, 0));
+  socket.on('close', () => {
+    console.error('[diagclose] socket close; wasDone=' + c.done);
+    cleanup(c, true, 0);
+    console.error('[diagclose] clients=' + clients.size);
+  });
   socket.on('error', () => cleanup(c, true, 0));
   sendJson(c, { hello: HELLO });
   if (head.length > 0) onData(c, head);

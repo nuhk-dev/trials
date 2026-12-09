@@ -197,12 +197,14 @@ function readHead(sock: net.Socket, ms = 4000): Promise<{ head: string; rest: Bu
 }
 
 export class Ws {
-  private buf = Buffer.alloc(0);
+  private buf: Buffer = Buffer.alloc(0);
   private frames: Frame[] = [];
   private waiters: { resolve: (f: Frame) => void; reject: (e: unknown) => void; timer: ReturnType<typeof setTimeout> }[] = [];
   private ended = false;
+  public socket: net.Socket;
 
-  constructor(public socket: net.Socket) {
+  constructor(socket: net.Socket) {
+    this.socket = socket;
     socket.on('data', (d: Buffer) => this.onData(d));
     socket.on('close', () => this.onEnd());
     socket.on('error', () => this.onEnd());
