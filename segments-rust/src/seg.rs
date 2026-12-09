@@ -74,6 +74,11 @@ impl Segment {
     pub fn write_fragment(&mut self, pts_delta: u64, dur: u32, key: bool, au: &[u8]) -> bool {
         let mut buf = mp4::fragment(self.seq, pts_delta, dur, au.len() as u32, key);
         buf.extend_from_slice(au);
+        // after a rolled-back failed write the offset may sit past last_good
+        if self.file.seek(SeekFrom::End(0)).is_err() {
+            self.dirty = true;
+            return false;
+        }
         if self.file.write_all(&buf).is_err() {
             let _ = self.file.set_len(self.last_good);
             self.dirty = true;
