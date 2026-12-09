@@ -9,7 +9,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"errors"
 	"math"
 	"math/big"
 	"strconv"

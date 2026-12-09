@@ -1,0 +1,13 @@
+# How this stays correct
+- Fail closed: no answer (401) unless every rule passes; 503 only for an unreadable clock file or no good key fetch within 20s; 400 only for a malformed body.
+- Crypto is Go stdlib (RS256, ES256 P-256, EdDSA Ed25519); JWK-to-key parsing is thin glue, and ecdh.P256().NewPublicKey validates points so an off-curve key can never verify.
+- No existing JWS library fits: community ones accept duplicate JSON names and non-canonical base64url, which this spec forbids, so jws.go checks the exact format itself.
+- jsonstrict.go rejects duplicate member names at any depth, trailing bytes and invalid UTF-8.
+- base64url parts pass only when decode+re-encode reproduce the input, giving the one canonical spelling with zero unused bits and no padding.
+- A single fetch loop (start, every 5s, 1s retry, 2s timeout, no redirects, 256 KB cap) never holds the lock during network I/O, so a hanging key server cannot slow checks whose kid is known.
+- Unknown kid: the loop is woken at once (at most one fetch per second between all requests) and the check waits on a completion counter, so new keys work in ~1s.
+- Removals land on the next 5s fetch, inside the 6s limit; a key set that fails to fetch keeps the last good one.
+- Two usable keys with one kid poison that kid; broken or policy-invalid keys are skipped without harming siblings.
+- Time rules use the clock file per check: 30s skew on exp/nbf/iat, lifetime cap exp <= iat+3600, claims must be finite non-negative JSON numbers.
+- Headers demand alg RS256/ES256/EdDSA, typ at+jwt (any case), non-empty kid; crit/jku/jwk/x5u/x5c refuse.
+- State is one mutex-guarded map plus fetch bookkeeping; nothing is written to disk; reads are lock-held for nanoseconds, so 300 checks/s from 16 clients is trivial.
