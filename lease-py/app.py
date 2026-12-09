@@ -59,8 +59,8 @@ class Store:
         self.leases: dict[str, Lease] = {}
         self.max_issued: dict[str, int] = {}
         self.next_seq = 0
-        self._replay()
         self.log_f = open(self.log_path, "a", encoding="utf-8")
+        self._replay()  # may compact, which fsyncs self.log_f
 
     # ---- durability -----------------------------------------------------
 
