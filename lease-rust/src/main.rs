@@ -744,6 +744,7 @@ fn handle_conn(mut s: TcpStream, store: Arc<Mutex<Store>>) {
     let _ = s.shutdown(std::net::Shutdown::Write);
 }
 
+#[cfg(test)]
 fn spawn_server(data_dir: PathBuf) -> u16 {
     let store = Arc::new(Mutex::new(Store::open(&data_dir).expect("cannot open store")));
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("cannot bind");
@@ -805,16 +806,20 @@ mod tests {
         assert!(parse_object("{\"c\":\"\\ud83d\\ude00\"}").unwrap().get("c") == Some(&JV::Str("😀".to_string())));
     }
 
+    fn acq(st: &mut Store, c: &str, h: &str, ttl: u64, now: u64) -> Result<u64, String> {
+        st.acquire(c, h, ttl, now).expect("io error")
+    }
+
     #[test]
     fn acquire_conflict_expiry() {
         let d = tmpdir("a1");
         let mut st = Store::open(&d).unwrap();
-        assert_eq!(st.acquire("cam", "h1", 1000, 100), Ok(Ok(1)));
-        assert_eq!(st.acquire("cam", "h2", 1000, 200), Ok(Err("h1".to_string())));
+        assert_eq!(acq(&mut st, "cam", "h1", 1000, 100), Ok(1));
+        assert_eq!(acq(&mut st, "cam", "h2", 1000, 200), Err("h1".to_string()));
         // even the same holder gets 409 while it holds
-        assert_eq!(st.acquire("cam", "h1", 1000, 200), Ok(Err("h1".to_string())));
+        assert_eq!(acq(&mut st, "cam", "h1", 1000, 200), Err("h1".to_string()));
         // expired: acquired again, token rises
-        assert_eq!(st.acquire("cam", "h2", 1000, 2000), Ok(Ok(2)));
+        assert_eq!(acq(&mut st, "cam", "h2", 1000, 2000), Ok(2));
         assert_eq!(st.get("cam", 2500), Some(("h2".to_string(), 2)));
         assert_eq!(st.get("cam", 3000), None); // expiry is absolute
     }
@@ -853,9 +858,9 @@ mod tests {
         assert_eq!(st2.get("c", 2000), Some(("h".to_string(), 1))); // survived
         // restart did not lengthen the lease: same absolute expiry
         assert_eq!(st2.get("c", 1000 + 60_000 + 1), None);
-        assert_eq!(st2.acquire("c", "x", 1000, 2000), Ok(Err("h".to_string())));
+        assert_eq!(acq(&mut st2, "c", "x", 1000, 2000), Err("h".to_string()));
         // tokens only rise for the life of the folder
-        assert_eq!(st2.acquire("gone", "g2", 1000, 2000), Ok(Ok(2)));
+        assert_eq!(acq(&mut st2, "gone", "g2", 1000, 2000), Ok(2));
         assert!(st2.write_ok("gone", 2));
         assert!(!st2.write_ok("gone", 1));
     }
