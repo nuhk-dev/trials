@@ -10,7 +10,7 @@
 
 use app::{body, check, keys::parse_jwks};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Empty, Full};
+use http_body_util::{Empty, Full};
 use hyper::body::Incoming;
 use hyper::header::{HeaderValue, CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::service::service_fn;
@@ -77,8 +77,8 @@ async fn fetch_jwks(client: &HttpClient, url: &str) -> Result<app::keys::KeySet,
     }
     let mut b = resp.into_body();
     let mut buf: Vec<u8> = Vec::new();
-    while let Some(f) = b.frame().await.map_err(|_| ())? {
-        let d = f.into_data().map_err(|_| ())?;
+    while let Some(f) = b.frame().await {
+        let d = f.map_err(|_| ())?.into_data().map_err(|_| ())?;
         if buf.len() + d.len() > MAX_JWKS {
             return Err(());
         }
@@ -146,8 +146,8 @@ async fn read_body(mut body: Incoming, cap: usize) -> Result<Vec<u8>, ()> {
     let mut buf = Vec::new();
     loop {
         let f = match tokio::time::timeout(Duration::from_secs(30), body.frame()).await {
-            Ok(Ok(Some(f))) => f,
-            Ok(Ok(None)) => return Ok(buf),
+            Ok(Some(Ok(f))) => f,
+            Ok(None) => return Ok(buf),
             _ => return Err(()),
         };
         match f.into_data() {
@@ -164,7 +164,7 @@ async fn read_body(mut body: Incoming, cap: usize) -> Result<Vec<u8>, ()> {
 
 async fn drain(mut body: Incoming) {
     let _ = tokio::time::timeout(Duration::from_secs(5), async {
-        while let Ok(Ok(Some(_))) = body.frame().await {}
+        while let Some(Ok(_)) = body.frame().await {}
     })
     .await;
 }
