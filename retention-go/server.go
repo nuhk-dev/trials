@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -57,6 +56,8 @@ type Server struct {
 
 	statusCache *statusResp
 	statusAt    time.Time
+
+	freeFn func(string) (int64, bool) // diskFree; replaced in tests
 }
 
 func NewServer(videoDir, stateDir, clockFile string) *Server {
@@ -67,6 +68,7 @@ func NewServer(videoDir, stateDir, clockFile string) *Server {
 		policyPath: filepath.Join(stateDir, "policy.json"),
 		holdsPath:  filepath.Join(stateDir, "holds.json"),
 		holds:      map[string]Hold{},
+		freeFn:     diskFree,
 	}
 	s.load()
 	return s
@@ -142,25 +144,37 @@ func (s *Server) saveHolds(holds map[string]Hold) error {
 var cameraNameRe = regexp.MustCompile(`^[a-z0-9-]{1,40}$`)
 var holdIDRe = regexp.MustCompile(`^[a-z0-9-]{1,40}$`)
 
+// jsonInt accepts only a JSON integer (not a string, float or exponent).
+type jsonInt struct{ v int64 }
+
+func (j *jsonInt) UnmarshalJSON(b []byte) error {
+	n, err := strconv.ParseInt(string(b), 10, 64)
+	if err != nil {
+		return errors.New("not an integer")
+	}
+	j.v = n
+	return nil
+}
+
 type camJSON struct {
-	Min *json.Number `json:"min"`
-	Max *json.Number `json:"max"`
+	Min *jsonInt `json:"min"`
+	Max *jsonInt `json:"max"`
 }
 
 type policyJSON struct {
-	Reserve *json.Number      `json:"reserve"`
+	Reserve *jsonInt            `json:"reserve"`
 	Cameras map[string]*camJSON `json:"cameras"`
 }
 
-func numInt(n *json.Number) (int64, error) {
+func intOf(n *jsonInt) (int64, error) {
 	if n == nil {
 		return 0, errors.New("missing number")
 	}
-	return strconv.ParseInt(n.String(), 10, 64)
+	return n.v, nil
 }
 
 func policyFromParsed(pj *policyJSON) (*Policy, error) {
-	reserve, err := numInt(pj.Reserve)
+	reserve, err := intOf(pj.Reserve)
 	if err != nil || reserve < 0 {
 		return nil, errors.New("bad reserve")
 	}
@@ -178,8 +192,8 @@ func policyFromParsed(pj *policyJSON) (*Policy, error) {
 		if cv == nil {
 			return nil, errors.New("bad camera rule")
 		}
-		mn, err1 := numInt(cv.Min)
-		mx, err2 := numInt(cv.Max)
+		mn, err1 := intOf(cv.Min)
+		mx, err2 := intOf(cv.Max)
 		if err1 != nil || err2 != nil || mn < 0 || mx < 0 || mn > mx {
 			return nil, errors.New("bad camera rule")
 		}
@@ -218,10 +232,10 @@ func validHold(h Hold) bool {
 }
 
 type holdJSON struct {
-	ID     *string       `json:"id"`
-	Camera *string       `json:"camera"`
-	From   *json.Number  `json:"from"`
-	To     *json.Number  `json:"to"`
+	ID     *string  `json:"id"`
+	Camera *string  `json:"camera"`
+	From   *jsonInt `json:"from"`
+	To     *jsonInt `json:"to"`
 }
 
 func holdFromParsed(hj *holdJSON) (Hold, error) {
@@ -230,10 +244,10 @@ func holdFromParsed(hj *holdJSON) (Hold, error) {
 	}
 	h := Hold{ID: *hj.ID, Camera: *hj.Camera}
 	var err error
-	if h.From, err = numInt(hj.From); err != nil {
+	if h.From, err = intOf(hj.From); err != nil {
 		return Hold{}, err
 	}
-	if h.To, err = numInt(hj.To); err != nil {
+	if h.To, err = intOf(hj.To); err != nil {
 		return Hold{}, err
 	}
 	if !validHold(h) {
@@ -250,7 +264,7 @@ func decodeJSON(r *http.Request, v any) error {
 	if err := dec.Decode(v); err != nil {
 		return err
 	}
-	var extra json.Number
+	var extra json.RawMessage
 	if err := dec.Decode(&extra); err == nil {
 		return errors.New("trailing data")
 	} else if !errors.Is(err, io.EOF) {
@@ -430,7 +444,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	holds := holdsByCamera(s.holds)
 	s.mu.Unlock()
 
-	free, _ := diskFree(s.videoDir)
+	free, _ := s.freeFn(s.videoDir)
 	segs, bytes, held := scanStatus(s.videoDir, holds)
 
 	state := "ok"

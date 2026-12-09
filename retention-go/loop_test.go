@@ -60,7 +60,7 @@ func TestClockAheadCapped(t *testing.T) {
 // as inside its min; space deletions still run from "the rest", oldest first.
 func TestBadClock(t *testing.T) {
 	e := newTestEnv(t)
-	setPolicy(t, e, `{"reserve":0,"cameras":{"*":{"min":3600,"max":60}}}`)
+	setPolicy(t, e, `{"reserve":100000,"cameras":{"*":{"min":3600,"max":3660}}}`)
 	os.WriteFile(e.clock, []byte("banana"), 0o644)
 
 	ancient := addSeg(t, e.video, "c1", testClock-7_200_000, 1000, 10) // way past max
@@ -87,7 +87,7 @@ func TestBadClock(t *testing.T) {
 // oldest start across cameras, and min-elapsed segments go first.
 func TestSpaceOrderOldestFirst(t *testing.T) {
 	e := newTestEnv(t)
-	setPolicy(t, e, `{"reserve":0,"cameras":{"*":{"min":30,"max":100000}}}`)
+	setPolicy(t, e, `{"reserve":100000,"cameras":{"*":{"min":30,"max":100000}}}`)
 
 	// x has the globally oldest start but a long length, so it ended only
 	// 25s ago and is still inside min=30.
@@ -112,21 +112,37 @@ func TestSpaceOrderOldestFirst(t *testing.T) {
 	}
 }
 
+// fakeDisk models a disk where free space only grows by deleting segments.
+type fakeDisk struct {
+	video   string
+	base    int64 // free when all segments still exist
+	initial int64
+}
+
+func (f *fakeDisk) free(string) (int64, bool) {
+	_, cur, _ := scanStatus(f.video, nil)
+	return f.base + (f.initial - cur), true
+}
+
+// forceShort makes the disk read as one byte under the policy reserve; it
+// recovers as segments are deleted, like a real disk.
 func forceShort(t *testing.T, e *testEnv) {
 	t.Helper()
-	free, ok := diskFree(e.video)
-	if !ok {
-		t.Skip("statfs unavailable")
-	}
 	e.s.mu.Lock()
-	e.s.policy.Reserve = free + 1
+	reserve := e.s.policy.Reserve
 	e.s.mu.Unlock()
+	if reserve == 0 {
+		t.Fatal("policy reserve must be > 0 to force short")
+	}
+	_, initial, _ := scanStatus(e.video, nil)
+	fd := &fakeDisk{video: e.video, base: reserve - 1, initial: initial}
+	e.s.freeFn = fd.free
 }
 
 // TestHeldNeverDeleted: short space cannot touch overlapping segments.
 func TestHeldNeverDeleted(t *testing.T) {
 	e := newTestEnv(t)
-	setPolicy(t, e, `{"reserve":0,"cameras":{"*":{"min":0,"max":0}}}`)
+	setPolicy(t, e, `{"reserve":100000,"cameras":{"*":{"min":0,"max":0}}}`)
 	do(e.s, "PUT", "/hold", `{"id":"h","camera":"c1","from":`+fmt.Sprint(testClock-1_000_000)+`,"to":`+fmt.Sprint(testClock+1_000_000)+`}`)
 
 	held1 := addSeg(t, e.video, "c1", testClock-50_000, 1000, 4096)
@@ -150,7 +166,7 @@ func TestHeldNeverDeleted(t *testing.T) {
 // TestUnremovableFileDoesNotStopOthers (rule 5).
 func TestUnremovableFileDoesNotStopOthers(t *testing.T) {
 	e := newTestEnv(t)
-	setPolicy(t, e, `{"reserve":0,"cameras":{"*":{"min":0,"max":0}}}`)
+	setPolicy(t, e, `{"reserve":100000,"cameras":{"*":{"min":0,"max":0}}}`)
 	// everything is past max=0; the oldest start sits in a locked camera
 	locked := addSeg(t, e.video, "zzz", testClock-200_000, 1000, 4096)
 	other := addSeg(t, e.video, "aaa", testClock-100_000, 1000, 4096)

@@ -348,20 +348,20 @@ func TestStatusCounts(t *testing.T) {
 
 func TestStatusShortState(t *testing.T) {
 	e := newTestEnv(t)
-	free, ok := diskFree(e.video)
-	if !ok {
-		t.Skip("statfs unavailable")
-	}
-	do(e.s, "PUT", "/policy", fmt.Sprintf(`{"reserve":%d,"cameras":{"*":{"min":0,"max":100000}}}`, free+1))
+	setPolicy(t, e, `{"reserve":10,"cameras":{"*":{"min":0,"max":100000}}}`)
+	e.s.freeFn = func(string) (int64, bool) { return 5, true }
 	st := mustStatus(t, e.s)
 	if st.State != "short" {
 		t.Fatalf("state %q want short", st.State)
+	}
+	if st.Free != 5 {
+		t.Fatalf("free %d", st.Free)
 	}
 }
 
 func TestScanIgnoresLinks(t *testing.T) {
 	e := newTestEnv(t)
-	do(e.s, "PUT", "/policy", `{"reserve":0,"cameras":{"*":{"min":0,"max":0}}}`)
+	setPolicy(t, e, `{"reserve":100000,"cameras":{"*":{"min":0,"max":0}}}`)
 	// a symlinked segment and a symlinked camera dir must never count or be deleted
 	real := filepath.Join(t.TempDir(), segName(testClock, 1000))
 	os.WriteFile(real, make([]byte, 10), 0o644)
@@ -378,10 +378,8 @@ func TestScanIgnoresLinks(t *testing.T) {
 		t.Fatalf("counts after links: %+v", st)
 	}
 	// force space-short; sweep must leave every link and its target alone
-	free, _ := diskFree(e.video)
-	e.s.mu.Lock()
-	e.s.policy.Reserve = free + 1
-	e.s.mu.Unlock()
+	fd := &fakeDisk{video: e.video, base: 99999, initial: 0}
+	e.s.freeFn = fd.free
 	e.s.sweep()
 	if _, err := os.Stat(real); err != nil {
 		t.Fatal("symlink target deleted")

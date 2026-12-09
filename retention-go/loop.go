@@ -51,7 +51,7 @@ func (s *Server) sweep() time.Duration {
 	if err != nil {
 		return idleInterval
 	}
-	clockOK, clk := readClockMs(s.clockFile)
+	clk, clockOK := readClockMs(s.clockFile)
 	var latestEnd int64
 	for _, sg := range segs {
 		if sg.end > latestEnd {
@@ -79,7 +79,7 @@ func (s *Server) sweep() time.Duration {
 		}
 	}
 
-	free, ok := diskFree(s.videoDir)
+	free, ok := s.freeFn(s.videoDir)
 	if !ok {
 		return idleInterval
 	}
@@ -118,7 +118,7 @@ func (s *Server) sweep() time.Duration {
 		}
 		if deleteSegment(s.videoDir, sg) {
 			deleted = true
-			free, _ = diskFree(s.videoDir)
+			free, _ = s.freeFn(s.videoDir)
 			if free >= pol.Reserve {
 				break
 			}
@@ -131,7 +131,7 @@ func (s *Server) sweep() time.Duration {
 			}
 			if deleteSegment(s.videoDir, sg) {
 				deleted = true
-				free, _ = diskFree(s.videoDir)
+				free, _ = s.freeFn(s.videoDir)
 				if free >= pol.Reserve {
 					break
 				}

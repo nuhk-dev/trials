@@ -41,7 +41,7 @@ func main() {
 			log.Fatal(err)
 		}
 	}()
-	log.Printf("retention listening on 127.0.0.1:%d", port)
+	log.Printf("retention listening on 127.0.0.1:%s", port)
 
 	<-ctx.Done()
 	shut, cancel := context.WithTimeout(context.Background(), 2*time.Second)
