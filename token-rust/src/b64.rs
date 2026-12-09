@@ -1,25 +1,17 @@
 //! Base64url in the one canonical spelling: no padding, no `=`, no
 //! non-zero unused trailing bits, and only the URL-safe alphabet.
+//!
+//! `general_purpose::URL_SAFE_NO_PAD` encodes/decodes exactly that form
+//! (its decode config rejects padding and non-zero trailing bits).
 
-use base64::engine::general_purpose::GeneralPurpose;
-use base64::engine::{Engine, GeneralPurposeConfig};
-use std::sync::OnceLock;
-
-fn engine() -> &'static GeneralPurpose {
-    static E: OnceLock<GeneralPurpose> = OnceLock::new();
-    E.get_or_init(|| {
-        let cfg = GeneralPurposeConfig::new().with_decode_allow_trailing_bits(false);
-        GeneralPurpose::new(&base64::alphabet::URL_SAFE, cfg)
-    })
-}
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::Engine;
 
 pub fn decode(s: &str) -> Result<Vec<u8>, ()> {
-    engine().decode(s).map_err(|_| ())
+    URL_SAFE_NO_PAD.decode(s).map_err(|_| ())
 }
 
-/// Encode for tests / fixtures.
 pub fn encode(data: &[u8]) -> String {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     URL_SAFE_NO_PAD.encode(data)
 }
 

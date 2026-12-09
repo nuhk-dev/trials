@@ -324,6 +324,6 @@ mod tests {
         assert_eq!(modulus_bits(&[1]), 1);
         assert_eq!(modulus_bits(&[0x80]), 8);
         assert_eq!(modulus_bits(&[0x01, 0x00]), 9);
-        assert_eq!(modulus_bits(&[0, 0x80, 0, 0, 0]), 24);
+        assert_eq!(modulus_bits(&[0, 0x80, 0, 0, 0]), 32);
     }
 }
