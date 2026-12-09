@@ -113,7 +113,7 @@ func TestEmptyFeed(t *testing.T) {
 	tr := startServer(t, t.TempDir())
 	st, r := tr.since("/since?n=0")
 	if st != 200 || r.Last != 0 || r.Changes == nil || len(r.Changes) != 0 {
-		t.Fatalf("empty since: %d %s", st, r.Changes)
+		t.Fatalf("empty since: %d %+v", st, r.Changes)
 	}
 }
 

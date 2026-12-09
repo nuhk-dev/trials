@@ -47,6 +47,7 @@ type Store struct {
 	live    map[string]struct{}
 	writeCh chan *writeReq
 	done    chan struct{}
+	closed  sync.Once
 }
 
 func openStore(dir string) (*Store, error) {
@@ -144,9 +145,11 @@ func (s *Store) submit(op byte, id, key, data string, hash [16]byte) writeResp {
 }
 
 func (s *Store) Close() {
-	close(s.writeCh)
-	<-s.done
-	s.f.Close()
+	s.closed.Do(func() {
+		close(s.writeCh)
+		<-s.done
+		s.f.Close()
+	})
 }
 
 // run is the single writer. It batches queued requests and fsyncs once per
