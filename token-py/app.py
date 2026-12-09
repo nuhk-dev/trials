@@ -81,7 +81,7 @@ def parse_jwk(entry: dict[str, Any]) -> Any | None:
                 return None
             n = int.from_bytes(n_raw, "big")
             e = int.from_bytes(e_raw, "big")
-            return rsa.RSAPublicNumbers(n, e).public_key()
+            return rsa.RSAPublicNumbers(e, n).public_key()
         if kty == "EC":
             if entry.get("crv") != "P-256":
                 return None
@@ -125,7 +125,8 @@ def verify_signature(alg: str, key: Any, signing_input: bytes, sig: bytes) -> bo
             s = int.from_bytes(sig[32:], "big")
             key.verify(utils.encode_dss_signature(r, s), signing_input, ec.ECDSA(hashes.SHA256()))
         elif alg == "EdDSA":
-            key.verify(sig, signing_input, ed25519.Ed25519())
+            # cryptography >= 44: Ed25519 verify takes only (signature, data)
+            key.verify(sig, signing_input)
         else:
             return False
         return True

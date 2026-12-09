@@ -72,9 +72,10 @@ DEFAULT_KEYS = [JWK_RSA, JWK_ES, JWK_ED]
 def sign(alg: str, key: Any, msg: bytes) -> bytes:
     if alg == "RS256":
         return key.sign(msg, padding.PKCS1v15(), hashes.SHA256())
-    if alg == "ES256":
+    if alg in ("ES256", "ES384"):
+        size = (key.curve.key_size + 7) // 8
         r, s = utils.decode_dss_signature(key.sign(msg, ec.ECDSA(hashes.SHA256())))
-        return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+        return r.to_bytes(size, "big") + s.to_bytes(size, "big")
     if alg == "EdDSA":
         return key.sign(msg)
     raise ValueError(alg)
@@ -335,7 +336,8 @@ def test_unknown_kid_waits_for_fetch(make_harness: Callable[..., Harness]) -> No
     h.set_keys([JWK_ES, JWK_ED])
     time.sleep(1.05)  # let the throttle window pass so the check triggers a fresh fetch
     started = time.monotonic()
-    assert h.check(token) == 200
+    status = h.check(token)
+    assert status == 200, (status, sorted(h.svc.keystore._store.keys()))
     assert time.monotonic() - started < 2.0  # served by the immediate fetch, not the 5 s cycle
 
 
@@ -373,7 +375,7 @@ def test_bad_keys_do_not_break_others(make_harness: Callable[..., Harness]) -> N
     assert h.check(make_token("ES256", EC_PRIV)) == 200  # the good key still works
     small = make_token("RS256", RSA_SMALL, header={"alg": "RS256", "typ": "at+jwt", "kid": "small"})
     assert h.check(small) == 401                          # under 2048 bits
-    p384 = make_token("ES256", EC384_PRIV, header={"alg": "ES256", "typ": "at+jwt", "kid": "p384"})
+    p384 = make_token("ES384", EC384_PRIV, header={"alg": "ES256", "typ": "at+jwt", "kid": "p384"})
     assert h.check(p384) == 401                            # wrong curve
 
 
@@ -497,6 +499,23 @@ def test_hanging_key_server_does_not_delay_known_kid(make_harness: Callable[...,
     h.jwks.server.delay = 0.0
 
 
+def test_all_algs_check_direct(tmp_path: Path) -> None:
+    keystore = app.KeyStore("")  # fetcher deliberately not started
+    store: dict[str, Any] = {}
+    for jwk, kid in ((JWK_RSA, "rs"), (JWK_ES, "es"), (JWK_ED, "ed")):
+        key = app.parse_jwk(jwk)
+        assert key is not None, kid
+        store[kid] = [(jwk, key)]
+    keystore._store = store
+    clock = tmp_path / "clock"
+    clock.write_text(str(T))
+    checker = app.Checker("iss", "aud", keystore, str(clock))
+    keystore._last_success = time.monotonic()
+    for alg, priv in PRIVS.items():
+        token = make_token(alg, priv)
+        assert checker.check(token, "view", "cam1") == (200, "alice"), alg
+
+
 def test_freshness_rule_direct(tmp_path: Path) -> None:
     keystore = app.KeyStore("")  # fetcher deliberately not started
     keystore._store = {"es": [(JWK_ES, app.parse_jwk(JWK_ES))]}
@@ -513,13 +532,26 @@ def test_freshness_rule_direct(tmp_path: Path) -> None:
     assert checker.check(token, "view", "cam1") == (503, None)
 
 
+def test_key_parse_and_verify_roundtrip() -> None:
+    for jwk, alg, priv in (
+        (JWK_RSA, "RS256", RSA_PRIV),
+        (JWK_ES, "ES256", EC_PRIV),
+        (JWK_ED, "EdDSA", ED_PRIV),
+    ):
+        key = app.parse_jwk(jwk)
+        assert key is not None, alg
+        assert app.key_matches(key, alg), alg
+        msg = b"header.payload"
+        assert app.verify_signature(alg, key, msg, sign(alg, priv, msg)), alg
+
+
 def test_b64url_canonical_only() -> None:
     assert app.b64url_decode("AA") == b"\x00"
     assert app.b64url_decode("AB") is None       # unused bits set
     assert app.b64url_decode("AA=") is None      # padded
     assert app.b64url_decode("") is None
     assert app.b64url_decode("A+B") is None      # not url-safe alphabet
-    assert app.b64url_decode("A_B-C") == base64.urlsafe_b64decode("A_B-C===")
+    assert app.b64url_decode("A_B-CQ") == base64.urlsafe_b64decode("A_B-CQ==")
 
 
 def test_strict_json() -> None:
