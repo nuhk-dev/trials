@@ -353,7 +353,7 @@ func TestE2EOversizeBodyEndsConn(t *testing.T) {
 }
 
 func TestE2EHelloValidation(t *testing.T) {
-	addr, s := startTestServer(t)
+	addr, _ := startTestServer(t)
 	c := dial(t, addr)
 	sendMsg(t, c, 'H', helloBody("Bad_Name", 0, 640, 480))
 	expectClosed(t, c)

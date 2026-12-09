@@ -20,6 +20,18 @@ type sample struct {
 func appendU16(b []byte, v uint16) []byte { return binary.BigEndian.AppendUint16(b, v) }
 func appendU32(b []byte, v uint32) []byte { return binary.BigEndian.AppendUint32(b, v) }
 
+func cat(bs ...[]byte) []byte {
+	n := 0
+	for _, b := range bs {
+		n += len(b)
+	}
+	out := make([]byte, 0, n)
+	for _, b := range bs {
+		out = append(out, b...)
+	}
+	return out
+}
+
 func box(typ string, body []byte) []byte {
 	out := make([]byte, 0, 8+len(body))
 	out = appendU32(out, uint32(8+len(body)))
@@ -121,13 +133,13 @@ func buildMoov(width, height uint16, sps, pps []byte, creation uint32) []byte {
 	stsc := fullBox("stsc", 0, 0, appendU32(nil, 0))
 	stsz := fullBox("stsz", 0, 0, appendU32(appendU32(nil, 0), 0))
 	stco := fullBox("stco", 0, 0, appendU32(nil, 0))
-	stbl := box("stbl", stsd+stts+stsc+stsz+stco)
+	stbl := box("stbl", cat(stsd, stts, stsc, stsz, stco))
 
 	url := fullBox("url ", 0, 1, nil) // self-contained
 	dref := fullBox("dref", 0, 0, append(appendU32(nil, 1), url...))
 	dinf := box("dinf", dref)
 	vmhd := fullBox("vmhd", 0, 1, make([]byte, 8))
-	minf := box("minf", vmhd+dinf+stbl)
+	minf := box("minf", cat(vmhd, dinf, stbl))
 
 	// hdlr
 	b = nil
@@ -149,8 +161,8 @@ func buildMoov(width, height uint16, sps, pps []byte, creation uint32) []byte {
 	b = appendU16(b, 0)
 	mdhd := fullBox("mdhd", 0, 0, b)
 
-	mdia := box("mdia", mdhd+hdlr+minf)
-	trak := box("trak", tkhd+mdia)
+	mdia := box("mdia", cat(mdhd, hdlr, minf))
+	trak := box("trak", cat(tkhd, mdia))
 
 	// trex
 	b = nil
@@ -162,7 +174,7 @@ func buildMoov(width, height uint16, sps, pps []byte, creation uint32) []byte {
 	trex := fullBox("trex", 0, 0, b)
 	mvex := box("mvex", trex)
 
-	return box("moov", mvhd+trak+mvex)
+	return box("moov", cat(mvhd, trak, mvex))
 }
 
 // buildFragment builds one moof+mdat pair. Samples are written in order with
@@ -196,9 +208,9 @@ func buildFragment(seq uint32, base uint32, samples []sample, guess uint64) []by
 	trun := fullBox("trun", 0, 0x000701, tb)
 	tfdt := fullBox("tfdt", 0, 0, appendU32(nil, base))
 	tfhd := fullBox("tfhd", 0, 0x020000, appendU32(nil, 1))
-	traf := box("traf", tfhd+tfdt+trun)
+	traf := box("traf", cat(tfhd, tfdt, trun))
 	mfhd := fullBox("mfhd", 0, 0, appendU32(nil, seq))
-	moof := box("moof", mfhd+traf)
+	moof := box("moof", cat(mfhd, traf))
 
 	out := make([]byte, 0, len(moof)+8+len(payload))
 	out = append(out, moof...)

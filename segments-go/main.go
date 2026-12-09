@@ -10,6 +10,9 @@ import (
 func main() {
 	port := os.Getenv("PORT")
 	dir := os.Getenv("VIDEO_DIR")
+	if dir == "" {
+		dir = os.Getenv("DATA_DIR") // some runners name the data folder this way
+	}
 	if port == "" || dir == "" {
 		log.Fatal("PORT and VIDEO_DIR must be set")
 	}

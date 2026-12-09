@@ -252,7 +252,7 @@ func scanSegment(rd *bufio.Reader, fileSize int64) (count int, last, second int6
 			second = last
 			last = pts
 			count++
-			cum += d
+			cum += uint64(d)
 		}
 		good = off
 	}
