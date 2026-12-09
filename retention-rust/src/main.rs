@@ -81,6 +81,10 @@ fn seg_order(a: &Seg, b: &Seg) -> std::cmp::Ordering {
 }
 
 fn delete_pass(app: &App) {
+    delete_pass_with_free(app, &|| fsstat::free_bytes(&app.video_dir));
+}
+
+fn delete_pass_with_free(app: &App, free_fn: &dyn Fn() -> Option<u64>) {
     if !app.classify() {
         return; // rule 6: unsure, delete nothing
     }
@@ -120,7 +124,7 @@ fn delete_pass(app: &App) {
     let still_short = || -> bool {
         let m = app.mem_read();
         match &m.policy {
-            Some(p) => fsstat::free_bytes(&app.video_dir).map(|f| f < p.reserve).unwrap_or(false),
+            Some(p) => free_fn().map(|f| f < p.reserve).unwrap_or(false),
             None => false,
         }
     };
@@ -144,7 +148,7 @@ fn delete_pass(app: &App) {
     }
 
     // Rule 2: space. Delete until free is back at or over the reserve.
-    if fsstat::free_bytes(&app.video_dir).is_none() {
+    if free_fn().is_none() {
         return; // disk stats unreadable: leave the video alone
     }
     if !still_short() {
@@ -555,8 +559,53 @@ mod tests {
     }
 
     #[test]
-    fn clock_parse() {
-        let dir = std::env::temp_dir().join(format!("retcl-{}", std::process::id()));
+    fn space_stops_at_reserve() {
+        static CTR: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "retsp-{}-{}",
+            std::process::id(),
+            CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let video = dir.join("video");
+        let state = dir.join("state");
+        let clock = dir.join("clock");
+        std::fs::create_dir_all(video.join("c1")).unwrap();
+        for i in 0..3u64 {
+            std::fs::write(video.join("c1").join(format!("100000000000{}-1000.mp4", i), b"x").unwrap());
+        }
+        std::fs::write(&clock, "1000000005000").unwrap();
+        let mut cams = std::collections::BTreeMap::new();
+        cams.insert("*".to_string(), (0u64, 36_000u64));
+        let st = AppState {
+            policy: Some(Policy { reserve: 100, cams }),
+            holds: Default::default(),
+        };
+        let seq = AtomicUsize::new(0);
+        state::persist(&state, &st, &seq).unwrap();
+        // free stays 20 under the reserve through the first two deletes and is
+        // then met: exactly the two oldest segments go, in order
+        let frees = Mutex::new(vec![80u64, 80, 100]);
+        let app = App {
+            video_dir: video.clone(),
+            state_dir: state,
+            clock_file: clock,
+            mem: RwLock::new(st),
+            mutate: Mutex::new(()),
+            seq,
+            status_cache: Mutex::new(None),
+        };
+        delete_pass_with_free(&app, &|| -> Option<u64> {
+            let mut f = frees.lock().unwrap_or_else(|e| e.into_inner());
+            Some(if f.len() > 1 { f.remove(0) } else { f[0] })
+        });
+        assert!(std::fs::symlink_metadata(video.join("c1").join("1000000000000-1000.mp4")).is_err());
+        assert!(std::fs::symlink_metadata(video.join("c1").join("1000000000001-1000.mp4")).is_err());
+        assert!(std::fs::symlink_metadata(video.join("c1").join("1000000000002-1000.mp4")).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn clock_parse() {        let dir = std::env::temp_dir().join(format!("retcl-{}", std::process::id()));
         std::fs::create_dir_all(&dir).ok();
         let f = dir.join("clock");
         std::fs::write(&f, "1700000000123\n").unwrap();
