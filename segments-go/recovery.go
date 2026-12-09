@@ -72,6 +72,7 @@ func recoverTemp(dir, name string) {
 		return
 	}
 	count, last, second, good := scanSegment(bufio.NewReader(f), fi.Size())
+	log.Printf("recover %s: count=%d last=%d second=%d good=%d size=%d", name, count, last, second, good, fi.Size())
 	if count == 0 || !ok {
 		f.Close()
 		os.Remove(path)

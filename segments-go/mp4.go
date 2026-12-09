@@ -186,7 +186,7 @@ func buildFragment(seq uint32, base uint32, samples []sample, guess uint64) []by
 	for _, s := range samples {
 		payload = append(payload, s.payload...)
 	}
-	moofSize := 88 + 12*n
+	moofSize := 84 + 12*n
 
 	var tb []byte
 	tb = appendU32(tb, uint32(n))

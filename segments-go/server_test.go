@@ -258,7 +258,7 @@ func TestE2EPTSGapEndsSegment(t *testing.T) {
 	c.Close()
 	waitForFile(t, s, "cam4", "0000000000000-80.mp4")
 	// second segment first PTS 460000 -> start = 5111
-	waitForFile(t, s, "cam4", "00000000005111-80.mp4")
+	waitForFile(t, s, "cam4", "0000000005111-80.mp4")
 	if names := segmentFiles(t, s, "cam4"); len(names) != 2 {
 		t.Errorf("files %v", names)
 	}
@@ -342,14 +342,14 @@ func TestE2EFrameBeforeConfigEndsConn(t *testing.T) {
 func TestE2EOversizeBodyEndsConn(t *testing.T) {
 	addr, s := startTestServer(t)
 	c := dial(t, addr)
-	helloCfg(t, c, "camA", 0)
+	helloCfg(t, c, "cama", 0)
 	sendMsg(t, c, 'F', keyF(t, 0))
 	h := []byte{'F'}
 	h = binary.BigEndian.AppendUint32(h, maxBody+1)
 	c.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	c.Write(h)
 	expectClosed(t, c)
-	waitForFile(t, s, "camA", "0000000000000-40.mp4")
+	waitForFile(t, s, "cama", "0000000000000-40.mp4")
 }
 
 func TestE2EHelloValidation(t *testing.T) {
@@ -382,7 +382,7 @@ func TestE2EDiskFullDropsFramesNotConnection(t *testing.T) {
 		t.Skip("read-only directory trick does not work as root")
 	}
 	addr, s := startTestServer(t)
-	cam := "camB"
+	cam := "camb"
 	if err := os.Mkdir(filepath.Join(s.dir, cam), 0o755); err != nil {
 		t.Fatal(err)
 	}
