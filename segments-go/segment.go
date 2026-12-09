@@ -307,7 +307,7 @@ func parseMoof(b []byte) (base uint64, durs []uint32, sumSizes uint64, ok bool) 
 	if !mfhd || trun == nil || len(trun) < 12 {
 		return 0, nil, 0, false
 	}
-	if binary.BigEndian.Uint32(trun[1:5])&0xFFFFFF != 0x000701 {
+	if binary.BigEndian.Uint32(trun[0:4])&0xFFFFFF != 0x000701 {
 		return 0, nil, 0, false
 	}
 	n := int(binary.BigEndian.Uint32(trun[4:8]))
