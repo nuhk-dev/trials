@@ -221,7 +221,7 @@ fn status_states() {
     // before any policy: stopped
     assert_eq!(t.status_state(), "stopped");
     assert_eq!(t.put_policy(r#"{"reserve":0,"cameras":{"*":{"min":0,"max":3600}}}"#), 200);
-    assert_eq!(t.status_state(), "ok");
+    t.wait_status_state("ok");
     // short: reserve above what the disk has free
     let free = t.status_num("free");
     assert!(t.put_policy(&format!(r#"{{"reserve":{},"cameras":{{"*":{{"min":0,"max":3600}}}}}}"#, free + 5_000_000)) == 200);
@@ -278,7 +278,7 @@ fn hold_crud_and_sort() {
 
 #[test]
 fn restart_keeps_answers() {
-    let t = T::new();
+    let mut t = T::new();
     assert_eq!(t.put_policy(r#"{"reserve":0,"cameras":{"*":{"min":0,"max":3600}}}"#), 200);
     assert_eq!(t.put_hold(r#"{"id":"keep1","camera":"c1","from":10,"to":20}"#), 200);
     t.restart();
@@ -449,10 +449,10 @@ fn non_segments_untouched() {
     }
     assert!(exists(&t.video.join("c1").join(format!("{}-5000.mp4", now - 6000))), "deleted a directory");
     assert!(exists(&outside), "followed a link into the target");
-    assert!(exists(t.video.join("c1").join("1700000000123-5000.mp4")), "deleted a symlink");
+    assert!(exists(&t.video.join("c1").join("1700000000123-5000.mp4")), "deleted a symlink");
     assert!(exists(&deep), "deleted something deeper than camera/segment");
     assert!(exists(&upper), "deleted inside a not-a-camera dir");
-    assert!(exists(t.video.join("linkcam")), "deleted a symlinked camera dir");
+    assert!(exists(&t.video.join("linkcam")), "deleted a symlinked camera dir");
 }
 
 #[test]

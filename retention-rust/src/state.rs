@@ -47,15 +47,6 @@ impl AppState {
     pub fn is_default(&self) -> bool {
         self.policy.is_none() && self.holds.is_empty()
     }
-    pub fn limits(&self, camera: &str) -> (u64, u64) {
-        match &self.policy {
-            Some(p) => match p.cams.get(camera).or_else(|| p.cams.get("*")) {
-                Some(l) => *l,
-                None => (0, u64::MAX),
-            },
-            None => (0, u64::MAX),
-        }
-    }
 }
 
 pub fn valid_ident(s: &str) -> bool {

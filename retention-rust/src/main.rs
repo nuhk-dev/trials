@@ -19,7 +19,7 @@ mod state;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -39,10 +39,10 @@ struct App {
 }
 
 impl App {
-    fn mem_read(&self) -> RwLockReadGuard<AppState> {
+    fn mem_read(&self) -> RwLockReadGuard<'_, AppState> {
         self.mem.read().unwrap_or_else(|e| e.into_inner())
     }
-    fn mem_write(&self) -> RwLockWriteGuard<AppState> {
+    fn mem_write(&self) -> RwLockWriteGuard<'_, AppState> {
         self.mem.write().unwrap_or_else(|e| e.into_inner())
     }
     // Re-reads and verifies the state file. True = changes may be accepted
@@ -76,6 +76,10 @@ fn is_held(s: &Seg, holds: &[&Hold]) -> bool {
 
 // ---------- deletion ----------
 
+fn seg_order(a: &Seg, b: &Seg) -> std::cmp::Ordering {
+    a.start.cmp(&b.start).then_with(|| a.camera.cmp(&b.camera)).then(a.len.cmp(&b.len))
+}
+
 fn delete_pass(app: &App) {
     if !app.classify() {
         return; // rule 6: unsure, delete nothing
@@ -101,6 +105,26 @@ fn delete_pass(app: &App) {
     let cap = newest_end.saturating_add(600_000);
     let now_eff = read_clock(&app.clock_file).map(|c| c.min(cap));
 
+    // Re-checks right before an unlink: a hold or policy answered while this
+    // pass was running must already protect the segment (rules 1 and 6).
+    let hold_live = |s: &Seg| -> bool {
+        let m = app.mem_read();
+        let end = s.end();
+        m.holds.values().any(|h| h.camera == s.camera && s.start < h.to && h.from < end)
+    };
+    let limits_now = |s: &Seg| -> Option<(u64, u64)> {
+        let m = app.mem_read();
+        let p = m.policy.as_ref()?;
+        Some(p.cams.get(&s.camera).or_else(|| p.cams.get("*")).copied().unwrap_or((0, u64::MAX)))
+    };
+    let still_short = || -> bool {
+        let m = app.mem_read();
+        match &m.policy {
+            Some(p) => fsstat::free_bytes(&app.video_dir).map(|f| f < p.reserve).unwrap_or(false),
+            None => false,
+        }
+    };
+
     // Rule 3: age. A segment that ended more than max ago is deleted.
     if let Some(now) = now_eff {
         for s in &segs {
@@ -109,18 +133,21 @@ fn delete_pass(app: &App) {
             }
             let mx = lim(&s.camera).1;
             if now > s.end().saturating_add(mx.saturating_mul(1000)) {
-                let _ = std::fs::remove_file(&s.path); // rule 5: failures don't stop the rest
+                let live_ok = limits_now(s)
+                    .map(|(_, mx)| now > s.end().saturating_add(mx.saturating_mul(1000)))
+                    .unwrap_or(false);
+                if live_ok && !hold_live(s) {
+                    let _ = std::fs::remove_file(&s.path); // rule 5: a failure does not stop the rest
+                }
             }
         }
     }
 
     // Rule 2: space. Delete until free is back at or over the reserve.
-    let reserve = policy.reserve;
-    let mut free = match fsstat::free_bytes(&app.video_dir) {
-        Some(f) => f,
-        None => return,
-    };
-    if free >= reserve {
+    if fsstat::free_bytes(&app.video_dir).is_none() {
+        return; // disk stats unreadable: leave the video alone
+    }
+    if !still_short() {
         return;
     }
     let alive: Vec<&Seg> = segs.iter().filter(|s| !is_held(s, &holds)).collect();
@@ -133,16 +160,30 @@ fn delete_pass(app: &App) {
             }
         }
     }
-    let key = |s: &&Seg| (s.start, s.camera.as_str(), s.len);
-    p1.sort_by_key(key);
-    p2.sort_by_key(key);
-    for group in [p1, p2] {
-        for s in group {
+    p1.sort_by(|a, b| seg_order(a, b));
+    p2.sort_by(|a, b| seg_order(a, b));
+    for s in p1 {
+        let past = now_eff
+            .map(|now| {
+                limits_now(s)
+                    .map(|(mn, _)| now > s.end().saturating_add(mn.saturating_mul(1000)))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if past && !hold_live(s) {
             let _ = std::fs::remove_file(&s.path);
-            free = fsstat::free_bytes(&app.video_dir).unwrap_or(free);
-            if free >= reserve {
+            if !still_short() {
                 return; // stop there
             }
+        }
+    }
+    for s in p2 {
+        if hold_live(s) {
+            continue; // rule 1
+        }
+        let _ = std::fs::remove_file(&s.path);
+        if !still_short() {
+            return; // stop there
         }
     }
 }
@@ -379,7 +420,7 @@ fn respond(w: &mut TcpStream, code: u16, body: &str) -> std::io::Result<()> {
     w.flush()
 }
 
-fn handle_conn(mut stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
+fn handle_conn(stream: TcpStream, app: Arc<App>) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(15))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(15))).ok();
     let mut br = BufReader::new(stream);
@@ -508,9 +549,9 @@ mod tests {
         let one: &[&Hold] = &[&h];
         assert!(is_held(&mk(99, 2), one)); // overlaps start
         assert!(is_held(&mk(150, 1000), one)); // contains hold
-        assert(!is_held(&mk(200, 5), one)); // touches at end: [200..) vs (..200)
-        assert(!is_held(&mk(0, 100), one)); // touches at from
-        assert(!is_held(&mk(0, 1000), &[&Hold { camera: "d".into(), ..h }][..]));
+        assert!(!is_held(&mk(200, 5), one)); // touches at end: [200..) vs (..200)
+        assert!(!is_held(&mk(0, 100), one)); // touches at from
+        assert!(!is_held(&mk(0, 1000), &[&Hold { camera: "d".into(), ..h }][..]));
     }
 
     #[test]
