@@ -277,8 +277,10 @@ fn start_app(jwks_port: u16) -> App {
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if let Some(Ok(_)) = child.try_wait().map(Some).transpose() {
-                break; // dead: port was taken, retry
+            match child.try_wait() {
+                Ok(Some(_status)) => break, // dead (port taken): retry on a new one
+                Ok(None) => {}
+                Err(_) => break,
             }
             if TcpStream::connect(("127.0.0.1", port)).is_ok() {
                 return App { child, port, clock };
