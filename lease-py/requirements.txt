@@ -1,0 +1,1 @@
+# No third-party runtime dependencies: the service is Python 3.13 stdlib only.
