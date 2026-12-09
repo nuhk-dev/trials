@@ -41,7 +41,7 @@ pub fn parse_header(token: &str) -> Option<Parsed<'_>> {
     }
     let p0 = &token[..i1];
     let p1 = &token[i1 + 1..i2];
-    let hb = b64::decode(p0)?;
+    let hb = b64::decode(p0).ok()?;
     let hs = std::str::from_utf8(&hb).ok()?;
     let hv = crate::jsonval::parse_unique(hs.as_bytes()).ok()?;
     let h = match &hv {
@@ -103,10 +103,10 @@ pub fn verify(
     aud: &str,
     now: f64,
 ) -> Result<Claims, ()> {
-    let sb = b64::decode(&token[p.sig_dot + 1..]).ok_or(())?;
-    let pb = b64::decode(p.p1).ok_or(())?;
-    let ps = std::str::from_utf8(&pb).ok_or(())?;
-    let pv = crate::jsonval::parse_unique(ps.as_bytes()).ok_or(())?;
+    let sb = b64::decode(&token[p.sig_dot + 1..])?;
+    let pb = b64::decode(p.p1)?;
+    let ps = std::str::from_utf8(&pb).map_err(|_| ())?;
+    let pv = crate::jsonval::parse_unique(ps.as_bytes())?;
     let o = match &pv {
         JVal::Obj(o) => o,
         _ => return Err(()),

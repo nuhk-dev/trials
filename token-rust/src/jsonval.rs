@@ -66,7 +66,10 @@ impl<'de> Visitor<'de> for V {
         }
         Ok(JVal::Num(v))
     }
-    fn visit_str<E: de::Error>(self, v: String) -> Result<JVal, E> {
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<JVal, E> {
+        Ok(JVal::Str(v.to_string()))
+    }
+    fn visit_string<E: de::Error>(self, v: String) -> Result<JVal, E> {
         Ok(JVal::Str(v))
     }
     fn visit_unit<E: de::Error>(self) -> Result<JVal, E> {

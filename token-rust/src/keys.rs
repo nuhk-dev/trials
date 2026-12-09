@@ -49,9 +49,7 @@ impl VerKey {
                 else {
                     return false;
                 };
-                let Ok(vk) = RsaVK::<Sha256>::new_from_public(&pk) else {
-                    return false;
-                };
+                let vk = RsaVK::<Sha256>::new(pk);
                 let Ok(s) = rsa::pkcs1v15::Signature::try_from(sig) else {
                     return false;
                 };
@@ -68,7 +66,7 @@ impl VerKey {
                     return false;
                 };
                 let h = Sha256::digest(msg);
-                vk.verify_prehash(h.as_slice(), &s).is_ok()
+                vk.verify_prehash(h.as_ref(), &s).is_ok()
             }
             VerKey::Ed(k) => {
                 if sig.len() != 64 {
