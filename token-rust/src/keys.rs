@@ -290,8 +290,10 @@ mod tests {
         );
         assert!(matches!(ks(&body).slots.get("r"), Some(Slot::Key(_))));
         // leading zero stripped then still 2048
-        let mut n2 = vec![0u8];
-        n2.extend(std::iter::repeat(0x80u8).take(256));
+        let mut n2 = vec![0u8; 257];
+        for v in &mut n2[1..] {
+            *v = 0x80;
+        }
         let body2 = format!(
             r#"{{"keys":[{{"kty":"RSA","kid":"r","n":"{}","e":"AQAB"}}]}}"#,
             b64::encode(&n2)
