@@ -72,7 +72,12 @@ fn request_raw(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16,
     let mut v = Vec::new();
     s.read_to_end(&mut v).unwrap();
     let t = String::from_utf8_lossy(&v).into_owned();
-    let code: u16 = t[5..8].parse().expect("status line");
+    let code: u16 = t
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("")
+        .parse()
+        .unwrap_or_else(|_| panic!("bad status line: {:?}", &t[..t.len().min(60)]));
     let body = t.splitn(2, "\r\n\r\n").nth(1).unwrap_or("").to_string();
     (code, body)
 }
@@ -203,8 +208,8 @@ fn since_errors() {
     assert_eq!(get(p, "/since?n=1&limit=1001").0, 400);
     assert_eq!(get(p, "/since?n=1&wait_ms=30001").0, 400);
     assert_eq!(get(p, "/since?n=1&bogus=2").0, 400);
-    assert_eq!(get(p, "/since?n=2").0, 200);
-    assert_eq!(get(p, "/since?n=3").0, 410);          // above highest, at once
+    assert_eq!(get(p, "/since?n=1").0, 200);          // n == last is fine
+    assert_eq!(get(p, "/since?n=2").0, 410);          // above highest, at once
     let t0 = Instant::now();
     assert_eq!(get(p, "/since?n=3&wait_ms=5000").0, 410); // still at once
     assert!(Instant::now() - t0 < Duration::from_secs(2));
