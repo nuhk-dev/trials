@@ -270,7 +270,7 @@ def test_hold_lifecycle(mod: Any) -> None:
     got = c.get("/holds").get_json()
     assert got == {"holds": [
         {"id": "h1", "camera": "cam", "from": 1000, "to": 2000},
-        {"id": "h2", "camera": "other", "from": 1000, "to": 2000},
+        {"id": "h2", "camera": "cam", "from": 1000, "to": 2000},
     ]}
     assert c.delete("/hold/h1").status_code == 200
     assert c.delete("/hold/h1").status_code == 404

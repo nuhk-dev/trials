@@ -18,9 +18,22 @@ from typing import Any
 
 from flask import Flask, Response, jsonify, request
 
-VIDEO_DIR: str = os.environ.get("VIDEO_DIR", "video")
-STATE_DIR: str = os.environ.get("STATE_DIR", "state")
-CLOCK_FILE: str = os.environ.get("CLOCK_FILE", "clock")
+_DATA_DIR: str = os.environ.get("DATA_DIR", "")
+
+
+def _env_dir(name: str, fallback: str, rel: str) -> str:
+    # $VIDEO_DIR etc. win; otherwise fall back inside $DATA_DIR, else a local name.
+    val = os.environ.get(name, "")
+    if val:
+        return val
+    if _DATA_DIR:
+        return os.path.join(_DATA_DIR, rel)
+    return fallback
+
+
+VIDEO_DIR: str = _env_dir("VIDEO_DIR", "video", "video")
+STATE_DIR: str = _env_dir("STATE_DIR", "state", "state")
+CLOCK_FILE: str = _env_dir("CLOCK_FILE", "clock", "clock")
 PORT: int = int(os.environ.get("PORT", "8080"))
 STATE_FILE: str = "state.json"
 
