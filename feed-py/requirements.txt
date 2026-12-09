@@ -1,0 +1,1 @@
+# stdlib only (http.server, sqlite3) — no third-party runtime dependencies.
