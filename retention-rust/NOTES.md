@@ -1,0 +1,13 @@
+# How it stays correct
+- Changes are fsynced before the 200: temp file, fsync, rename, dir fsync — a cut leaves the old or new file, never a torn one, and each is valid.
+- state.json's first line is the CRC32 of its JSON body: one changed byte, a missing end or an emptied file is detected.
+- On damage or before any policy: nothing deleted, changes 503, damaged file untouched, state "stopped"; the file is re-verified before every change and delete pass.
+- Every delete checks holds first (half-open intervals); an overlapping segment is never unlinked.
+- Time comes only from CLOCK_FILE, read every pass, capped at newest segment end + 10 min.
+- Unreadable clock: no age deletes; on a short disk every segment counts as inside its min, so the oldest-first fallback still frees space.
+- Space: free bytes re-read from statvfs (f_bavail, ordinary user) after each unlink; stop the moment the reserve is met; oldest start first over all cameras; past-min first, the rest after.
+- The delete pass runs every 200 ms: short fixed within half a second, age deletes within 3 s.
+- A file that fails to delete is skipped; the others go on.
+- Non-segments (bad names, links, dirs, deeper paths, symlinked cameras) are never candidates; links are never followed.
+- Full state disk: 507, no memory change, deletion carries on from the last good records; recovers without restart.
+- Memory: records are small maps; the per-pass segment list for 60k segments is ~10 MB.
