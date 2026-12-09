@@ -93,17 +93,23 @@ fn keys() -> &'static Keys {
 
 fn ec_sign(msg: &str) -> Vec<u8> {
     use signature::Signer;
-    keys().ec.sign(msg.as_bytes()).to_bytes().to_vec()
+    let v = keys().ec.sign(msg.as_bytes()).to_bytes().to_vec();
+    assert_eq!(v.len(), 64, "ES256 signature must be fixed-width r||s");
+    v
 }
 fn ed_sign(msg: &str) -> Vec<u8> {
     use ed25519_dalek::Signer;
-    keys().ed.sign(msg.as_bytes()).to_bytes().to_vec()
+    let v = keys().ed.sign(msg.as_bytes()).to_bytes().to_vec();
+    assert_eq!(v.len(), 64);
+    v
 }
 fn rsa_sign(msg: &str) -> Vec<u8> {
     use signature::Signer;
-    rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(keys().rsa.sk.clone())
+    let v = rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(keys().rsa.sk.clone())
         .sign(msg.as_bytes())
-        .to_vec()
+        .to_vec();
+    assert_eq!(v.len(), 256, "RS256 signature must be the raw EMSA block");
+    v
 }
 
 // ------------------------------------------------------------- tokens

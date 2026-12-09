@@ -327,9 +327,9 @@ async fn main() {
                 let st = st.clone();
                 async move { handle(st, req).await }
             });
-            let conn = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
-                .serve_connection(TokioIo::new(sock), svc);
-            let _ = conn.await;
+            let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(sock), svc)
+                .await;
         });
     }
 }
