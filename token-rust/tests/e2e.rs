@@ -115,27 +115,30 @@ fn rsa_sign(msg: &str) -> Vec<u8> {
 
 // ------------------------------------------------------------- tokens
 
-fn make_tok(alg: &str, kid: &str, payload: &str, sig: &[u8]) -> String {
-    let h = format!(r#"{{"alg":"{alg}","typ":"at+jwt","kid":"{kid}"}}"#);
-    format!(
-        "{}.{}.{}",
-        b64u(h.as_bytes()),
-        b64u(payload.as_bytes()),
-        b64u(sig)
-    )
+type SignFn = fn(&str) -> Vec<u8>;
+
+/// JWS compact: the signature covers `b64url(header) + "." + b64url(payload)`.
+fn make_tok(alg: &str, kid: &str, payload: &str, sign: SignFn) -> String {
+    let p0 = b64u(format!(r#"{{"alg":"{alg}","typ":"at+jwt","kid":"{kid}"}}"#).as_bytes());
+    let p1 = b64u(payload.as_bytes());
+    let sig = sign(&format!("{p0}.{p1}"));
+    format!("{p0}.{p1}.{}", b64u(&sig))
+}
+/// Same shape but with arbitrary signature bytes (never valid).
+fn make_raw_tok(alg: &str, kid: &str, payload: &str, sig: &[u8]) -> String {
+    let p0 = b64u(format!(r#"{{"alg":"{alg}","typ":"at+jwt","kid":"{kid}"}}"#).as_bytes());
+    format!("{}.{}.{}", p0, b64u(payload.as_bytes()), b64u(sig))
 }
 fn tok_ec(payload: &str) -> String {
-    make_tok("ES256", "ec-kid", payload, &ec_sign(payload))
+    make_tok("ES256", "ec-kid", payload, ec_sign)
 }
 fn tok_ed(payload: &str) -> String {
-    make_tok("EdDSA", "ed-kid", payload, &ed_sign(payload))
+    make_tok("EdDSA", "ed-kid", payload, ed_sign)
 }
 fn tok_rsa(payload: &str) -> String {
-    make_tok("RS256", "rsa-kid", payload, &rsa_sign(payload))
+    make_tok("RS256", "rsa-kid", payload, rsa_sign)
 }
 
-/// Valid signing input with a deliberately wrong signature (Ed25519 bytes
-/// are never a valid ECDSA signature, and vice versa).
 fn pay(iss: &str, aud_json: &str, sub: &str, exp: i64, iat: i64, nbf: Option<i64>, grants: &str) -> String {
     let n = match nbf {
         Some(n) => format!(r#","nbf":{n}"#),
@@ -429,7 +432,7 @@ fn t_decision_matrix() {
     let pg = format!(r#"{{"iss":"{ISS}","aud":"{AUD}","sub":"alice","exp":1001000,"iat":1000000}}"#);
     assert_eq!(p(&tok_ec(&pg), "view", "cam1"), 401);
     // bad signature
-    let badsig = make_tok("ES256", "ec-kid", &pay_ok(), &ed_sign(&pay_ok()));
+    let badsig = make_tok("ES256", "ec-kid", &pay_ok(), ed_sign); // Ed25519 sig under ES256
     assert_eq!(p(&badsig, "view", "cam1"), 401);
     // tampered payload (valid sig over different payload)
     let tampered = {
@@ -447,7 +450,7 @@ fn t_decision_matrix() {
     };
     assert_eq!(p(&tampered, "view", "cam1"), 401);
     // alg/kid kind mismatch: RS256 header naming the EC key
-    assert_eq!(p(&make_tok("RS256", "ec-kid", &pay_ok(), &rsa_sign(&pay_ok())), "view", "cam1"), 401);
+    assert_eq!(p(&make_tok("RS256", "ec-kid", &pay_ok(), rsa_sign), "view", "cam1"), 401);
     // structural refusals
     let hdr = |h: &str| -> String {
         let payload = b64u(pay_ok().as_bytes());
@@ -464,8 +467,7 @@ fn t_decision_matrix() {
     assert_eq!(p(&hdr(r#"{"alg":"ES256","alg":"RS256","typ":"at+jwt","kid":"ec-kid"}"#), "view", "cam1"), 401); // repeated name
     // payload with a repeated name at depth is refused even if signed
     let duppay = r#"{"iss":"test-iss","aud":"test-aud","sub":"alice","sub":"x","exp":1001000,"iat":1000000,"grants":[]}"#;
-    let dupsig = ec_sign(duppay);
-    assert_eq!(p(&make_tok("ES256", "ec-kid", duppay, &dupsig), "view", "cam1"), 401);
+    assert_eq!(p(&make_tok("ES256", "ec-kid", duppay, ec_sign), "view", "cam1"), 401);
     // part counts and base64 spelling
     let hvalid = b64u(br#"{"alg":"ES256","typ":"at+jwt","kid":"ec-kid"}"#);
     assert_eq!(p("a.b", "view", "cam1"), 401);
@@ -524,12 +526,12 @@ fn t_unknown_kid_fetch_is_rate_limited() {
     let j = JwksSrv::start(200, jwks_empty());
     let app = start_app(j.port);
     // a valid set with no matching kid; wait until it is in place
-    let probe = make_tok("ES256", "probe-kid", &pay_ok(), b"x");
+    let probe = make_raw_tok("ES256", "probe-kid", &pay_ok(), b"x");
     poll_for(app.port, &probe, 401, Duration::from_secs(4)); // set known
     let base = j.hits();
     let mut max = Duration::ZERO;
     for i in 0..12 {
-        let t = make_tok("ES256", &format!("kid-{i}"), &pay_ok(), b"x");
+        let t = make_raw_tok("ES256", &format!("kid-{i}"), &pay_ok(), b"x");
         let t0 = Instant::now();
         let (code, _) = post(app.port, &t, "view", "cam1");
         max = max.max(t0.elapsed());
