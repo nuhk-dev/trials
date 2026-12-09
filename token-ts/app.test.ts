@@ -221,7 +221,16 @@ test('missing grants claim → 401', async (t) => {
   const p = payloadBase();
   delete (p as Record<string, unknown>)['grants'];
   const token = signRaw(b64(headerBase('ES256', 'k-es')), b64(p), es.privateKey, 'ES256');
-  assert.equal((await check(svc, reqOf(token))).status, 401);
+  let got = -1;
+  for (let i = 0; i < 40; i++) {
+    const r = await check(svc, reqOf(token));
+    if (r.status !== 503) {
+      got = r.status;
+      break;
+    }
+    await sleep(50); // wait for the first good fetch
+  }
+  assert.equal(got, 401);
 });
 
 // ----------------------------------------------------------------- header
@@ -314,7 +323,7 @@ test('iss, aud, sub rules', async (t) => {
   const noSub = tokenFor('ES256', 'k-es', es.privateKey);
   const stripped = JSON.parse(JSON.stringify(Buffer.from(noSub.split('.')[1] as string, 'base64url').toString()));
   delete stripped.sub;
-  assert.equal((await check(svc, reqOf(signRaw(b64(headerBase('ES256', 'k-es')), Buffer.from(JSON.stringify(stripped)).toString('base64url'), es.privateKey, 'ES256'))))).status, 401);
+  assert.equal((await check(svc, reqOf(signRaw(b64(headerBase('ES256', 'k-es')), Buffer.from(JSON.stringify(stripped)).toString('base64url'), es.privateKey, 'ES256')))).status, 401);
 });
 
 test('time rules with 30 s of clock slack and a 3600 s life', async (t) => {
@@ -497,7 +506,8 @@ test('decodeB64urlStrict canonical form', () => {
   assert.equal(decodeB64urlStrict('a/b'), null);
   assert.deepEqual(Array.from(decodeB64urlStrict('AA') as Buffer), [0]);
   assert.deepEqual(Array.from(decodeB64urlStrict('aQ') as Buffer), [0x69]);
-  assert.deepEqual(Array.from(decodeB64urlStrict('mQ') as Buffer), [0xa9]);
+  assert.deepEqual(Array.from(decodeB64urlStrict('mQ') as Buffer), [0x99]);
+  assert.deepEqual(Array.from(decodeB64urlStrict('qQ') as Buffer), [0xa9]);
   const rt = Buffer.from([1, 2, 3, 4, 250, 251, 252]);
   assert.deepEqual(Array.from(decodeB64urlStrict(rt.toString('base64url')) as Buffer), Array.from(rt));
 });
