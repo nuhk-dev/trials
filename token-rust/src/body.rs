@@ -63,7 +63,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "app-clock-test-{}-{}",
             std::process::id(),
-            unsafe { COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let p = path.to_str().unwrap();
         std::fs::write(p, "1700000000\n").unwrap();

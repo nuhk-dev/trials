@@ -67,7 +67,7 @@ impl rand_core::CryptoRng for DetRng {}
 fn keys() -> &'static Keys {
     static K: OnceLock<Keys> = OnceLock::new();
     K.get_or_init(|| {
-        use p256::elliptic_curve::sec1::ToEncodedPoint;
+        use rsa::traits::PublicKeyParts;
         let ec = p256::ecdsa::SigningKey::from_slice(&[0x42u8; 32]).unwrap();
         let ep = ec.verifying_key().to_encoded_point(false);
         let b = ep.as_bytes();
@@ -93,7 +93,8 @@ fn keys() -> &'static Keys {
 
 fn ec_sign(msg: &str) -> Vec<u8> {
     use signature::Signer;
-    let v = keys().ec.sign(msg.as_bytes()).to_bytes().to_vec();
+    let s: p256::ecdsa::Signature = keys().ec.sign(msg.as_bytes());
+    let v = s.to_bytes().to_vec();
     assert_eq!(v.len(), 64, "ES256 signature must be fixed-width r||s");
     v
 }
@@ -104,7 +105,7 @@ fn ed_sign(msg: &str) -> Vec<u8> {
     v
 }
 fn rsa_sign(msg: &str) -> Vec<u8> {
-    use signature::Signer;
+    use signature::{SignatureEncoding, Signer};
     let v = rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(keys().rsa.sk.clone())
         .sign(msg.as_bytes())
         .to_vec();
@@ -264,7 +265,7 @@ fn start_app(jwks_port: u16) -> App {
         drop(l);
         let clock = std::env::temp_dir().join(format!("tk-clock-{}-{}", std::process::id(), port));
         std::fs::write(&clock, NOW).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_app"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_app"))
             .env("PORT", port.to_string())
             .env("ISSUER", ISS)
             .env("AUDIENCE", AUD)
@@ -433,7 +434,7 @@ fn t_decision_matrix() {
         let mut t = ok.clone();
         let dot2 = t.rfind('.').unwrap();
         t.replace_range(..dot2, &{
-            let mut s = t[..dot2].to_string();
+            let s = t[..dot2].to_string();
             let d = s.find('.').unwrap();
             let mut pl: Vec<char> = s[d + 1..].chars().collect();
             let l = pl.len() - 2;
