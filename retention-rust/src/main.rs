@@ -584,7 +584,8 @@ mod tests {
         state::persist(&state, &st, &seq).unwrap();
         // free stays 20 under the reserve through the first two deletes and is
         // then met: exactly the two oldest segments go, in order
-        let frees = Mutex::new(vec![80u64, 80, 100]);
+        // (calls: initial check, still_short before deleting, once per delete)
+        let frees = Mutex::new(vec![80u64, 80, 80, 100]);
         let app = App {
             video_dir: video.clone(),
             state_dir: state,
