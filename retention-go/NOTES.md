@@ -1,0 +1,9 @@
+# How this stays correct
+- Policy and holds are stored in $STATE_DIR as one line of canonical JSON plus a CRC-32C line; a write goes to a temp file, is fsynced, renamed over the target, and the directory is fsynced, so power cuts leave either the old or the new whole file, and an answered 200 is already on disk.
+- Any changed byte, missing end, or emptied file fails the format/CRC check on load: that is "damaged" - the service still starts, state is "stopped", writes get 503, deletes nothing, and the files are left untouched. Missing files just mean "no policy yet", which is also "stopped" and deletes nothing (rule 6).
+- The time comes only from $CLOCK_FILE, read every pass; it is never taken as later than 10 minutes after the newest segment's end (rule 4). An unreadable clock deletes nothing for age and makes every segment count as inside its min, so space deletion still runs from "the rest".
+- A sweep runs every 200 ms (50 ms while short, so short is put right well inside half a second) under the state lock: age first, then while free < reserve delete held-exempt segments oldest-start-first over all cameras, min-elapsed ones before the rest, re-checking free after each delete and stopping there.
+- Segments overlapping a hold are checked against the current holds under the same lock that writes take, so a hold answered 200 is never raced by a delete (rule 1).
+- Only real camera directories are entered, only regular files with a strictly valid name are touched; links are never followed or deleted; an unlink failure is ignored and others continue (rule 5).
+- free comes from statfs Bavail*Frsize (what a user can write); a state-store failure returns 507 and changes nothing, and deleting continues; it recovers with no restart (rule 7).
+- All state is a few maps and one slice of small structs, far under 160 MB for 60,000 segments.
