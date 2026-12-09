@@ -10,7 +10,7 @@
 
 use app::{body, check, keys::parse_jwks};
 use bytes::Bytes;
-use http_body_util::{Empty, Full};
+use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::Incoming;
 use hyper::header::{HeaderValue, CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::service::service_fn;
