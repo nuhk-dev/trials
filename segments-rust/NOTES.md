@@ -1,0 +1,11 @@
+# How it stays correct
+- One thread per camera; frames append to a dot-named temp file `.<start>-<pid>-<n>` inside the camera dir, so an interrupted file can never look like a segment.
+- Frames are written one behind: a frame's duration (next PTS − own PTS) is known only when its successor arrives, which is also the "except a frame whose next frame had not arrived" exception in the durability rules.
+- Segment boundaries are decided before the triggering frame is written (2 s keyframe, 60 s, PTS jump, config change); the last frame then falls back to the previous frame's duration, or 3600.
+- Killed: every write() reaches the OS immediately, so the restart's recovery sees all bytes; dot files are renamed.
+- Power cut: each connection fsyncs its open file at least every 0.5 s (at idle too), so frames older than ~1 s are on disk — well inside the 1 s/2 s budgets; fsyncs land on fragment boundaries, and recovery truncates at the last complete moof+mdat pair.
+- Rename is preceded by a file fsync and followed by a directory fsync, so once a name exists the data exists; a crash between them just leaves a dot file that recovery renames again. No named file is ever rewritten.
+- On restart, recover() validates every dot file (ftyp/moov/pairs), patches mvhd/tkhd/mdhd durations, renames, then binds — done well under the 10 s budget before any connection is accepted.
+- Disk full: a failed write is rolled back with ftruncate to the last whole fragment; the frame is lost but the connection and other cameras are untouched, and the next frame (or a retried finalize) resumes as soon as space returns.
+- Memory: one pending frame per camera (~tens of KB at 8 Mbit/s), plus small write buffers; far under 150 MB.
+- The segment mp4 is written byte-exact (ftyp, moov+mvex/trex, moof/mdat per frame); mfhd counts from 1 per file, tfdt is PTS minus the segment's first PTS, keyframes use sync sample flags, non-keyframes the non-sync default; JSON parsing uses serde_json (MIT).
