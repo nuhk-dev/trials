@@ -443,6 +443,13 @@ fn deregister(h: &mut Hub, id: u64) {
 }
 
 // Push one already-encoded frame. Returns (queued_msgs, queued_bytes) after push.
+fn sub_usize(a: &AtomicUsize, v: usize) {
+    let mut cur = a.load(Relaxed);
+    while let Err(x) = a.compare_exchange_weak(cur, cur.saturating_sub(v), Relaxed, Relaxed) {
+        cur = x;
+    }
+}
+
 fn push_frame(q: &mut VecDeque<Frame>, c: &Client, bytes: Vec<u8>, topic: Option<String>, dlen: usize) -> (usize, usize) {
     let is_close = bytes.len() >= 2 && (bytes[0] & 0x0f) == 8;
     if topic.is_some() {
@@ -684,8 +691,8 @@ fn handle_text(c: &Arc<Client>, hub: &Mutex<Hub>, txt: &str) -> Option<u16> {
                 }
                 _ => true,
             });
-            let _ = cc.qmsgs.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(rm)));
-            let _ = cc.qbytes.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(rb)));
+            sub_usize(&cc.qmsgs, rm);
+            sub_usize(&cc.qbytes, rb);
             let ack = format!("{{\"sub\":\"{}\",\"last\":{}}}", esc(&t), last);
             push_frame(&mut q, cc, ws_frame(1, ack.as_bytes()), None, 0);
         }
@@ -709,8 +716,8 @@ fn handle_text(c: &Arc<Client>, hub: &Mutex<Hub>, txt: &str) -> Option<u16> {
                 }
                 _ => true,
             });
-            let _ = cc.qmsgs.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(rm)));
-            let _ = cc.qbytes.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(rb)));
+            sub_usize(&cc.qmsgs, rm);
+            sub_usize(&cc.qbytes, rb);
             let ack = format!("{{\"unsub\":\"{}\"}}", esc(&t));
             push_frame(&mut q, cc, ws_frame(1, ack.as_bytes()), None, 0);
         }
@@ -1075,6 +1082,7 @@ fn serve(listener: TcpListener, hub: Arc<Mutex<Hub>>, token: Arc<String>) {
     }
 }
 
+#[allow(dead_code)]
 fn start_server() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1084,8 +1092,8 @@ fn start_server() -> SocketAddr {
 
 fn main() {
     unsafe {
-        signal(15, on_signal as usize); // SIGTERM
-        signal(2, on_signal as usize);  // SIGINT
+        signal(15, on_signal as *const () as usize); // SIGTERM
+        signal(2, on_signal as *const () as usize); // SIGINT
     }
     let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8080);
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind");
@@ -1279,7 +1287,7 @@ mod tests {
         assert_eq!(http(a, "POST", "/nope", "{}").0, 404);
         assert_eq!(http(a, "GET", "/publish", "{}").0, 405);
         assert_eq!(http(a, "POST", "/stats", "").0, 405);
-        assert_eq!(http(a, "GET", "/ws").0, 400); // not a ws upgrade
+        assert_eq!(http(a, "GET", "/ws", "").0, 400); // not a ws upgrade
         assert_eq!(http(a, "POST", "/publish", "not json").0, 400);
         assert_eq!(http(a, "POST", "/publish", "{\"topic\":\"a\"}").0, 400);
         assert_eq!(http(a, "POST", "/publish", "{\"topic\":\"A\",\"data\":\"\"}").0, 400);
@@ -1298,7 +1306,7 @@ mod tests {
         assert_eq!(pub1(a, "t", "x"), 2);
         assert_eq!(pub1(a, "u", ""), 1);
         // bad publishes must not consume numbers
-        assert_eq!(http(a, "POST", "/publish", "{\"topic\":\"t\",\"data\":\""}).0, 400);
+        assert_eq!(http(a, "POST", "/publish", "{\"topic\":\"t\",\"data\":\"").0, 400);
         assert_eq!(pub1(a, "t", "y"), 3);
     }
 
