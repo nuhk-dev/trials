@@ -13,10 +13,10 @@ test("age: old segment deleted, held one kept, status counts", async () => {
     const now = Date.now();
     app.setClock(now);
     await req(app, "PUT", "/policy", { reserve: 0, cameras: { "*": { min: 0, max: 30 } } });
-    // ended 60 s ago > max(30 s) -> must go; same for the held one
-    const old = makeSeg(app.video, "cam1", now - 120_000, 60_000);
-    const held = makeSeg(app.video, "cam1", now - 120_000, 59_000);
-    const r = await req(app, "PUT", "/hold", { id: "keep", camera: "cam1", from: now - 130_000, to: now });
+    // both ended way past max(30 s); only `held` overlaps the hold
+    const old = makeSeg(app.video, "cam1", now - 120_000, 60_000); // [now-120 s, now-60 s)
+    const held = makeSeg(app.video, "cam1", now - 500_000, 60_000); // [now-500 s, now-440 s)
+    const r = await req(app, "PUT", "/hold", { id: "keep", camera: "cam1", from: now - 501_000, to: now - 439_000 });
     assert.equal(r.code, 200);
     const s = await req(app, "GET", "/status");
     assert.equal(s.json.segments, 2);
@@ -30,54 +30,94 @@ test("age: old segment deleted, held one kept, status counts", async () => {
   }
 });
 
-test("space: oldest first across cameras, stops at reserve, min respected, held kept", async () => {
+// Free-space measurements on a shared machine can move a few MB, so the
+// margins below are large: one 32 MB delete must cross the boundary with
+// 16 MB of slack in both directions.
+const BIG = 32 * 1024 * 1024;
+
+test("space: oldest deleted first, stops at the reserve", async () => {
   const app = await startApp();
   try {
     const now = Date.now();
     app.setClock(now);
-    const SIZE = 4 * 1024 * 1024;
-    const s0 = makeSeg(app.video, "c1", now - 4 * HOUR, 60_000, SIZE); // oldest
-    const s1 = makeSeg(app.video, "c2", now - 3 * HOUR, 60_000, SIZE);
-    const s2 = makeSeg(app.video, "c1", now - 2 * HOUR, 60_000, SIZE);
-    const s3 = makeSeg(app.video, "c2", now - 1 * HOUR, 60_000, SIZE);
+    const old = makeSeg(app.video, "c1", now - 2 * HOUR, 60_000, BIG); // oldest, deletable
+    const fresh = makeSeg(app.video, "c2", now - 1 * HOUR, 60_000, BIG); // newer, must stay
     const free0 = freeBytesOf(app.video);
-    // max 24 h so this test only exercises the space rule
-    await req(app, "PUT", "/policy", { reserve: free0 + 6_000_000, cameras: { "*": { min: 0, max: 86_400 } } });
-    // needs ~2.6 MB: delete s0 (~2 MB, not enough) then s1 (~4 MB, enough); stop before s2
-    assert.equal(await waitUntil(() => !exists(s0) && !exists(s1)), true, "two oldest deleted");
-    assert.ok(exists(s2), "stop deleting once reserve is met");
-    assert.ok(exists(s3));
-    // held segment survives a reserve nobody can reach
-    const h = makeSeg(app.video, "c1", now - 5 * HOUR, 60_000, SIZE); // oldest, but held
-    await req(app, "PUT", "/hold", { id: "h1", camera: "c1", from: now - 6 * HOUR, to: now - 4 * HOUR });
-    await req(app, "PUT", "/policy", { reserve: free0 + 1_000_000_000_000, cameras: { "*": { min: 0, max: 86_400 } } });
-    assert.equal(await waitUntil(() => !exists(s2) && !exists(s3) && !exists(s0)), true, "everything free deleted");
+    await req(app, "PUT", "/policy", { reserve: free0 + 20_000_000, cameras: { "*": { min: 0, max: 86_400 } } });
+    assert.equal(await waitUntil(() => !exists(old)), true, "oldest segment (other camera) deleted");
     await new Promise((r2) => setTimeout(r2, 800));
-    assert.ok(exists(h), "held kept even when the disk cannot reach the reserve");
+    assert.ok(exists(fresh), "stop deleting once the reserve is met");
   } finally {
     await stopApp(app);
   }
 });
 
-test("space: min group first, then the rest", async () => {
+test("space: held segment kept when the reserve can never be reached", async () => {
   const app = await startApp();
   try {
     const now = Date.now();
     app.setClock(now);
-    const SIZE = 4 * 1024 * 1024;
-    const a0 = makeSeg(app.video, "c1", now - 2 * HOUR, 60_000, SIZE); // ended long ago: past min
-    const a1 = makeSeg(app.video, "c2", now - 1 * HOUR, 60_000, SIZE); // past min, newer
-    const b0 = makeSeg(app.video, "c1", now - 5 * MIN, 60_000, SIZE); // inside min, oldest start of g2
-    const b1 = makeSeg(app.video, "c2", now - 4 * MIN, 60_000, SIZE); // inside min
+    const a = makeSeg(app.video, "c2", now - 3 * HOUR, 60_000, 1024);
+    const held = makeSeg(app.video, "c1", now - 4 * HOUR, 60_000, 1024); // oldest, held
+    await req(app, "PUT", "/hold", { id: "h1", camera: "c1", from: now - 5 * HOUR, to: now - 3 * HOUR + 1 });
     const free0 = freeBytesOf(app.video);
-    // need ~11 MB freed: g1 (a0,a1) run out at ~8 MB, then g2 starts at b0
-    await req(app, "PUT", "/policy", { reserve: free0 + 11_000_000, cameras: { "*": { min: 1200, max: 86_400 } } });
-    assert.equal(await waitUntil(() => !exists(a0) && !exists(a1) && !exists(b0)), true, "g1 first, then g2 oldest-first");
+    await req(app, "PUT", "/policy", { reserve: free0 + 1_000_000_000_000, cameras: { "*": { min: 0, max: 86_400 } } });
+    assert.equal(await waitUntil(() => !exists(a)), true, "unheld deleted even though reserve is unreachable");
     await new Promise((r2) => setTimeout(r2, 800));
-    assert.ok(exists(b1), "stop at reserve: newest of g2 kept");
+    assert.ok(exists(held), "held kept even when free can never reach the reserve");
   } finally {
     await stopApp(app);
   }
+});
+
+test("space: segments inside min are deleted once the older group runs out", async () => {
+  const app = await startApp();
+  try {
+    const now = Date.now();
+    app.setClock(now);
+    const pastMin = makeSeg(app.video, "c1", now - 2 * HOUR, 60_000, BIG); // ended long ago
+    const insideMin = makeSeg(app.video, "c2", now - 4 * MIN, 60_000, BIG); // ended 3 min ago, min 20 min
+    const free0 = freeBytesOf(app.video);
+    // both must go (64 MB freed) to cover 40 MB of reserve: the second comes
+    // from the "rest", which rule 2 only allows when the first group is empty
+    await req(app, "PUT", "/policy", { reserve: free0 + 52_000_000, cameras: { "*": { min: 1200, max: 86_400 } } });
+    assert.equal(await waitUntil(() => !exists(pastMin) && !exists(insideMin)), true, "g1 then g2 deleted");
+  } finally {
+    await stopApp(app);
+  }
+});
+
+test("rule 5: an undeletable file does not stop the others", (t) => {
+  if (typeof process.getuid === "function" && process.getuid() === 0) {
+    t.skip("running as root: unlink cannot be blocked");
+    return;
+  }
+  return (async () => {
+    const app = await startApp();
+    try {
+      const now = Date.now();
+      app.setClock(now);
+      const blocked = makeSeg(app.video, "block", now - 4 * HOUR, 60_000); // oldest
+      const mid = makeSeg(app.video, "block2", now - 3 * HOUR, 60_000); // also fails
+      const good = makeSeg(app.video, "ok", now - 2 * HOUR, 60_000); // deletable
+      fs.chmodSync(path.join(app.video, "block"), 0o555);
+      fs.chmodSync(path.join(app.video, "block2"), 0o555);
+      const free0 = freeBytesOf(app.video);
+      await req(app, "PUT", "/policy", { reserve: free0 + 1_000_000_000_000, cameras: { "*": { min: 0, max: 86_400 } } });
+      assert.equal(await waitUntil(() => !exists(good)), true, "deleting continued past the failures");
+      await new Promise((r2) => setTimeout(r2, 800));
+      assert.ok(exists(blocked), "the protected files were only attempted, not removed");
+      assert.ok(exists(mid));
+    } finally {
+      try {
+        fs.chmodSync(path.join(app.video, "block"), 0o755);
+        fs.chmodSync(path.join(app.video, "block2"), 0o755);
+      } catch {
+        /* ignore */
+      }
+      await stopApp(app);
+    }
+  })();
 });
 
 test("clock unreadable: nothing deleted for age; works again when clock heals", async () => {

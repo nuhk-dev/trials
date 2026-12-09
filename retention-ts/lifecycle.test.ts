@@ -85,7 +85,7 @@ test("policy and holds survive a kill and keep protecting after restart", async 
     await req(app, "PUT", "/policy", { reserve: 0, cameras: { "*": { min: 0, max: 0 } } }); // age out everything
     const r = await req(app, "PUT", "/hold", { id: "keep", camera: "cam1", from: now - 10 * HOUR, to: now });
     assert.equal(r.code, 200);
-    const plain = makeSeg(app.video, "cam1", now - HOUR, 60_000);
+    const plain = makeSeg(app.video, "cam1", now - 12 * HOUR, 60_000); // outside the hold
     const held = makeSeg(app.video, "cam1", now - HOUR, 59_000);
     assert.equal(await waitUntil(() => !exists(plain)), true);
     assert.ok(exists(held));
@@ -102,7 +102,7 @@ test("policy and holds survive a kill and keep protecting after restart", async 
     assert.deepEqual(l.json.holds.map((h: any) => h.id), ["keep"]);
     const held = segPathOf(app2.video, 59_000);
     assert.ok(exists(held), "held segment survived the restart and still is protected");
-    const plain2 = makeSeg(app2.video, "cam1", Date.now() - HOUR, 60_000);
+    const plain2 = makeSeg(app2.video, "cam1", Date.now() - 12 * HOUR, 60_000); // outside the hold
     assert.equal(await waitUntil(() => !exists(plain2)), true, "deleting works again after restart");
     await new Promise((r) => setTimeout(r, 800));
     assert.ok(exists(held));
@@ -129,7 +129,9 @@ test("state disk unwritable: change is 507, nothing changes, works again later",
   return (async () => {
     const app = await startApp();
     try {
-      await bootPolicy(app);
+      // max 60 s: with the clock cap the "old" segment below ends up exactly
+      // 10 min old, which must still be past the max
+      assert.equal((await req(app, "PUT", "/policy", { reserve: 0, cameras: { "*": { min: 0, max: 60 } } })).code, 200);
       fs.chmodSync(app.stateDir, 0o555); // read+execute only: nothing can be created
       const now = Date.now();
       app.setClock(now);
@@ -137,7 +139,7 @@ test("state disk unwritable: change is 507, nothing changes, works again later",
       assert.deepEqual((await req(app, "GET", "/holds")).json.holds, []);
       assert.equal((await req(app, "PUT", "/policy", { reserve: 123, cameras: { "*": { min: 0, max: 1 } } })).code, 507);
       // deleting carries on even while changes fail
-      const old = makeSeg(app.video, "cam1", now - 3600_000, 60_000);
+      const old = makeSeg(app.video, "cam1", now - 2 * HOUR, 60_000); // past the loaded max=3600
       await req(app, "PUT", "/policy", { reserve: 0, cameras: { "*": { min: 0, max: 1 } } }); // still 507
       assert.equal(await waitUntil(() => !exists(old)), true, "deletion continues");
       fs.chmodSync(app.stateDir, 0o755); // space returns

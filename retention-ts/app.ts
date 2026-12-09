@@ -3,7 +3,8 @@
 // (node:http, node:fs incl. statfs, node:crypto) so no third-party code is
 // involved.
 import { createServer } from "node:http";
-import type { IncomingMessage, ServerResponse, AddressInfo } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
@@ -114,7 +115,8 @@ export function loadStateFromFile(): { ok: boolean; data: AppData } {
     const fresh = { ok: code === "ENOENT" || code === "ENOTDIR", data: { policy: null, holds: [] } };
     return fresh.ok ? fresh : { ok: false, data: fresh.data };
   }
-  const nl = raw.lastIndexOf("\n");
+  // the body is one line (JSON.stringify never emits raw newlines)
+  const nl = raw.indexOf("\n");
   if (nl <= 0) return { ok: false, data: { policy: null, holds: [] } };
   const body = raw.slice(0, nl);
   const sum = raw.slice(nl + 1).trim();
@@ -312,10 +314,17 @@ async function spacePass(clock: number | null): Promise<void> {
     const g2 = pool.filter((s) => !pastMin(s)).sort(byStart);
     if (g1.length === 0 && g2.length === 0) return;
     let deleted = 0;
+    let freed = 0;
     for (const s of g1.concat(g2)) {
       if (isHeld(s)) continue;
-      if (deleteSeg(s)) deleted++;
-      if (deleted > 0 && deleted % 8 === 0 && freeBytes() >= p.reserve) return;
+      if (deleteSeg(s)) {
+        deleted++;
+        freed += s.size;
+        // statfs free can lag an unlink by tens of ms (XFS delayed logging);
+        // counting this pass's freed bytes stops the pass at the reserve
+        // instead of deleting everything before the counter catches up.
+        if (freeBytes() + freed >= p.reserve) return;
+      }
     }
     if (freeBytes() >= p.reserve) return;
     if (deleted === 0) return; // nothing deletable left; stop instead of spinning
