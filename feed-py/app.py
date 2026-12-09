@@ -58,7 +58,14 @@ class Feed:
     # ---- connections -------------------------------------------------
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._db_path, timeout=10.0, isolation_level=None)
+        # The writer is used from request threads; it is serialised by
+        # self._write_lock, so sqlite's thread check is not needed.
+        conn = sqlite3.connect(
+            self._db_path,
+            timeout=10.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("PRAGMA cache_size=-400")
@@ -179,14 +186,14 @@ class Feed:
                         (key, n, reqhash),
                     )
                     self._commit_writer()
-                except (sqlite3.OperationalError, sqlite3.DatabaseError, OSError):
+                except (sqlite3.Error, OSError):
                     self._reset_writer()
                     raise DiskFullError()
             except DiskFullError:
                 raise
             except ConflictError:
                 raise
-            except sqlite3.OperationalError as exc:
+            except (sqlite3.Error, OSError) as exc:
                 self._reset_writer()
                 raise DiskFullError() from exc
             with self._cond:
