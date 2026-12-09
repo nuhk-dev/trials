@@ -1,0 +1,212 @@
+== dependencies: cargo fetch
+    Updating crates.io index
+     Locking 103 packages to highest compatible versions
+      Adding base64 v0.22.1 (available: v0.23.1)
+      Adding crypto-common v0.1.6 (available: v0.1.7)
+      Adding ed25519-dalek v2.2.0 (available: v3.0.0)
+      Adding p256 v0.13.2 (available: v0.14.0)
+      Adding rand_core v0.6.4 (available: v0.10.1)
+      Adding rsa v0.9.10 (available: v0.10.0)
+      Adding sha2 v0.10.9 (available: v0.11.3)
+      Adding signature v2.2.0 (available: v3.0.0)
+== your tests: cargo build --release --offline && cargo test --offline
+   Compiling app v0.1.0 (/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/src)
+error[E0599]: no method named `frame` found for struct `hyper::body::Incoming` in the current scope
+  --> src/main.rs:80:27
+   |
+80 |     while let Some(f) = b.frame().await {
+   |                           ^^^^^
+   |
+  ::: /home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/cache/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/http-body-util-0.1.5/src/lib.rs:41:8
+   |
+41 |     fn frame(&mut self) -> combinators::Frame<'_, Self>
+   |        ----- the method is available for `hyper::body::Incoming` here
+   |
+   = help: items from traits can only be used if the trait is in scope
+help: there is a method `map_frame` with a similar name, but with different arguments
+  --> /home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/cache/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/http-body-util-0.1.5/src/lib.rs:49:5
+   |
+49 | /     fn map_frame<F, B>(self, f: F) -> MapFrame<Self, F>
+50 | |     where
+51 | |         Self: Sized,
+52 | |         F: FnMut(http_body::Frame<Self::Data>) -> http_body::Frame<B>,
+53 | |         B: bytes::Buf,
+   | |______________________^
+help: trait `BodyExt` which provides `frame` is implemented but not in scope; perhaps you want to import it
+   |
+11 + use http_body_util::BodyExt;
+   |
+
+error[E0599]: no method named `frame` found for struct `hyper::body::Incoming` in the current scope
+   --> src/main.rs:148:74
+    |
+148 |         let f = match tokio::time::timeout(Duration::from_secs(30), body.frame()).await {
+    |                                                                          ^^^^^
+    |
+   ::: /home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/cache/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/http-body-util-0.1.5/src/lib.rs:41:8
+    |
+ 41 |     fn frame(&mut self) -> combinators::Frame<'_, Self>
+    |        ----- the method is available for `hyper::body::Incoming` here
+    |
+    = help: items from traits can only be used if the trait is in scope
+help: there is a method `map_frame` with a similar name, but with different arguments
+   --> /home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/cache/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/http-body-util-0.1.5/src/lib.rs:49:5
+    |
+ 49 | /     fn map_frame<F, B>(self, f: F) -> MapFrame<Self, F>
+ 50 | |     where
+ 51 | |         Self: Sized,
+ 52 | |         F: FnMut(http_body::Frame<Self::Data>) -> http_body::Frame<B>,
+ 53 | |         B: bytes::Buf,
+    | |______________________^
+help: trait `BodyExt` which provides `frame` is implemented but not in scope; perhaps you want to import it
+    |
+ 11 + use http_body_util::BodyExt;
+    |
+
+warning: method call on a diverging inference variable
+   --> src/main.rs:153:17
+    |
+153 |         match f.into_data() {
+    |                 ^^^^^^^^^
+    |
+    = help: consider providing a type annotation
+    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
+    = note: for more information, see issue #156047 <https://github.com/rust-lang/rust/issues/156047>
+    = note: `#[warn(method_call_on_diverging_infer_var)]` (part of `#[warn(future_incompatible)]`) on by default
+
+error[E0599]: no method named `into_data` found for type `!` in the current scope
+   --> src/main.rs:153:17
+    |
+153 |         match f.into_data() {
+    |                 ^^^^^^^^^ method not found in `!`
+
+error[E0599]: no method named `frame` found for struct `hyper::body::Incoming` in the current scope
+   --> src/main.rs:167:38
+    |
+167 |         while let Some(Ok(_)) = body.frame().await {}
+    |                                      ^^^^^
+    |
+   ::: /home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/cache/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/http-body-util-0.1.5/src/lib.rs:41:8
+    |
+ 41 |     fn frame(&mut self) -> combinators::Frame<'_, Self>
+    |        ----- the method is available for `hyper::body::Incoming` here
+    |
+    = help: items from traits can only be used if the trait is in scope
+help: there is a method `map_frame` with a similar name, but with different arguments
+   --> /home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/cache/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/http-body-util-0.1.5/src/lib.rs:49:5
+    |
+ 49 | /     fn map_frame<F, B>(self, f: F) -> MapFrame<Self, F>
+ 50 | |     where
+ 51 | |         Self: Sized,
+ 52 | |         F: FnMut(http_body::Frame<Self::Data>) -> http_body::Frame<B>,
+ 53 | |         B: bytes::Buf,
+    | |______________________^
+help: trait `BodyExt` which provides `frame` is implemented but not in scope; perhaps you want to import it
+    |
+ 11 + use http_body_util::BodyExt;
+    |
+
+For more information about this error, try `rustc --explain E0599`.
+warning: `app` (bin "app") generated 1 warning
+error: could not compile `app` (bin "app") due to 4 previous errors; 2 warnings emitted
+== the build the scorer uses: cargo build --release --offline
+   Compiling app v0.1.0 (/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/src)
+error[E0599]: no method named `frame` found for struct `hyper::body::Incoming` in the current scope
+  --> src/main.rs:80:27
+   |
+80 |     while let Some(f) = b.frame().await {
+   |                           ^^^^^
+   |
+  ::: /home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/cache/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/http-body-util-0.1.5/src/lib.rs:41:8
+   |
+41 |     fn frame(&mut self) -> combinators::Frame<'_, Self>
+   |        ----- the method is available for `hyper::body::Incoming` here
+   |
+   = help: items from traits can only be used if the trait is in scope
+help: there is a method `map_frame` with a similar name, but with different arguments
+  --> /home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/cache/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/http-body-util-0.1.5/src/lib.rs:49:5
+   |
+49 | /     fn map_frame<F, B>(self, f: F) -> MapFrame<Self, F>
+50 | |     where
+51 | |         Self: Sized,
+52 | |         F: FnMut(http_body::Frame<Self::Data>) -> http_body::Frame<B>,
+53 | |         B: bytes::Buf,
+   | |______________________^
+help: trait `BodyExt` which provides `frame` is implemented but not in scope; perhaps you want to import it
+   |
+11 + use http_body_util::BodyExt;
+   |
+
+error[E0599]: no method named `frame` found for struct `hyper::body::Incoming` in the current scope
+   --> src/main.rs:148:74
+    |
+148 |         let f = match tokio::time::timeout(Duration::from_secs(30), body.frame()).await {
+    |                                                                          ^^^^^
+    |
+   ::: /home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/cache/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/http-body-util-0.1.5/src/lib.rs:41:8
+    |
+ 41 |     fn frame(&mut self) -> combinators::Frame<'_, Self>
+    |        ----- the method is available for `hyper::body::Incoming` here
+    |
+    = help: items from traits can only be used if the trait is in scope
+help: there is a method `map_frame` with a similar name, but with different arguments
+   --> /home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/cache/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/http-body-util-0.1.5/src/lib.rs:49:5
+    |
+ 49 | /     fn map_frame<F, B>(self, f: F) -> MapFrame<Self, F>
+ 50 | |     where
+ 51 | |         Self: Sized,
+ 52 | |         F: FnMut(http_body::Frame<Self::Data>) -> http_body::Frame<B>,
+ 53 | |         B: bytes::Buf,
+    | |______________________^
+help: trait `BodyExt` which provides `frame` is implemented but not in scope; perhaps you want to import it
+    |
+ 11 + use http_body_util::BodyExt;
+    |
+
+warning: method call on a diverging inference variable
+   --> src/main.rs:153:17
+    |
+153 |         match f.into_data() {
+    |                 ^^^^^^^^^
+    |
+    = help: consider providing a type annotation
+    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
+    = note: for more information, see issue #156047 <https://github.com/rust-lang/rust/issues/156047>
+    = note: `#[warn(method_call_on_diverging_infer_var)]` (part of `#[warn(future_incompatible)]`) on by default
+
+error[E0599]: no method named `into_data` found for type `!` in the current scope
+   --> src/main.rs:153:17
+    |
+153 |         match f.into_data() {
+    |                 ^^^^^^^^^ method not found in `!`
+
+error[E0599]: no method named `frame` found for struct `hyper::body::Incoming` in the current scope
+   --> src/main.rs:167:38
+    |
+167 |         while let Some(Ok(_)) = body.frame().await {}
+    |                                      ^^^^^
+    |
+   ::: /home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/cache/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/http-body-util-0.1.5/src/lib.rs:41:8
+    |
+ 41 |     fn frame(&mut self) -> combinators::Frame<'_, Self>
+    |        ----- the method is available for `hyper::body::Incoming` here
+    |
+    = help: items from traits can only be used if the trait is in scope
+help: there is a method `map_frame` with a similar name, but with different arguments
+   --> /home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/cache/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/http-body-util-0.1.5/src/lib.rs:49:5
+    |
+ 49 | /     fn map_frame<F, B>(self, f: F) -> MapFrame<Self, F>
+ 50 | |     where
+ 51 | |         Self: Sized,
+ 52 | |         F: FnMut(http_body::Frame<Self::Data>) -> http_body::Frame<B>,
+ 53 | |         B: bytes::Buf,
+    | |______________________^
+help: trait `BodyExt` which provides `frame` is implemented but not in scope; perhaps you want to import it
+    |
+ 11 + use http_body_util::BodyExt;
+    |
+
+For more information about this error, try `rustc --explain E0599`.
+warning: `app` (bin "app") generated 1 warning
+error: could not compile `app` (bin "app") due to 4 previous errors; 2 warnings emitted
+== exit 1

@@ -1,0 +1,52 @@
+== dependencies: cargo fetch
+    Updating crates.io index
+     Locking 103 packages to highest compatible versions
+      Adding base64 v0.22.1 (available: v0.23.1)
+      Adding crypto-common v0.1.6 (available: v0.1.7)
+      Adding ed25519-dalek v2.2.0 (available: v3.0.0)
+      Adding p256 v0.13.2 (available: v0.14.0)
+      Adding rand_core v0.6.4 (available: v0.10.1)
+      Adding rsa v0.9.10 (available: v0.10.0)
+      Adding sha2 v0.10.9 (available: v0.11.3)
+      Adding signature v2.2.0 (available: v3.0.0)
+== your tests: cargo build --release --offline && cargo test --offline
+   Compiling app v0.1.0 (/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/src)
+error[E0716]: temporary value dropped while borrowed
+   --> src/main.rs:330:24
+    |
+330 |             let conn = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+    |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ creates a temporary value which is freed while still in use
+331 |                 .serve_connection(TokioIo::new(sock), svc);
+    |                                                           - temporary value is freed at the end of this statement
+332 |             let _ = conn.await;
+    |                     ---- borrow later used here
+    |
+help: consider using a `let` binding to create a longer lived value
+    |
+330 ~             let binding = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+331 ~             let conn = binding
+    |
+
+For more information about this error, try `rustc --explain E0716`.
+error: could not compile `app` (bin "app") due to 1 previous error
+== the build the scorer uses: cargo build --release --offline
+   Compiling app v0.1.0 (/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/src)
+error[E0716]: temporary value dropped while borrowed
+   --> src/main.rs:330:24
+    |
+330 |             let conn = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+    |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ creates a temporary value which is freed while still in use
+331 |                 .serve_connection(TokioIo::new(sock), svc);
+    |                                                           - temporary value is freed at the end of this statement
+332 |             let _ = conn.await;
+    |                     ---- borrow later used here
+    |
+help: consider using a `let` binding to create a longer lived value
+    |
+330 ~             let binding = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+331 ~             let conn = binding
+    |
+
+For more information about this error, try `rustc --explain E0716`.
+error: could not compile `app` (bin "app") due to 1 previous error
+== exit 1

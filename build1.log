@@ -1,0 +1,251 @@
+== dependencies: cargo fetch
+    Updating crates.io index
+     Locking 66 packages to highest compatible versions
+      Adding base64 v0.22.1 (available: v0.23.1)
+ Downloading crates ...
+  Downloaded windows-link v0.2.1
+  Downloaded tokio-macros v2.7.2
+  Downloaded equivalent v1.0.3
+  Downloaded http-body v1.1.0
+  Downloaded want v0.3.2
+  Downloaded httpdate v1.0.3
+  Downloaded futures-core v0.3.34
+  Downloaded cfg-if v1.0.5
+  Downloaded windows-targets v0.52.6
+  Downloaded try-lock v0.2.5
+  Downloaded fnv v1.0.7
+  Downloaded tower-service v0.3.3
+  Downloaded untrusted v0.9.0
+  Downloaded futures-sink v0.3.34
+  Downloaded itoa v1.0.19
+  Downloaded futures-task v0.3.34
+  Downloaded http-body-util v0.1.5
+  Downloaded shlex v2.0.1
+  Downloaded slab v0.4.12
+  Downloaded quote v1.0.47
+  Downloaded wasi v0.11.1+wasi-snapshot-preview1
+  Downloaded atomic-waker v1.1.2
+  Downloaded zmij v1.0.23
+  Downloaded getrandom v0.2.17
+  Downloaded find-msvc-tools v0.1.17
+  Downloaded pin-project-lite v0.2.19
+  Downloaded httparse v1.10.1
+  Downloaded futures-channel v0.3.34
+  Downloaded once_cell v1.21.4
+  Downloaded smallvec v1.16.6
+  Downloaded serde_core v1.0.230
+  Downloaded serde_derive v1.0.230
+  Downloaded socket2 v0.6.5
+  Downloaded proc-macro2 v1.0.107
+  Downloaded unicode-ident v1.0.27
+  Downloaded bytes v1.12.2
+  Downloaded base64 v0.22.1
+  Downloaded tracing-core v0.1.36
+  Downloaded serde v1.0.230
+  Downloaded memchr v2.8.4
+  Downloaded indexmap v2.14.2
+  Downloaded mio v1.2.5
+  Downloaded http v1.6.0
+  Downloaded hyper-util v0.1.21
+  Downloaded tokio-util v0.7.20
+  Downloaded serde_json v1.0.157
+  Downloaded hyper v1.13.1
+  Downloaded cc v1.13.0
+  Downloaded hashbrown v0.17.2
+  Downloaded futures-util v0.3.34
+  Downloaded h2 v0.4.21
+  Downloaded syn v3.0.10
+  Downloaded windows_x86_64_gnullvm v0.52.6
+  Downloaded windows_aarch64_gnullvm v0.52.6
+  Downloaded tracing v0.1.44
+  Downloaded windows_i686_gnullvm v0.52.6
+  Downloaded tokio v1.54.1
+  Downloaded windows_x86_64_msvc v0.52.6
+  Downloaded windows_aarch64_msvc v0.52.6
+  Downloaded windows_x86_64_gnu v0.52.6
+  Downloaded windows_i686_msvc v0.52.6
+  Downloaded libc v0.2.191
+  Downloaded windows_i686_gnu v0.52.6
+  Downloaded ring v0.17.14
+  Downloaded windows-sys v0.61.2
+  Downloaded windows-sys v0.52.0
+== your tests: cargo build --release --offline && cargo test --offline
+   Compiling libc v0.2.191
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling bytes v1.12.2
+   Compiling pin-project-lite v0.2.19
+   Compiling futures-core v0.3.34
+   Compiling itoa v1.0.19
+   Compiling http v1.6.0
+   Compiling once_cell v1.21.4
+   Compiling tracing-core v0.1.36
+   Compiling shlex v2.0.1
+   Compiling futures-sink v0.3.34
+   Compiling find-msvc-tools v0.1.17
+   Compiling httparse v1.10.1
+   Compiling equivalent v1.0.3
+   Compiling hashbrown v0.17.2
+   Compiling cc v1.13.0
+   Compiling indexmap v2.14.2
+   Compiling syn v3.0.10
+   Compiling mio v1.2.5
+   Compiling socket2 v0.6.5
+   Compiling tracing v0.1.44
+   Compiling http-body v1.1.0
+   Compiling zmij v1.0.23
+   Compiling slab v0.4.12
+   Compiling serde_core v1.0.230
+   Compiling try-lock v0.2.5
+   Compiling fnv v1.0.7
+   Compiling atomic-waker v1.1.2
+   Compiling want v0.3.2
+   Compiling ring v0.17.14
+   Compiling futures-channel v0.3.34
+   Compiling smallvec v1.16.6
+   Compiling serde_json v1.0.157
+   Compiling httpdate v1.0.3
+   Compiling cfg-if v1.0.5
+   Compiling futures-task v0.3.34
+   Compiling getrandom v0.2.17
+   Compiling futures-util v0.3.34
+warning: ring@0.17.14: error: unable to parse target query 'x86_64-unknown-linux-gnu': UnknownOperatingSystem
+error: failed to run custom build command for `ring v0.17.14`
+
+Caused by:
+  process didn't exit successfully: `/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/target/release/build/ring/1dfe922c5f4bb1e0/out/build_script_build` (exit status: 1)
+  --- stdout
+  cargo:rerun-if-env-changed=CARGO_MANIFEST_DIR
+  cargo:rerun-if-env-changed=CARGO_PKG_NAME
+  cargo:rerun-if-env-changed=CARGO_PKG_VERSION_MAJOR
+  cargo:rerun-if-env-changed=CARGO_PKG_VERSION_MINOR
+  cargo:rerun-if-env-changed=CARGO_PKG_VERSION_PATCH
+  cargo:rerun-if-env-changed=CARGO_PKG_VERSION_PRE
+  cargo:rerun-if-env-changed=CARGO_MANIFEST_LINKS
+  cargo:rerun-if-env-changed=RING_PREGENERATE_ASM
+  cargo:rerun-if-env-changed=OUT_DIR
+  cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH
+  cargo:rerun-if-env-changed=CARGO_CFG_TARGET_OS
+  cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ENV
+  cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ENDIAN
+  cargo:rerun-if-env-changed=CC_x86_64-unknown-linux-gnu
+  CC_x86_64-unknown-linux-gnu = None
+  cargo:rerun-if-env-changed=CC_x86_64_unknown_linux_gnu
+  CC_x86_64_unknown_linux_gnu = None
+  cargo:rerun-if-env-changed=HOST_CC
+  HOST_CC = None
+  cargo:rerun-if-env-changed=CC
+  CC = Some(/home/coder/nuhk-dev/tools/toolchains/bin/zigcc)
+  cargo:rerun-if-env-changed=CC_ENABLE_DEBUG_OUTPUT
+  cargo:rerun-if-env-changed=CPATH
+  cargo:rerun-if-env-changed=C_INCLUDE_PATH
+  cargo:rerun-if-env-changed=CPLUS_INCLUDE_PATH
+  cargo:rerun-if-env-changed=OBJC_INCLUDE_PATH
+  cargo:rerun-if-env-changed=OBJCPLUS_INCLUDE_PATH
+  cargo:rerun-if-env-changed=COMPILER_PATH
+  cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH
+  cargo:rerun-if-env-changed=CCC_OVERRIDE_OPTIONS
+  cargo:rerun-if-env-changed=CLANG_NO_DEFAULT_CONFIG
+  cargo:rerun-if-env-changed=ZIG_LIB_DIR
+  cargo:rerun-if-env-changed=ZIG_LIBC
+  cargo:rerun-if-env-changed=CRATE_CC_NO_DEFAULTS
+  CRATE_CC_NO_DEFAULTS = None
+  cargo:rerun-if-env-changed=CPPFLAGS
+  CPPFLAGS = None
+  cargo:rerun-if-env-changed=HOST_CPPFLAGS
+  HOST_CPPFLAGS = None
+  cargo:rerun-if-env-changed=CPPFLAGS_x86_64_unknown_linux_gnu
+  CPPFLAGS_x86_64_unknown_linux_gnu = None
+  cargo:rerun-if-env-changed=CPPFLAGS_x86_64-unknown-linux-gnu
+  CPPFLAGS_x86_64-unknown-linux-gnu = None
+  cargo:rerun-if-env-changed=CFLAGS
+  CFLAGS = None
+  cargo:rerun-if-env-changed=HOST_CFLAGS
+  HOST_CFLAGS = None
+  cargo:rerun-if-env-changed=CFLAGS_x86_64_unknown_linux_gnu
+  CFLAGS_x86_64_unknown_linux_gnu = None
+  cargo:rerun-if-env-changed=CFLAGS_x86_64-unknown-linux-gnu
+  CFLAGS_x86_64-unknown-linux-gnu = None
+  cargo:warning=error: unable to parse target query 'x86_64-unknown-linux-gnu': UnknownOperatingSystem
+
+  --- stderr
+
+
+  error occurred in cc-rs: command did not execute successfully (status code exit status: 1): "/home/coder/nuhk-dev/tools/toolchains/bin/zigcc" "-O3" "-ffunction-sections" "-fdata-sections" "-fPIC" "-m64" "--target=x86_64-unknown-linux-gnu" "-I" "/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/cache/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ring-0.17.14/include" "-I" "/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/cache/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ring-0.17.14/pregenerated" "-Wall" "-Wextra" "-fvisibility=hidden" "-std=c1x" "-Wall" "-Wbad-function-cast" "-Wcast-align" "-Wcast-qual" "-Wconversion" "-Wmissing-field-initializers" "-Wmissing-include-dirs" "-Wnested-externs" "-Wredundant-decls" "-Wshadow" "-Wsign-compare" "-Wsign-conversion" "-Wstrict-prototypes" "-Wundef" "-Wuninitialized" "-g3" "-DNDEBUG" "-o" "/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/target/release/build/ring/7f1ebfa63acb3f46/out/b9fed4bd5e786284-curve25519.o" "-c" "/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/cache/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ring-0.17.14/crypto/curve25519/curve25519.c"
+
+
+warning: build failed, waiting for other jobs to finish...
+== the build the scorer uses: cargo build --release --offline
+   Compiling tokio-macros v2.7.2
+   Compiling ring v0.17.14
+   Compiling serde_core v1.0.230
+   Compiling untrusted v0.9.0
+   Compiling tower-service v0.3.3
+warning: ring@0.17.14: error: unable to parse target query 'x86_64-unknown-linux-gnu': UnknownOperatingSystem
+error: failed to run custom build command for `ring v0.17.14`
+
+Caused by:
+  process didn't exit successfully: `/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/target/release/build/ring/1dfe922c5f4bb1e0/out/build_script_build` (exit status: 1)
+  --- stdout
+  cargo:rerun-if-env-changed=CARGO_MANIFEST_DIR
+  cargo:rerun-if-env-changed=CARGO_PKG_NAME
+  cargo:rerun-if-env-changed=CARGO_PKG_VERSION_MAJOR
+  cargo:rerun-if-env-changed=CARGO_PKG_VERSION_MINOR
+  cargo:rerun-if-env-changed=CARGO_PKG_VERSION_PATCH
+  cargo:rerun-if-env-changed=CARGO_PKG_VERSION_PRE
+  cargo:rerun-if-env-changed=CARGO_MANIFEST_LINKS
+  cargo:rerun-if-env-changed=RING_PREGENERATE_ASM
+  cargo:rerun-if-env-changed=OUT_DIR
+  cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH
+  cargo:rerun-if-env-changed=CARGO_CFG_TARGET_OS
+  cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ENV
+  cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ENDIAN
+  cargo:rerun-if-env-changed=CC_x86_64-unknown-linux-gnu
+  CC_x86_64-unknown-linux-gnu = None
+  cargo:rerun-if-env-changed=CC_x86_64_unknown_linux_gnu
+  CC_x86_64_unknown_linux_gnu = None
+  cargo:rerun-if-env-changed=HOST_CC
+  HOST_CC = None
+  cargo:rerun-if-env-changed=CC
+  CC = Some(/home/coder/nuhk-dev/tools/toolchains/bin/zigcc)
+  cargo:rerun-if-env-changed=CC_ENABLE_DEBUG_OUTPUT
+  cargo:rerun-if-env-changed=CPATH
+  cargo:rerun-if-env-changed=C_INCLUDE_PATH
+  cargo:rerun-if-env-changed=CPLUS_INCLUDE_PATH
+  cargo:rerun-if-env-changed=OBJC_INCLUDE_PATH
+  cargo:rerun-if-env-changed=OBJCPLUS_INCLUDE_PATH
+  cargo:rerun-if-env-changed=COMPILER_PATH
+  cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH
+  cargo:rerun-if-env-changed=CCC_OVERRIDE_OPTIONS
+  cargo:rerun-if-env-changed=CLANG_NO_DEFAULT_CONFIG
+  cargo:rerun-if-env-changed=ZIG_LIB_DIR
+  cargo:rerun-if-env-changed=ZIG_LIBC
+  cargo:rerun-if-env-changed=CRATE_CC_NO_DEFAULTS
+  CRATE_CC_NO_DEFAULTS = None
+  cargo:rerun-if-env-changed=CPPFLAGS
+  CPPFLAGS = None
+  cargo:rerun-if-env-changed=HOST_CPPFLAGS
+  HOST_CPPFLAGS = None
+  cargo:rerun-if-env-changed=CPPFLAGS_x86_64_unknown_linux_gnu
+  CPPFLAGS_x86_64_unknown_linux_gnu = None
+  cargo:rerun-if-env-changed=CPPFLAGS_x86_64-unknown-linux-gnu
+  CPPFLAGS_x86_64-unknown-linux-gnu = None
+  cargo:rerun-if-env-changed=CFLAGS
+  CFLAGS = None
+  cargo:rerun-if-env-changed=HOST_CFLAGS
+  HOST_CFLAGS = None
+  cargo:rerun-if-env-changed=CFLAGS_x86_64_unknown_linux_gnu
+  CFLAGS_x86_64_unknown_linux_gnu = None
+  cargo:rerun-if-env-changed=CFLAGS_x86_64-unknown-linux-gnu
+  CFLAGS_x86_64-unknown-linux-gnu = None
+  cargo:warning=error: unable to parse target query 'x86_64-unknown-linux-gnu': UnknownOperatingSystem
+
+  --- stderr
+
+
+  error occurred in cc-rs: command did not execute successfully (status code exit status: 1): "/home/coder/nuhk-dev/tools/toolchains/bin/zigcc" "-O3" "-ffunction-sections" "-fdata-sections" "-fPIC" "-m64" "--target=x86_64-unknown-linux-gnu" "-I" "/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/cache/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ring-0.17.14/include" "-I" "/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/cache/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ring-0.17.14/pregenerated" "-Wall" "-Wextra" "-fvisibility=hidden" "-std=c1x" "-Wall" "-Wbad-function-cast" "-Wcast-align" "-Wcast-qual" "-Wconversion" "-Wmissing-field-initializers" "-Wmissing-include-dirs" "-Wnested-externs" "-Wredundant-decls" "-Wshadow" "-Wsign-compare" "-Wsign-conversion" "-Wstrict-prototypes" "-Wundef" "-Wuninitialized" "-g3" "-DNDEBUG" "-o" "/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/target/release/build/ring/7f1ebfa63acb3f46/out/b9fed4bd5e786284-curve25519.o" "-c" "/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/cache/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ring-0.17.14/crypto/curve25519/curve25519.c"
+
+
+warning: build failed, waiting for other jobs to finish...
+== exit 1

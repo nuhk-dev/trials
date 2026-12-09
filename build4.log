@@ -1,0 +1,174 @@
+== dependencies: cargo fetch
+    Updating crates.io index
+     Locking 103 packages to highest compatible versions
+      Adding base64 v0.22.1 (available: v0.23.1)
+      Adding crypto-common v0.1.6 (available: v0.1.7)
+      Adding ed25519-dalek v2.2.0 (available: v3.0.0)
+      Adding p256 v0.13.2 (available: v0.14.0)
+      Adding rand_core v0.6.4 (available: v0.10.1)
+      Adding rsa v0.9.10 (available: v0.10.0)
+      Adding sha2 v0.10.9 (available: v0.11.3)
+      Adding signature v2.2.0 (available: v3.0.0)
+== your tests: cargo build --release --offline && cargo test --offline
+   Compiling app v0.1.0 (/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/src)
+error[E0599]: the method `map_err` exists for enum `Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>`, but its trait bounds were not satisfied
+  --> src/main.rs:80:41
+   |
+80 |     while let Some(f) = b.frame().await.map_err(|_| ())? {
+   |                                         ^^^^^^^
+   |
+   = note: the following trait bounds were not satisfied:
+           `Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>: Body`
+           which is required by `Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>: BodyExt`
+           `&Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>: Body`
+           which is required by `&Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>: BodyExt`
+           `&mut Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>: Body`
+           which is required by `&mut Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>: BodyExt`
+note: the method `map_err` exists on the type `Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>`
+  --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/result.rs:961:4
+help: consider using `Option::expect` to unwrap the `Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>` value, panicking if the value is an `Option::None`
+   |
+80 |     while let Some(f) = b.frame().await.expect("REASON").map_err(|_| ())? {
+   |                                        +++++++++++++++++
+
+error[E0308]: mismatched types
+   --> src/main.rs:149:16
+    |
+148 |         let f = match tokio::time::timeout(Duration::from_secs(30), body.frame()).await {
+    |                       ----------------------------------------------------------------- this expression has type `Result<Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>, Elapsed>`
+149 |             Ok(Ok(Some(f))) => f,
+    |                ^^^^^^^^^^^ expected `Option<Result<Frame<Bytes>, Error>>`, found `Result<_, _>`
+    |
+    = note: expected enum `Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>`
+               found enum `Result<_, _>`
+
+error[E0308]: mismatched types
+   --> src/main.rs:150:16
+    |
+148 |         let f = match tokio::time::timeout(Duration::from_secs(30), body.frame()).await {
+    |                       ----------------------------------------------------------------- this expression has type `Result<Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>, Elapsed>`
+149 |             Ok(Ok(Some(f))) => f,
+150 |             Ok(Ok(None)) => return Ok(buf),
+    |                ^^^^^^^^ expected `Option<Result<Frame<Bytes>, Error>>`, found `Result<_, _>`
+    |
+    = note: expected enum `Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>`
+               found enum `Result<_, _>`
+
+warning: method call on a diverging inference variable
+   --> src/main.rs:153:17
+    |
+153 |         match f.into_data() {
+    |                 ^^^^^^^^^
+    |
+    = help: consider providing a type annotation
+    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
+    = note: for more information, see issue #156047 <https://github.com/rust-lang/rust/issues/156047>
+    = note: `#[warn(method_call_on_diverging_infer_var)]` (part of `#[warn(future_incompatible)]`) on by default
+
+error[E0599]: no method named `into_data` found for type `!` in the current scope
+   --> src/main.rs:153:17
+    |
+153 |         match f.into_data() {
+    |                 ^^^^^^^^^ method not found in `!`
+
+error[E0308]: mismatched types
+   --> src/main.rs:167:19
+    |
+167 |         while let Ok(Ok(Some(_))) = body.frame().await {}
+    |                   ^^^^^^^^^^^^^^^   ------------------ this expression has type `Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>`
+    |                   |
+    |                   expected `Option<Result<Frame<Bytes>, Error>>`, found `Result<_, _>`
+    |
+    = note: expected enum `Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>`
+               found enum `Result<_, _>`
+help: try wrapping the pattern in `Some`
+    |
+167 |         while let Some(Ok(Ok(Some(_)))) = body.frame().await {}
+    |                   +++++               +
+
+Some errors have detailed explanations: E0308, E0599.
+For more information about an error, try `rustc --explain E0308`.
+warning: `app` (bin "app") generated 1 warning
+error: could not compile `app` (bin "app") due to 5 previous errors; 2 warnings emitted
+== the build the scorer uses: cargo build --release --offline
+   Compiling app v0.1.0 (/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/src)
+error[E0599]: the method `map_err` exists for enum `Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>`, but its trait bounds were not satisfied
+  --> src/main.rs:80:41
+   |
+80 |     while let Some(f) = b.frame().await.map_err(|_| ())? {
+   |                                         ^^^^^^^
+   |
+   = note: the following trait bounds were not satisfied:
+           `Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>: Body`
+           which is required by `Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>: BodyExt`
+           `&Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>: Body`
+           which is required by `&Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>: BodyExt`
+           `&mut Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>: Body`
+           which is required by `&mut Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>: BodyExt`
+note: the method `map_err` exists on the type `Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>`
+  --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/result.rs:961:4
+help: consider using `Option::expect` to unwrap the `Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>` value, panicking if the value is an `Option::None`
+   |
+80 |     while let Some(f) = b.frame().await.expect("REASON").map_err(|_| ())? {
+   |                                        +++++++++++++++++
+
+error[E0308]: mismatched types
+   --> src/main.rs:149:16
+    |
+148 |         let f = match tokio::time::timeout(Duration::from_secs(30), body.frame()).await {
+    |                       ----------------------------------------------------------------- this expression has type `Result<Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>, Elapsed>`
+149 |             Ok(Ok(Some(f))) => f,
+    |                ^^^^^^^^^^^ expected `Option<Result<Frame<Bytes>, Error>>`, found `Result<_, _>`
+    |
+    = note: expected enum `Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>`
+               found enum `Result<_, _>`
+
+error[E0308]: mismatched types
+   --> src/main.rs:150:16
+    |
+148 |         let f = match tokio::time::timeout(Duration::from_secs(30), body.frame()).await {
+    |                       ----------------------------------------------------------------- this expression has type `Result<Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>, Elapsed>`
+149 |             Ok(Ok(Some(f))) => f,
+150 |             Ok(Ok(None)) => return Ok(buf),
+    |                ^^^^^^^^ expected `Option<Result<Frame<Bytes>, Error>>`, found `Result<_, _>`
+    |
+    = note: expected enum `Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>`
+               found enum `Result<_, _>`
+
+warning: method call on a diverging inference variable
+   --> src/main.rs:153:17
+    |
+153 |         match f.into_data() {
+    |                 ^^^^^^^^^
+    |
+    = help: consider providing a type annotation
+    = warning: this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!
+    = note: for more information, see issue #156047 <https://github.com/rust-lang/rust/issues/156047>
+    = note: `#[warn(method_call_on_diverging_infer_var)]` (part of `#[warn(future_incompatible)]`) on by default
+
+error[E0599]: no method named `into_data` found for type `!` in the current scope
+   --> src/main.rs:153:17
+    |
+153 |         match f.into_data() {
+    |                 ^^^^^^^^^ method not found in `!`
+
+error[E0308]: mismatched types
+   --> src/main.rs:167:19
+    |
+167 |         while let Ok(Ok(Some(_))) = body.frame().await {}
+    |                   ^^^^^^^^^^^^^^^   ------------------ this expression has type `Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>`
+    |                   |
+    |                   expected `Option<Result<Frame<Bytes>, Error>>`, found `Result<_, _>`
+    |
+    = note: expected enum `Option<Result<hyper::body::Frame<bytes::Bytes>, hyper::Error>>`
+               found enum `Result<_, _>`
+help: try wrapping the pattern in `Some`
+    |
+167 |         while let Some(Ok(Ok(Some(_)))) = body.frame().await {}
+    |                   +++++               +
+
+Some errors have detailed explanations: E0308, E0599.
+For more information about an error, try `rustc --explain E0308`.
+warning: `app` (bin "app") generated 1 warning
+error: could not compile `app` (bin "app") due to 5 previous errors; 2 warnings emitted
+== exit 1

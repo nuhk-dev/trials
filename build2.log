@@ -1,0 +1,200 @@
+== dependencies: cargo fetch
+    Updating crates.io index
+     Locking 103 packages to highest compatible versions
+      Adding base64 v0.22.1 (available: v0.23.1)
+      Adding crypto-common v0.1.6 (available: v0.1.7)
+      Adding ed25519-dalek v2.2.0 (available: v3.0.0)
+      Adding p256 v0.13.2 (available: v0.14.0)
+      Adding rand_core v0.6.4 (available: v0.10.1)
+      Adding rsa v0.9.10 (available: v0.10.0)
+      Adding sha2 v0.10.9 (available: v0.11.3)
+      Adding signature v2.2.0 (available: v3.0.0)
+ Downloading crates ...
+  Downloaded subtle v2.6.1
+  Downloaded signature v2.2.0
+  Downloaded version_check v0.9.5
+  Downloaded crypto-common v0.1.6
+  Downloaded rand_core v0.6.4
+  Downloaded rand_chacha v0.3.1
+  Downloaded base16ct v0.2.0
+  Downloaded num-iter v0.1.46
+  Downloaded rfc6979 v0.4.0
+  Downloaded block-buffer v0.10.4
+  Downloaded lazy_static v1.5.1
+  Downloaded cpufeatures v0.2.17
+  Downloaded generic-array v0.14.9
+  Downloaded zeroize v1.9.2
+  Downloaded spki v0.7.3
+  Downloaded pem-rfc7468 v0.7.0
+  Downloaded ppv-lite86 v0.2.21
+  Downloaded ecdsa v0.16.9
+  Downloaded num-integer v0.1.47
+  Downloaded sec1 v0.7.3
+  Downloaded group v0.13.0
+  Downloaded sha2 v0.10.9
+  Downloaded autocfg v1.5.1
+  Downloaded primeorder v0.13.6
+  Downloaded ff v0.13.1
+  Downloaded digest v0.10.7
+  Downloaded hmac v0.12.1
+  Downloaded base64ct v1.8.3
+  Downloaded pkcs1 v0.7.5
+  Downloaded spin v0.9.9
+  Downloaded const-oid v0.9.6
+  Downloaded typenum v1.20.1
+  Downloaded elliptic-curve v0.13.8
+  Downloaded pkcs8 v0.10.2
+  Downloaded p256 v0.13.2
+  Downloaded rsa v0.9.10
+  Downloaded der v0.7.10
+  Downloaded num-traits v0.2.19
+  Downloaded rand v0.8.8
+  Downloaded crypto-bigint v0.5.5
+  Downloaded libm v0.2.16
+  Downloaded num-bigint-dig v0.8.6
+  Downloaded zerocopy-derive v0.8.66
+  Downloaded zerocopy v0.8.66
+  Downloaded syn v2.0.119
+  Downloaded rustc_version v0.4.1
+  Downloaded semver v1.0.28
+  Downloaded ed25519 v2.2.3
+  Downloaded ed25519-dalek v2.2.0
+  Downloaded curve25519-dalek-derive v0.1.1
+  Downloaded curve25519-dalek v4.1.3
+  Downloaded fiat-crypto v0.2.9
+== your tests: cargo build --release --offline && cargo test --offline
+   Compiling zeroize v1.9.2
+   Compiling version_check v0.9.5
+   Compiling typenum v1.20.1
+   Compiling const-oid v0.9.6
+   Compiling subtle v2.6.1
+   Compiling generic-array v0.14.9
+   Compiling getrandom v0.2.17
+   Compiling base64ct v1.8.3
+   Compiling zerocopy v0.8.66
+   Compiling rand_core v0.6.4
+   Compiling pem-rfc7468 v0.7.0
+   Compiling libm v0.2.16
+   Compiling der v0.7.10
+   Compiling autocfg v1.5.1
+   Compiling num-traits v0.2.19
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.6
+   Compiling digest v0.10.7
+   Compiling signature v2.2.0
+   Compiling ff v0.13.1
+   Compiling spki v0.7.3
+   Compiling pkcs8 v0.10.2
+   Compiling semver v1.0.28
+   Compiling base16ct v0.2.0
+   Compiling cpufeatures v0.2.17
+   Compiling sec1 v0.7.3
+   Compiling rustc_version v0.4.1
+   Compiling tokio v1.54.1
+   Compiling group v0.13.0
+   Compiling crypto-bigint v0.5.5
+   Compiling num-integer v0.1.47
+   Compiling ppv-lite86 v0.2.21
+   Compiling curve25519-dalek v4.1.3
+   Compiling rand_chacha v0.3.1
+   Compiling elliptic-curve v0.13.8
+   Compiling sha2 v0.10.9
+   Compiling hmac v0.12.1
+   Compiling syn v2.0.119
+   Compiling num-bigint-dig v0.8.6
+   Compiling spin v0.9.9
+   Compiling lazy_static v1.5.1
+   Compiling rfc6979 v0.4.0
+   Compiling rand v0.8.8
+   Compiling num-iter v0.1.46
+   Compiling ecdsa v0.16.9
+   Compiling primeorder v0.13.6
+   Compiling pkcs1 v0.7.5
+   Compiling tokio-util v0.7.20
+   Compiling h2 v0.4.21
+   Compiling curve25519-dalek-derive v0.1.1
+   Compiling ed25519 v2.2.3
+   Compiling memchr v2.8.4
+   Compiling hyper v1.13.1
+   Compiling serde_json v1.0.157
+   Compiling ed25519-dalek v2.2.0
+   Compiling hyper-util v0.1.21
+   Compiling rsa v0.9.10
+   Compiling p256 v0.13.2
+   Compiling http-body-util v0.1.5
+   Compiling base64 v0.22.1
+   Compiling app v0.1.0 (/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/src)
+error[E0433]: cannot find module or crate `serde` in this scope
+ --> src/jsonval.rs:8:5
+  |
+8 | use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+  |     ^^^^^ use of unresolved module or unlinked crate `serde`
+  |
+  = help: if you wanted to use a crate named `serde`, use `cargo add serde` to add it to your `Cargo.toml`
+
+error[E0220]: associated type `Error` not found for `D`
+  --> src/jsonval.rs:78:72
+   |
+78 |     fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<JVal, D::Error> {
+   |                                                                        ^^^^^ associated type `Error` not found
+
+error[E0220]: associated type `Error` not found for `A`
+  --> src/jsonval.rs:81:74
+   |
+81 |     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<JVal, A::Error> {
+   |                                                                          ^^^^^ associated type `Error` not found
+
+error[E0220]: associated type `Error` not found for `A`
+  --> src/jsonval.rs:88:74
+   |
+88 |     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<JVal, A::Error> {
+   |                                                                          ^^^^^ associated type `Error` not found
+
+error[E0220]: associated type `Error` not found for `D`
+   --> src/jsonval.rs:102:67
+    |
+102 |     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    |                                                                   ^^^^^ associated type `Error` not found
+
+Some errors have detailed explanations: E0220, E0433.
+For more information about an error, try `rustc --explain E0220`.
+error: could not compile `app` (lib) due to 5 previous errors
+warning: build failed, waiting for other jobs to finish...
+== the build the scorer uses: cargo build --release --offline
+   Compiling app v0.1.0 (/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/src)
+error[E0433]: cannot find module or crate `serde` in this scope
+ --> src/jsonval.rs:8:5
+  |
+8 | use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+  |     ^^^^^ use of unresolved module or unlinked crate `serde`
+  |
+  = help: if you wanted to use a crate named `serde`, use `cargo add serde` to add it to your `Cargo.toml`
+
+error[E0220]: associated type `Error` not found for `D`
+  --> src/jsonval.rs:78:72
+   |
+78 |     fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<JVal, D::Error> {
+   |                                                                        ^^^^^ associated type `Error` not found
+
+error[E0220]: associated type `Error` not found for `A`
+  --> src/jsonval.rs:81:74
+   |
+81 |     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<JVal, A::Error> {
+   |                                                                          ^^^^^ associated type `Error` not found
+
+error[E0220]: associated type `Error` not found for `A`
+  --> src/jsonval.rs:88:74
+   |
+88 |     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<JVal, A::Error> {
+   |                                                                          ^^^^^ associated type `Error` not found
+
+error[E0220]: associated type `Error` not found for `D`
+   --> src/jsonval.rs:102:67
+    |
+102 |     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    |                                                                   ^^^^^ associated type `Error` not found
+
+Some errors have detailed explanations: E0220, E0433.
+For more information about an error, try `rustc --explain E0220`.
+error: could not compile `app` (lib) due to 5 previous errors
+== exit 1

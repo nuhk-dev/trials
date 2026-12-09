@@ -1,0 +1,125 @@
+== dependencies: cargo fetch
+    Updating crates.io index
+     Locking 103 packages to highest compatible versions
+      Adding base64 v0.22.1 (available: v0.23.1)
+      Adding crypto-common v0.1.6 (available: v0.1.7)
+      Adding ed25519-dalek v2.2.0 (available: v3.0.0)
+      Adding p256 v0.13.2 (available: v0.14.0)
+      Adding rand_core v0.6.4 (available: v0.10.1)
+      Adding rsa v0.9.10 (available: v0.10.0)
+      Adding sha2 v0.10.9 (available: v0.11.3)
+      Adding signature v2.2.0 (available: v3.0.0)
+== your tests: cargo build --release --offline && cargo test --offline
+   Compiling app v0.1.0 (/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/src)
+warning: linker stderr: ignoring deprecated linker optimization setting "1"
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `app` (bin "app") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 5.84s
+   Compiling app v0.1.0 (/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/src)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.65s
+     Running unittests src/lib.rs (/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/target/debug/build/app/e9a9b6df14fce3b3/out/app-e9a9b6df14fce3b3)
+
+running 20 tests
+test b64::tests::alphabet_is_urlsafe ... FAILED
+test b64::tests::canonical_roundtrip ... FAILED
+test b64::tests::rejects_noncanonical ... FAILED
+test body::tests::body_exact_shape ... ok
+test check::tests::authorize_matrix ... ok
+test check::tests::claims_basic ... ok
+test check::tests::claims_time_rules ... ok
+test check::tests::grant_shape ... ok
+test check::tests::header_structure_rejects ... FAILED
+test jsonval::tests::accepts_simple ... ok
+test check::tests::payload_rules_without_signature_need_a_key ... FAILED
+test jsonval::tests::obj_helpers ... ok
+test jsonval::tests::rejects_repeated_at_depth ... ok
+test keys::tests::duplicate_kid_poisons ... ok
+test keys::tests::bad_keys_drop_alone ... FAILED
+test keys::tests::invalid_jwks_documents ... ok
+test keys::tests::modulus_bits_counting ... FAILED
+test keys::tests::rsa_min_size_boundary ... FAILED
+test keys::tests::valid_ec_key_parses ... FAILED
+test body::tests::clock_file ... ok
+
+failures:
+
+---- b64::tests::alphabet_is_urlsafe stdout ----
+
+thread 'b64::tests::alphabet_is_urlsafe' (976) panicked at src/b64.rs:58:9:
+assertion `left == right` failed
+  left: Err(())
+ right: Ok([3, 240])
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- b64::tests::canonical_roundtrip stdout ----
+
+thread 'b64::tests::canonical_roundtrip' (977) panicked at src/b64.rs:36:35:
+called `Result::unwrap()` on an `Err` value: ()
+
+---- b64::tests::rejects_noncanonical stdout ----
+
+thread 'b64::tests::rejects_noncanonical' (978) panicked at src/b64.rs:43:9:
+assertion `left == right` failed
+  left: Err(())
+ right: Ok([0])
+
+---- check::tests::header_structure_rejects stdout ----
+
+thread 'check::tests::header_structure_rejects' (985) panicked at src/check.rs:226:9:
+assertion failed: parse_header(&tok(r#"{"alg":"ES256","typ":"AT+JWT","kid":"a"}"#, PAY,
+                "c")).is_some()
+
+---- check::tests::payload_rules_without_signature_need_a_key stdout ----
+
+thread 'check::tests::payload_rules_without_signature_need_a_key' (986) panicked at src/check.rs:242:34:
+called `Option::unwrap()` on a `None` value
+
+---- keys::tests::bad_keys_drop_alone stdout ----
+
+thread 'keys::tests::bad_keys_drop_alone' (990) panicked at src/keys.rs:270:13:
+good key lost by {"kty":"oct","kid":"k1","k":"AAA"}
+
+---- keys::tests::modulus_bits_counting stdout ----
+
+thread 'keys::tests::modulus_bits_counting' (993) panicked at src/keys.rs:327:9:
+assertion `left == right` failed
+  left: 32
+ right: 24
+
+---- keys::tests::rsa_min_size_boundary stdout ----
+
+thread 'keys::tests::rsa_min_size_boundary' (994) panicked at src/keys.rs:289:9:
+assertion failed: matches!(ks(&body).slots.get("r"), Some(Slot::Key(_)))
+
+---- keys::tests::valid_ec_key_parses stdout ----
+
+thread 'keys::tests::valid_ec_key_parses' (995) panicked at src/keys.rs:234:22:
+bad slot None
+
+
+failures:
+    b64::tests::alphabet_is_urlsafe
+    b64::tests::canonical_roundtrip
+    b64::tests::rejects_noncanonical
+    check::tests::header_structure_rejects
+    check::tests::payload_rules_without_signature_need_a_key
+    keys::tests::bad_keys_drop_alone
+    keys::tests::modulus_bits_counting
+    keys::tests::rsa_min_size_boundary
+    keys::tests::valid_ec_key_parses
+
+test result: FAILED. 11 passed; 9 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`
+== the build the scorer uses: cargo build --release --offline
+warning: linker stderr: ignoring deprecated linker optimization setting "1"
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `app` (bin "app") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 0.08s
+== start check: run it as the scorer does, with PORT and DATA_DIR set; it must listen within 10 s
+starts: listening on 127.0.0.1:25991
+== exit 1

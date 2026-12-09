@@ -1,0 +1,153 @@
+== dependencies: cargo fetch
+    Updating crates.io index
+     Locking 103 packages to highest compatible versions
+      Adding base64 v0.22.1 (available: v0.23.1)
+      Adding crypto-common v0.1.6 (available: v0.1.7)
+      Adding ed25519-dalek v2.2.0 (available: v3.0.0)
+      Adding p256 v0.13.2 (available: v0.14.0)
+      Adding rand_core v0.6.4 (available: v0.10.1)
+      Adding rsa v0.9.10 (available: v0.10.0)
+      Adding sha2 v0.10.9 (available: v0.11.3)
+      Adding signature v2.2.0 (available: v3.0.0)
+== your tests: cargo build --release --offline && cargo test --offline
+   Compiling app v0.1.0 (/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/src)
+warning: linker stderr: ignoring deprecated linker optimization setting "1"
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `app` (bin "app") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 6.37s
+   Compiling app v0.1.0 (/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/src)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.34s
+     Running unittests src/lib.rs (/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/target/debug/build/app/e9a9b6df14fce3b3/out/app-e9a9b6df14fce3b3)
+
+running 20 tests
+test b64::tests::rejects_noncanonical ... ok
+test b64::tests::alphabet_is_urlsafe ... ok
+test b64::tests::canonical_roundtrip ... ok
+test body::tests::body_exact_shape ... ok
+test check::tests::authorize_matrix ... ok
+test check::tests::claims_basic ... ok
+test check::tests::claims_time_rules ... ok
+test check::tests::grant_shape ... ok
+test jsonval::tests::accepts_simple ... ok
+test check::tests::payload_rules_without_signature_need_a_key ... ok
+test jsonval::tests::obj_helpers ... ok
+test check::tests::header_structure_rejects ... ok
+test jsonval::tests::rejects_repeated_at_depth ... ok
+test body::tests::clock_file ... ok
+test keys::tests::duplicate_kid_poisons ... ok
+test keys::tests::invalid_jwks_documents ... ok
+test keys::tests::modulus_bits_counting ... ok
+test keys::tests::valid_ec_key_parses ... ok
+test keys::tests::rsa_min_size_boundary ... ok
+test keys::tests::bad_keys_drop_alone ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/target/debug/build/app/3b0712a36bb3c103/out/app-3b0712a36bb3c103)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/e2e.rs (/home/coder/nuhk-dev/tools/work/token-rust-1-qwen38-g/target/debug/build/app/f8db9bf4192d0214/out/e2e-f8db9bf4192d0214)
+
+running 11 tests
+test t_jwks_rules ... FAILED
+test t_api_shape ... FAILED
+test t_clock_file ... FAILED
+test t_key_removed_is_refused_within_6s ... FAILED
+test t_decision_matrix ... FAILED
+test t_no_good_fetch_for_20s_is_503 ... FAILED
+test t_poisoned_kid ... FAILED
+test t_unknown_kid_fetch_is_rate_limited ... FAILED
+test t_reaches_200_when_keys_appear_and_503_while_down ... FAILED
+test t_slow_key_server_does_not_hold_up_known_kid ... FAILED
+test t_unknown_kid_triggers_fetch_and_check_waits ... FAILED
+
+failures:
+
+---- t_jwks_rules stdout ----
+
+thread 't_jwks_rules' (998) panicked at tests/e2e.rs:292:5:
+could not bind a free port
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- t_api_shape stdout ----
+
+thread 't_api_shape' (995) panicked at tests/e2e.rs:292:5:
+could not bind a free port
+
+---- t_clock_file stdout ----
+
+thread 't_clock_file' (996) panicked at tests/e2e.rs:292:5:
+could not bind a free port
+
+---- t_key_removed_is_refused_within_6s stdout ----
+
+thread 't_key_removed_is_refused_within_6s' (1011) panicked at tests/e2e.rs:292:5:
+could not bind a free port
+
+---- t_decision_matrix stdout ----
+
+thread 't_decision_matrix' (997) panicked at tests/e2e.rs:292:5:
+could not bind a free port
+
+---- t_no_good_fetch_for_20s_is_503 stdout ----
+
+thread 't_no_good_fetch_for_20s_is_503' (1012) panicked at tests/e2e.rs:292:5:
+could not bind a free port
+
+---- t_poisoned_kid stdout ----
+
+thread 't_poisoned_kid' (1184) panicked at tests/e2e.rs:292:5:
+could not bind a free port
+
+---- t_unknown_kid_fetch_is_rate_limited stdout ----
+
+thread 't_unknown_kid_fetch_is_rate_limited' (1199) panicked at tests/e2e.rs:292:5:
+could not bind a free port
+
+---- t_reaches_200_when_keys_appear_and_503_while_down stdout ----
+
+thread 't_reaches_200_when_keys_appear_and_503_while_down' (1186) panicked at tests/e2e.rs:292:5:
+could not bind a free port
+
+---- t_slow_key_server_does_not_hold_up_known_kid stdout ----
+
+thread 't_slow_key_server_does_not_hold_up_known_kid' (1194) panicked at tests/e2e.rs:292:5:
+could not bind a free port
+
+---- t_unknown_kid_triggers_fetch_and_check_waits stdout ----
+
+thread 't_unknown_kid_triggers_fetch_and_check_waits' (1293) panicked at tests/e2e.rs:292:5:
+could not bind a free port
+
+
+failures:
+    t_api_shape
+    t_clock_file
+    t_decision_matrix
+    t_jwks_rules
+    t_key_removed_is_refused_within_6s
+    t_no_good_fetch_for_20s_is_503
+    t_poisoned_kid
+    t_reaches_200_when_keys_appear_and_503_while_down
+    t_slow_key_server_does_not_hold_up_known_kid
+    t_unknown_kid_fetch_is_rate_limited
+    t_unknown_kid_triggers_fetch_and_check_waits
+
+test result: FAILED. 0 passed; 11 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.47s
+
+error: test failed, to rerun pass `--test e2e`
+== the build the scorer uses: cargo build --release --offline
+warning: linker stderr: ignoring deprecated linker optimization setting "1"
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `app` (bin "app") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 0.08s
+== start check: run it as the scorer does, with PORT and DATA_DIR set; it must listen within 10 s
+starts: listening on 127.0.0.1:31305
+== exit 1
