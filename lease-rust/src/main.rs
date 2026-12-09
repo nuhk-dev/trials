@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -745,7 +745,7 @@ fn handle_conn(mut s: TcpStream, store: Arc<Mutex<Store>>) {
 }
 
 #[cfg(test)]
-fn spawn_server(data_dir: PathBuf) -> u16 {
+fn spawn_server(data_dir: std::path::PathBuf) -> u16 {
     let store = Arc::new(Mutex::new(Store::open(&data_dir).expect("cannot open store")));
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("cannot bind");
     let port = listener.local_addr().expect("addr").port();
@@ -780,6 +780,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -914,7 +915,7 @@ mod tests {
         assert_eq!(body, "{\"holder\":\"a\",\"token\":1}");
         assert_eq!(get(port, "/lease?camera=nope").0, 404);
         assert_eq!(post(port, "/renew", "{\"camera\":\"c\",\"holder\":\"a\",\"token\":2,\"ttl_ms\":1}").0, 409);
-        assert_eq!(post(port, "/renew", "{\"camera\":\"c\",\"holder\":\"a\",\"token\":1,\"ttl_ms\":1}").0, 200);
+        assert_eq!(post(port, "/renew", "{\"camera\":\"c\",\"holder\":\"a\",\"token\":1,\"ttl_ms\":60000}").0, 200);
         assert_eq!(post(port, "/write", "{\"camera\":\"c\",\"token\":1,\"seq\":5}").0, 200);
         assert_eq!(post(port, "/release", "{\"camera\":\"c\",\"holder\":\"a\",\"token\":1}").0, 200);
         assert_eq!(get(port, "/lease?camera=c").0, 404);
