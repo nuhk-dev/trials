@@ -182,7 +182,7 @@ func TestFragmentStructure(t *testing.T) {
 		if fl := binary.BigEndian.Uint32(p[8:12]); fl != want {
 			t.Errorf("sample %d flags %#x", i, fl)
 		}
-		p = p[16:]
+		p = p[12:]
 	}
 	want := append(append(append([]byte{}, aus[0]...), aus[1]...), aus[2]...)
 	if !bytes.Equal(boxes[1].body, want) {

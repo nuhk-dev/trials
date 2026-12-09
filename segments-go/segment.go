@@ -311,7 +311,7 @@ func parseMoof(b []byte) (base uint64, durs []uint32, sumSizes uint64, ok bool) 
 		return 0, nil, 0, false
 	}
 	n := int(binary.BigEndian.Uint32(trun[4:8]))
-	if n <= 0 || len(trun) < 12+16*n {
+	if n <= 0 || len(trun) < 12+12*n {
 		return 0, nil, 0, false
 	}
 	durs = make([]uint32, 0, n)
@@ -324,7 +324,7 @@ func parseMoof(b []byte) (base uint64, durs []uint32, sumSizes uint64, ok bool) 
 		}
 		durs = append(durs, d)
 		sumSizes += uint64(sz)
-		p = p[16:]
+		p = p[12:]
 	}
 	return base, durs, sumSizes, true
 }

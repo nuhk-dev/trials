@@ -199,7 +199,7 @@ func TestE2EBasicSegment(t *testing.T) {
 		if fl := binary.BigEndian.Uint32(p[8:12]); fl != want {
 			t.Errorf("sample %d flags %#x", i, fl)
 		}
-		p = p[16:]
+		p = p[12:]
 	}
 	assertNoTemps(t, s, "cam1")
 }
