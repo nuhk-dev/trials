@@ -323,6 +323,9 @@ fn jv_value(b: &[u8], i: &mut usize, depth: u32) -> Result<Jv, ()> {
             if *i == ds {
                 return Err(());
             }
+            if b[ds] == b'0' && *i - ds > 1 {
+                return Err(()); // no leading zeros
+            }
             if *i < b.len() && b[*i] == b'.' {
                 *i += 1;
                 let fs = *i;
@@ -884,6 +887,10 @@ fn ws_read_loop(c: &Arc<Client>, hub: &Mutex<Hub>) {
             server_close(hub, c.id, 1003, false);
             return;
         }
+        if op != 0 && op != 1 {
+            server_close(hub, c.id, 1002, false); // unknown opcode
+            return;
+        }
         let base = frag.as_ref().map(|f| f.1.len()).unwrap_or(0) as u64;
         if len + base > 4096 {
             server_close(hub, c.id, 1009, false);
@@ -1262,7 +1269,24 @@ mod tests {
         let body = format!("{{\"topic\":\"{}\",\"data\":\"{}\"}}", topic, data);
         let (st, resp) = http(addr, "POST", "/publish", &body);
         assert_eq!(st, 200, "publish failed: {}", resp);
-        resp[3..resp.len() - 2].parse().unwrap()
+        resp.split(':').nth(1).unwrap().trim_end_matches('}').parse().unwrap()
+    }
+
+    // keeps the client from looking idle while the test is busy publishing
+    fn keepalive(w: &W) -> (Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let st = stop.clone();
+        let mut s = w.s.try_clone().unwrap();
+        let h = thread::spawn(move || loop {
+            for _ in 0..30 {
+                if st.load(Relaxed) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            let _ = s.write_all(&frame(10, b"k"));
+        });
+        (stop, h)
     }
 
     fn hello(w: &mut W) -> String {
@@ -1470,6 +1494,7 @@ mod tests {
         hello(&mut w);
         w.text("{\"sub\":\"t\"}");
         w.text_msg();
+        let (stop, ka) = keepalive(&w);
         // 500 x 1KB while the client drains after the burst
         for _ in 0..500 {
             let body = format!("{{\"topic\":\"t\",\"data\":\"{}\"}}", "d".repeat(1000));
@@ -1487,6 +1512,8 @@ mod tests {
             let m = w.text_msg();
             assert!(m.contains(&format!("\"n\":{},", i)), "{}", m);
         }
+        stop.store(true, Relaxed);
+        let _ = ka.join();
         let (_, st) = http(a, "GET", "/stats", "");
         assert!(st.contains("\"dropped\":0"), "{}", st);
     }
@@ -1667,6 +1694,7 @@ mod tests {
         hello(&mut w);
         w.text("{\"sub\":\"t\"}");
         w.text_msg();
+        let (stop, ka) = keepalive(&w);
         let t0 = Instant::now();
         for i in 0..200 {
             pub1(a, "t", &format!("m{}", i));
@@ -1677,6 +1705,8 @@ mod tests {
             assert!(m.contains(&format!("\"n\":{},", i)), "{}", m);
         }
         assert!(t0.elapsed() < Duration::from_secs(4), "delivery slowed: {:?}", t0.elapsed());
+        stop.store(true, Relaxed);
+        let _ = ka.join();
     }
 
     #[test]
