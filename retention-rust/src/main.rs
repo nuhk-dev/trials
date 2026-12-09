@@ -571,7 +571,7 @@ mod tests {
         let clock = dir.join("clock");
         std::fs::create_dir_all(video.join("c1")).unwrap();
         for i in 0..3u64 {
-            std::fs::write(video.join("c1").join(format!("100000000000{}-1000.mp4", i), b"x").unwrap());
+            std::fs::write(video.join("c1").join(format!("100000000000{}-1000.mp4", i)), b"x").unwrap();
         }
         std::fs::write(&clock, "1000000005000").unwrap();
         let mut cams = std::collections::BTreeMap::new();
