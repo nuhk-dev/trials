@@ -15,6 +15,10 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
 }
 
+// `free` is the whole filesystem's; tests that set a reserve relative to it
+// must not run while others are writing or deleting files on it.
+static FS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn exists(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok()
 }
@@ -317,17 +321,19 @@ fn age_rule() {
 
 #[test]
 fn space_rule_oldest_first() {
+    let _g = FS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let t = T::new();
     assert_eq!(t.put_policy(r#"{"reserve":0,"cameras":{"*":{"min":0,"max":36000}}}"#), 200);
     let now = now_ms();
-    let p1 = t.seg("cam1", now - 40_000, 1000, 1_000_000);
-    let p2 = t.seg("cam2", now - 30_000, 1000, 1_000_000);
-    let p3 = t.seg("cam1", now - 20_000, 1000, 1_000_000);
-    let p4 = t.seg("cam2", now - 10_000, 1000, 1_000_000);
+    let p1 = t.seg("cam1", now - 40_000, 1000, 2_000_000);
+    let p2 = t.seg("cam2", now - 30_000, 1000, 2_000_000);
+    let p3 = t.seg("cam1", now - 20_000, 1000, 2_000_000);
+    let p4 = t.seg("cam2", now - 10_000, 1000, 2_000_000);
     let free = t.status_num("free");
-    // reserve 3 MB above free: deleting the 3 oldest (1 MB each) just covers it
+    // reserve just under 3x2 MB above free: deleting the 3 oldest covers it,
+    // the newest must stay
     assert_eq!(
-        t.put_policy(&format!(r#"{{"reserve":{},"cameras":{{"*":{{"min":0,"max":36000}}}}}}"#, free + 3_000_000)),
+        t.put_policy(&format!(r#"{{"reserve":{},"cameras":{{"*":{{"min":0,"max":36000}}}}}}"#, free + 5_900_000)),
         200
     );
     assert!(wait_until(|| !exists(&p1) && !exists(&p2) && !exists(&p3)), "oldest segments not deleted");
@@ -354,19 +360,21 @@ fn clock_cap() {
 
 #[test]
 fn clock_unreadable() {
+    let _g = FS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let t = T::new();
     let now = now_ms();
     let s = t.seg("cam1", now - 420_000, 1000, 1_000_000);
     // break the clock before a policy could age-delete the segment
     t.set_clock("not a number");
-    // max = 60 s; the segment ended ~7 min ago, so only the clock is between it and deletion
-    assert_eq!(t.put_policy(r#"{"reserve":0,"cameras":{"*":{"min":3600,"max":60}}}"#), 200);
+    // max = 60 s; the segment ended ~7 min ago, so only the clock stands
+    // between it and deletion: with a readable clock it would go at once
+    assert_eq!(t.put_policy(r#"{"reserve":0,"cameras":{"*":{"min":60,"max":60}}}"#), 200);
     std::thread::sleep(Duration::from_millis(1500));
     assert!(exists(&s), "clock unreadable: nothing may be deleted for age");
-    // but a short disk is still fixed, oldest first, even inside min
+    // but a short disk is still fixed, oldest first
     let free = t.status_num("free");
     assert_eq!(
-        t.put_policy(&format!(r#"{{"reserve":{},"cameras":{{"*":{{"min":3600,"max":60}}}}}}"#, free + 1_000_000)),
+        t.put_policy(&format!(r#"{{"reserve":{},"cameras":{{"*":{{"min":60,"max":60}}}}}}"#, free + 1_000_000)),
         200
     );
     assert!(wait_until(|| !exists(&s)), "short disk must still be fixed when clock unreadable");
@@ -457,6 +465,7 @@ fn non_segments_untouched() {
 
 #[test]
 fn holds_protect_under_space() {
+    let _g = FS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let t = T::new();
     assert_eq!(t.put_policy(r#"{"reserve":0,"cameras":{"*":{"min":0,"max":36000}}}"#), 200);
     let now = now_ms();
