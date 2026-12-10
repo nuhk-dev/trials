@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import net from 'node:net';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import { start } from '../app.ts';
 import type { Started } from '../app.ts';
 
@@ -377,6 +381,204 @@ test('seen changes are never altered', async () => {
     assert.deepEqual(again.json.changes[0], first);
   } finally {
     await s.close();
+  }
+});
+
+function freeBytes(dir: string): number {
+  try {
+    const st = fs.statfsSync(dir);
+    return st.bavail * st.bsize;
+  } catch {
+    return 0;
+  }
+}
+
+function rmRf(dir: string): void {
+  try {
+    for (const f of fs.readdirSync(dir)) fs.unlinkSync(path.join(dir, f));
+    fs.rmdirSync(dir);
+  } catch {
+    /* only our own dir */
+  }
+}
+
+test('memory stays small on a long feed; restart over it is fast', async () => {
+  const dir = tmpDir();
+  try {
+    if (freeBytes(dir) < 400 * 1024 * 1024) {
+      console.log('skip memory test: less than 400 MB free in tmpdir');
+      return;
+    }
+    let { s, base } = await srv(dir);
+    // A long feed of small records: 700k changes, ~150 MB on disk. RAM must
+    // stay flat, so RSS must stay far under 170 MB.
+    const N = 700000;
+    let done = 0;
+    const payload = 'p'.repeat(32);
+    const workers = Array.from({ length: 16 }, async () => {
+      while (done < N) {
+        const i = done++;
+        const r = await jpost(base, '/put', { id: `id-${i}`, data: payload, key: `mk-${i}` });
+        if (r.status !== 200) throw new Error(`put ${i} failed: ${r.status}`);
+      }
+    });
+    const t0 = Date.now();
+    await Promise.all(workers);
+    const m = fs.readFileSync('/proc/self/status', 'utf8').match(/VmRSS:\s+(\d+)/);
+    const rss = m ? Number(m[1]) * 1024 : 0;
+    console.log(`${N} puts in ${Date.now() - t0}ms; RSS ${Math.round(rss / 1048576)} MB`);
+    assert.ok(rss < 170 * 1024 * 1024, `RSS ${Math.round(rss / 1048576)} MB must stay under 170 MB`);
+
+    const last = (await jget(base, '/since?n=0')).json.last;
+    assert.equal(last, N);
+    await s.close();
+
+    // Restart over the full log must be fast (indexed replay, not a parse of everything)
+    const t1 = Date.now();
+    ({ s, base } = await srv(dir));
+    const startup = Date.now() - t1;
+    console.log(`restart over ${N} changes in ${startup}ms`);
+    assert.ok(startup < 8000, `restart took ${startup} ms`);
+    const tail = await jget(base, `/since?n=${last - 2}`);
+    assert.equal(tail.json.last, last);
+    assert.equal(tail.json.changes.length, 2);
+    assert.deepEqual(
+      tail.json.changes.map((c: any) => c.data),
+      [payload, payload]
+    );
+    // keys and presence survive over a long feed too
+    const retry = await jpost(base, '/put', { id: 'id-0', data: payload, key: 'mk-0' });
+    assert.equal(retry.status, 200);
+    assert.equal(retry.json.n, 1);
+    assert.equal((await jpost(base, '/remove', { id: 'id-0', key: 'gone-0' })).status, 200);
+    assert.equal((await jpost(base, '/remove', { id: 'id-0', key: 'gone-1' })).status, 404);
+    assert.equal((await jget(base, '/since?n=0')).json.last, last + 1);
+    await s.close();
+  } finally {
+    rmRf(dir);
+  }
+});
+
+test('full disk (ENOSPC): 507, nothing lost, reads live, recovers when space returns', async () => {
+  const shm = '/dev/shm';
+  let sizeMB = 0;
+  try {
+    const st = fs.statfsSync(shm);
+    sizeMB = (st.blocks * st.bsize) / 1048576;
+  } catch {
+    console.log('skip ENOSPC test: no /dev/shm');
+    return;
+  }
+  if (sizeMB < 4 || sizeMB > 256) {
+    console.log(`skip ENOSPC test: /dev/shm is ${Math.round(sizeMB)} MB, not a small tmpfs we can fill`);
+    return;
+  }
+  const dir = fs.mkdtempSync(path.join(shm, 'feedts-'));
+  const filler = path.join(dir, 'filler.bin');
+  try {
+    let { s, base } = await srv(dir);
+    for (let i = 1; i <= 5; i++) {
+      assert.equal((await jpost(base, '/put', { id: `a${i}`, data: 'd'.repeat(60), key: `fk${i}` })).status, 200);
+    }
+    const before = (await jget(base, '/since?n=0&limit=1000')).json;
+
+    // Fill every free byte of the filesystem.
+    const fd = fs.openSync(filler, 'w');
+    const chunk = Buffer.alloc(1 << 20, 7);
+    try {
+      for (;;) fs.writeSync(fd, chunk, 0, chunk.length);
+    } catch (err: any) {
+      assert.equal(err.code, 'ENOSPC');
+    }
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+
+    // Writes are refused with 507 and add nothing.
+    for (let i = 0; i < 3; i++) {
+      const r = await jpost(base, '/put', { id: `z${i}`, data: 'x', key: `zk${i}` });
+      assert.equal(r.status, 507, `put #${i} during full disk`);
+    }
+    // Reads keep working, and the earlier changes are untouched.
+    const now = await jget(base, '/since?n=0&limit=1000');
+    assert.equal(now.status, 200);
+    assert.deepEqual(now.json, before);
+    assert.equal((await jget(base, '/since?n=99')).status, 410);
+    // Idempotent retries of stored keys are read-only and still succeed.
+    const rep = await jpost(base, '/put', { id: 'a3', data: 'd'.repeat(60), key: 'fk3' });
+    assert.equal(rep.status, 200);
+    assert.equal(rep.json.n, 3);
+    // A restart works on a full disk: reads fine, numbering intact.
+    await s.close();
+    ({ s, base } = await srv(dir));
+    const after = await jget(base, '/since?n=0&limit=1000');
+    assert.equal(after.status, 200);
+    assert.equal(after.json.last, 5);
+    assert.equal((await jpost(base, '/put', { id: 'stillfull', data: 'x', key: 'sf1' })).status, 507);
+
+    // Space returns: the same process writes again, no restart needed.
+    fs.unlinkSync(filler);
+    const p = await jpost(base, '/put', { id: 'free', data: 'at last', key: 'free1' });
+    assert.equal(p.status, 200);
+    assert.equal(p.json.n, 6);
+    const fin = await jget(base, '/since?n=0&limit=1000');
+    assert.equal(fin.json.last, 6);
+    assert.equal(fin.json.changes[5].id, 'free');
+    // The retried key that once got 507 works now and stored nothing before.
+    assert.equal((await jget(base, '/since?n=0&limit=1000')).json.changes.filter((c: any) => c.id === 'z0').length, 0);
+    await s.close();
+  } finally {
+    rmRf(dir);
+  }
+});
+
+test('storage limit via file-size rlimit: 507, server survives, reads work', async () => {
+  const dir = tmpDir();
+  const app = fileURLToPath(new URL('../app.ts', import.meta.url));
+  const probe = net.createServer();
+  probe.listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const port = (probe.address() as any).port as number;
+  await once(probe, 'close');
+  const child = spawn('bash', ['-c', `ulimit -f 24; exec node "${app}"`], {
+    env: { ...process.env, PORT: String(port), DATA_DIR: dir },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  try {
+    child.stderr.setEncoding('utf8');
+    let errOut = '';
+    child.stderr.on('data', (d) => {
+      errOut += d;
+    });
+    child.stdout.setEncoding('utf8');
+    let url = '';
+    child.stdout.on('data', (d) => {
+      const m = String(d).match(/listening on (127\.0\.0\.1:\d+)/);
+      if (m && !url) url = 'http://' + m[1];
+    });
+    for (let i = 0; i < 150 && !url; i++) await sleep(100);
+    assert.ok(url, `child never started listening; stderr: ${errOut}`);
+
+    // Each put appends ~700 B; the log passes 24 KB after a few dozen, and
+    // further writes must fail as 507 while the process stays alive.
+    let ok = 0;
+    let refused = false;
+    for (let i = 0; i < 400 && !refused; i++) {
+      const r = await jpost(url, '/put', { id: `f${i}`, data: 'y'.repeat(500), key: `fkk-${i}` });
+      if (r.status === 200) ok++;
+      else if (r.status === 507) refused = true;
+      else throw new Error(`unexpected status ${r.status}`);
+    }
+    assert.ok(ok > 0, 'some puts must succeed before the limit');
+    assert.ok(refused, 'puts past the size limit must answer 507');
+    assert.equal(child.exitCode, null, 'server must survive the limit');
+    assert.equal(child.signalCode, null, 'server must not be killed by SIGXFSZ');
+    const s2 = await jget(url, '/since?n=0');
+    assert.equal(s2.status, 200);
+    assert.ok(s2.json.last >= ok);
+  } finally {
+    child.kill('SIGKILL');
+    await once(child, 'exit').catch(() => undefined);
+    rmRf(dir);
   }
 });
 
