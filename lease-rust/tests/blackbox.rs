@@ -28,18 +28,17 @@ fn free_port() -> u16 {
 struct Server {
     child: Child,
     port: u16,
-    dir: PathBuf,
 }
 
 impl Server {
-    fn start(dir: PathBuf) -> Server {
+    fn start(dir: &std::path::Path) -> Server {
         let exe = std::env::var("CARGO_BIN_EXE_app").expect("cargo sets CARGO_BIN_EXE_app");
         let mut last_err = String::new();
-        for attempt in 0..8 {
+        for _attempt in 0..8 {
             let port = free_port();
             let mut child = Command::new(&exe)
                 .env("PORT", port.to_string())
-                .env("DATA_DIR", &dir)
+                .env("DATA_DIR", dir)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
@@ -47,7 +46,7 @@ impl Server {
             let t0 = Instant::now();
             while t0.elapsed() < Duration::from_secs(3) {
                 if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                    return Server { child, port, dir };
+                    return Server { child, port };
                 }
                 if child.try_wait().unwrap().is_some() {
                     last_err = format!("exited early (port {} busy?)", port);
@@ -57,7 +56,6 @@ impl Server {
             }
             let _ = child.kill();
             let _ = child.wait();
-            let _ = attempt;
         }
         panic!("server never came up: {}", last_err);
     }
@@ -159,7 +157,7 @@ fn acquire(port: u16, cam: &str, holder: &str, ttl: u64) -> (u16, u64, String) {
 #[test]
 fn get_lease() {
     let d = tmpdir("gl");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     assert_eq!(get(s.port, "/lease?camera=cam1").0, 404);
     assert_eq!(acquire(s.port, "cam1", "alice", 60_000).0, 200);
     let (code, body) = get(s.port, "/lease?camera=cam1");
@@ -172,7 +170,7 @@ fn get_lease() {
 #[test]
 fn conflict_names_holder() {
     let d = tmpdir("cnh");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     assert_eq!(acquire(s.port, "cam", "alice", 60_000).0, 200);
     let (code, body) = post(s.port, "/acquire", "{\"camera\":\"cam\",\"holder\":\"bob\",\"ttl_ms\":60000}");
     assert_eq!(code, 409);
@@ -183,9 +181,9 @@ fn conflict_names_holder() {
 #[test]
 fn same_holder_cannot_take_twice() {
     let d = tmpdir("shct");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     assert_eq!(acquire(s.port, "cam", "alice", 60_000).0, 200);
-    let (code, _) = acquire(s.port, "cam", "alice", 60_000);
+    let (code, _, _) = acquire(s.port, "cam", "alice", 60_000);
     assert_eq!(code, 409);
     s.kill_hard();
 }
@@ -193,10 +191,10 @@ fn same_holder_cannot_take_twice() {
 #[test]
 fn cameras_are_independent() {
     let d = tmpdir("ci");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     assert_eq!(acquire(s.port, "c1", "a", 60_000).0, 200);
     assert_eq!(acquire(s.port, "c2", "b", 60_000).0, 200);
-    let (code, _) = acquire(s.port, "c1", "b", 60_000);
+    let (code, _, _) = acquire(s.port, "c1", "b", 60_000);
     assert_eq!(code, 409);
     assert_eq!(get(s.port, "/lease?camera=c2").0, 200);
     assert_eq!(post(s.port, "/release", "{\"camera\":\"c1\",\"holder\":\"a\",\"token\":1}").0, 200);
@@ -207,7 +205,7 @@ fn cameras_are_independent() {
 #[test]
 fn expiry_frees() {
     let d = tmpdir("ef");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     assert_eq!(acquire(s.port, "cam", "a", 200).0, 200);
     assert_eq!(acquire(s.port, "cam", "b", 200).0, 409);
     thread::sleep(Duration::from_millis(350));
@@ -221,7 +219,7 @@ fn expiry_frees() {
 #[test]
 fn cannot_renew_after_expiry() {
     let d = tmpdir("crae");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     assert_eq!(acquire(s.port, "cam", "a", 200).0, 200);
     thread::sleep(Duration::from_millis(350));
     let r = post(s.port, "/renew", "{\"camera\":\"cam\",\"holder\":\"a\",\"token\":1,\"ttl_ms\":60000}");
@@ -232,7 +230,7 @@ fn cannot_renew_after_expiry() {
 #[test]
 fn cannot_release_anothers() {
     let d = tmpdir("cra");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     assert_eq!(acquire(s.port, "cam", "alice", 60_000).0, 200);
     let r = post(s.port, "/release", "{\"camera\":\"cam\",\"holder\":\"bob\",\"token\":1}");
     assert_eq!(r.0, 409);
@@ -243,7 +241,7 @@ fn cannot_release_anothers() {
 #[test]
 fn old_token_cannot_release_new() {
     let d = tmpdir("otcrn");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     assert_eq!(acquire(s.port, "cam", "a", 200).0, 200); // token 1
     thread::sleep(Duration::from_millis(350));
     assert_eq!(acquire(s.port, "cam", "b", 60_000).0, 200); // token 2
@@ -256,7 +254,7 @@ fn old_token_cannot_release_new() {
 #[test]
 fn future_token_refused() {
     let d = tmpdir("ftr");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     assert_eq!(acquire(s.port, "cam", "a", 60_000).0, 200); // token 1 only ever
     let r = post(s.port, "/write", "{\"camera\":\"cam\",\"token\":2}");
     assert_eq!(r.0, 409);
@@ -271,7 +269,7 @@ fn future_token_refused() {
 #[test]
 fn frozen_writer_is_fenced() {
     let d = tmpdir("fwf");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     // writer gets token 1, is frozen while someone else takes over
     assert_eq!(acquire(s.port, "cam", "slow-writer", 200).0, 200);
     thread::sleep(Duration::from_millis(350));
@@ -286,7 +284,7 @@ fn frozen_writer_is_fenced() {
 #[test]
 fn tokens_only_rise() {
     let d = tmpdir("tor");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     for i in 1..=5u64 {
         let (code, tok, _) = acquire(s.port, "cam", &format!("h{}", i), 60_000);
         assert_eq!(code, 200);
@@ -300,10 +298,10 @@ fn tokens_only_rise() {
 #[test]
 fn lease_survives_crash() {
     let d = tmpdir("lsc");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     assert_eq!(acquire(s.port, "cam", "alice", 600_000).0, 200); // answered 200 => must survive
     s.kill_hard();
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     let (code, body) = get(s.port, "/lease?camera=cam");
     assert_eq!(code, 200, "lease lost across kill -9");
     assert_eq!(jstr(&body, "holder").as_deref(), Some("alice"));
@@ -315,11 +313,11 @@ fn lease_survives_crash() {
 #[test]
 fn release_survives_crash() {
     let d = tmpdir("rsc");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     assert_eq!(acquire(s.port, "cam", "a", 600_000).0, 200);
     assert_eq!(post(s.port, "/release", "{\"camera\":\"cam\",\"holder\":\"a\",\"token\":1}").0, 200);
     s.kill_hard();
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     assert_eq!(get(s.port, "/lease?camera=cam").0, 404, "released lease came back");
     let (code, tok, _) = acquire(s.port, "cam", "b", 600_000);
     assert_eq!(code, 200);
@@ -330,13 +328,13 @@ fn release_survives_crash() {
 #[test]
 fn renewal_survives_crash() {
     let d = tmpdir("rnsc");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     assert_eq!(acquire(s.port, "cam", "a", 250).0, 200);
     thread::sleep(Duration::from_millis(120));
-    let r = post(s.port, "/renew", "{\"camera\":\"cam\",\"holder\":\"a\",\"token\":1,\"ttl_ms\":600_000}");
+    let r = post(s.port, "/renew", "{\"camera\":\"cam\",\"holder\":\"a\",\"token\":1,\"ttl_ms\":600000}");
     assert_eq!(r.0, 200);
     s.kill_hard();
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     // 150 ms after the original expiry would have been, the renewed lease is alive
     thread::sleep(Duration::from_millis(200));
     let (code, body) = get(s.port, "/lease?camera=cam");
@@ -348,14 +346,14 @@ fn renewal_survives_crash() {
 #[test]
 fn tokens_rise_after_crash() {
     let d = tmpdir("trac");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     let (_, t1, _) = acquire(s.port, "cam", "a", 600_000);
     assert_eq!(t1, 1);
     post(s.port, "/release", "{\"camera\":\"cam\",\"holder\":\"a\",\"token\":1}");
     let (_, t2, _) = acquire(s.port, "cam", "b", 600_000);
     assert_eq!(t2, 2);
     s.kill_hard();
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     let r = post(s.port, "/release", "{\"camera\":\"cam\",\"holder\":\"b\",\"token\":2}");
     assert_eq!(r.0, 200);
     let (code, t3, _) = acquire(s.port, "cam", "c", 600_000);
@@ -367,10 +365,10 @@ fn tokens_rise_after_crash() {
 #[test]
 fn fence_survives_crash() {
     let d = tmpdir("fsc");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     assert_eq!(acquire(s.port, "cam", "old", 200).0, 200); // token 1
     s.kill_hard();
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     thread::sleep(Duration::from_millis(300));
     assert_eq!(acquire(s.port, "cam", "new", 600_000).0, 200); // token 2
     let r = post(s.port, "/write", "{\"camera\":\"cam\",\"token\":1}");
@@ -381,19 +379,20 @@ fn fence_survives_crash() {
 #[test]
 fn restart_does_not_extend() {
     let d = tmpdir("rdne");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     assert_eq!(acquire(s.port, "cam", "a", 300).0, 200); // absolute end ~300 ms from now
     thread::sleep(Duration::from_millis(180));
     s.kill_hard();
-    let mut s = Server::start(d); // restart takes a moment
+    let mut s = Server::start(&d); // restart takes a moment
     thread::sleep(Duration::from_millis(180)); // wall clock passes the original end anyway
     assert_eq!(get(s.port, "/lease?camera=cam").0, 404, "restart extended the lease");
+    s.kill_hard();
     // and the other direction: restart must not shorten it either
     let d2 = tmpdir("rdne2");
-    let mut s = Server::start(d2);
+    let mut s = Server::start(&d2);
     assert_eq!(acquire(s.port, "cam", "a", 600_000).0, 200);
     s.kill_hard();
-    let mut s = Server::start(d2);
+    let mut s = Server::start(&d2);
     assert_eq!(get(s.port, "/lease?camera=cam").0, 200, "restart shortened the lease");
     s.kill_hard();
 }
@@ -401,7 +400,7 @@ fn restart_does_not_extend() {
 #[test]
 fn bad_input_is_400() {
     let d = tmpdir("bi400");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     let bad: Vec<String> = vec![
         "not json".into(),
         "".into(),
@@ -417,7 +416,6 @@ fn bad_input_is_400() {
         "{\"camera\":\"\",\"holder\":\"h\",\"ttl_ms\":60}".into(),
         format!("{{\"camera\":\"{}\",\"holder\":\"h\",\"ttl_ms\":60}}", "x".repeat(201)),
         "{\"camera\":\"c\",\"holder\":\"\",\"ttl_ms\":60}".into(),
-        "{\"camera\":\"c\",\"holder\":\"h\",\"token\":\"1\",\"ttl_ms\":60}".into(), // token string on renew
     ];
     for b in &bad {
         let r = post(s.port, "/acquire", b);
@@ -445,7 +443,7 @@ fn bad_input_is_400() {
 #[test]
 fn odd_names_are_safe() {
     let d = tmpdir("ons");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     let names = [
         "cam with spaces",
         "quote\"inside",
@@ -459,7 +457,7 @@ fn odd_names_are_safe() {
         "..%2e%2F..",
         "null",
         "x\u{1}",
-        &"u".repeat(200),
+        &"u".repeat(197), // + "-12" suffix = exactly 200 chars
     ];
     for (i, n) in names.iter().enumerate() {
         let cam = format!("{}-{}", n, i);
@@ -470,7 +468,7 @@ fn odd_names_are_safe() {
         assert_eq!(jstr(&body, "holder").as_deref(), Some("holder-\"odd<>&"));
     }
     // a name with a raw + in the query means a space (form encoding)
-    let (code, _) = acquire(s.port, "a b", "h", 60_000);
+    let (code, _, _) = acquire(s.port, "a b", "h", 60_000);
     assert_eq!(code, 200);
     assert_eq!(get(s.port, "/lease?camera=a+b").0, 200);
     s.kill_hard();
@@ -479,7 +477,7 @@ fn odd_names_are_safe() {
 #[test]
 fn slow_client_does_not_block() {
     let d = tmpdir("scdb");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     // a silent connection, and one stalled mid-request
     let _silent = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
     let mut stalled = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
@@ -489,7 +487,7 @@ fn slow_client_does_not_block() {
     no_reader.write_all(b"POST /acquire HTTP/1.1\r\nHost: x\r\nContent-Length: 39\r\n\r\n{\"camera\":\"z1\",\"holder\":\"a\",\"ttl_ms\":1}").unwrap();
     let t = Instant::now();
     for i in 0..10 {
-        let (code, _) = acquire(s.port, &format!("fast{}", i), "h", 60_000);
+        let (code, _, _) = acquire(s.port, &format!("fast{}", i), "h", 60_000);
         assert_eq!(code, 200);
     }
     assert!(t.elapsed() < Duration::from_secs(3), "slow clients blocked the server: {:?}", t.elapsed());
@@ -499,7 +497,7 @@ fn slow_client_does_not_block() {
 #[test]
 fn large_body_refused() {
     let d = tmpdir("lbr");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     // plain oversize body
     let (code, _) = raw(s.port, "POST /acquire HTTP/1.1\r\nHost: x\r\nContent-Length: 70000\r\nConnection: close\r\n\r\n");
     assert_eq!(code, 413);
@@ -519,7 +517,7 @@ fn large_body_refused() {
 #[test]
 fn many_leases_fast() {
     let d = tmpdir("mlf");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     let t = Instant::now();
     let n = 200;
     for i in 0..n {
@@ -536,7 +534,7 @@ fn many_leases_fast() {
 #[test]
 fn one_winner_under_contention() {
     let d = tmpdir("owc");
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     let mut handles = Vec::new();
     for i in 0..50 {
         let port = s.port;
@@ -572,7 +570,7 @@ fn half_written_state_is_survived() {
         "{\"t\":\"a\",\"c\":\"keep\",\"h\":\"h1\",\"tok\":4,\"e\":9999999999999}\n{\"t\":\"a\",\"c\":\"tor",
     )
     .unwrap();
-    let mut s = Server::start(d);
+    let mut s = Server::start(&d);
     let (code, body) = get(s.port, "/lease?camera=keep");
     assert_eq!(code, 200, "valid record lost");
     assert_eq!(jnum(&body, "token"), Some(4));

@@ -623,7 +623,7 @@ impl<'a> NetBuf<'a> {
         let mut line: Vec<u8> = Vec::new();
         loop {
             if let Some(p) = self.buf.iter().position(|&c| c == b'\n') {
-                line.extend_from_slice(&self.buf.drain(..p));
+                line.extend(self.buf.drain(..p));
                 self.buf.drain(..1); // consume the '\n'
                 if line.last() == Some(&b'\r') {
                     line.pop();
@@ -633,7 +633,7 @@ impl<'a> NetBuf<'a> {
                 }
                 return Ok(String::from_utf8_lossy(&line).into_owned());
             }
-            line.extend_from_slice(&self.buf.drain(..));
+            line.extend(self.buf.drain(..));
             if line.len() > 8192 {
                 return Err(err400());
             }
@@ -959,11 +959,14 @@ mod tests {
         // lone surrogate decodes to U+FFFD instead of failing
         let m = parse_object("{\"c\":\"x\\ud800y\"}").unwrap();
         assert_eq!(m.get("c"), Some(&JV::Str("x\u{FFFD}y".to_string())));
-        // huge integers parse as BigInt, not a failure
-        let m = parse_object("{\"n\":99999999999999999999999999999999999999}").unwrap();
+        // integers beyond i128 parse as BigInt, not a failure
+        let m = parse_object("{\"n\":999999999999999999999999999999999999999999999}").unwrap();
         assert_eq!(m.get("n"), Some(&JV::BigInt { neg: false }));
         assert_eq!(get_ttl(&m), None);
+        let m = parse_object("{\"token\":999999999999999999999999999999999999999999999}").unwrap();
         assert_eq!(get_token(&m), Tok::Huge);
+        let m = parse_object("{\"token\":-999999999999999999999999999999999999999999999}").unwrap();
+        assert_eq!(get_token(&m), Tok::Bad);
         assert_eq!(get_token(&parse_object("{\"token\":1}").unwrap()), Tok::Small(1));
         assert_eq!(get_token(&parse_object("{\"token\":0}").unwrap()), Tok::Bad);
         assert_eq!(get_token(&parse_object("{\"token\":-1}").unwrap()), Tok::Bad);
@@ -1130,7 +1133,7 @@ mod tests {
         // body = {"camera":"ck","holder":"a","ttl_ms":60000} (43 B) in chunks 15+17+5+6
         s.write_all(
             b"POST /acquire HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n\
-              F\r\n{\"camera\":\"ck\",\r\n11\r\n\"holder\":\"a\",\"tt\r\n5\r\n_ms\":\r\n6\r\n60000}\r\n0\r\n\r\n",
+              F\r\n{\"camera\":\"ck\",\r\n11\r\n\"holder\":\"a\",\"ttl\r\n5\r\n_ms\":\r\n6\r\n60000}\r\n0\r\n\r\n",
         )
         .unwrap();
         let mut resp = String::new();
@@ -1183,7 +1186,7 @@ mod tests {
         // other clients: the response is written after the lock is released.
         let d = tmpdir("h4");
         let port = spawn_server(d);
-        let slow = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut slow = TcpStream::connect(("127.0.0.1", port)).unwrap();
         slow.write_all(
             b"POST /acquire HTTP/1.1\r\nHost: x\r\nContent-Length: 39\r\n\r\n{\"camera\":\"zz\",\"holder\":\"a\",\"ttl_ms\":1}",
         )
