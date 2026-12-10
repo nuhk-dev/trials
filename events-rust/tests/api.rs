@@ -236,6 +236,7 @@ async fn full_flow() {
     assert_eq!(req(p, "PUT", "/users/dev1", &uh(ad), Some(r#"{"role":"device"}"#)).0, 200);
     assert_eq!(req(p, "PUT", "/users/mem2", &uh(ad), Some(r#"{"role":"member"}"#)).0, 200);
     assert_eq!(req(p, "PUT", "/users/mem4", &uh(ad), Some(r#"{"role":"member"}"#)).0, 200);
+    assert_eq!(req(p, "PUT", "/users/no-grants-here", &uh(ad), Some(r#"{"role":"member"}"#)).0, 200);
     // bad role / bad id / bad body
     assert_eq!(req(p, "PUT", "/users/mem1", &uh(ad), Some(r#"{"role":"owner"}"#)).0, 400);
     assert_eq!(req(p, "PUT", "/users/Bad-Id", &uh(ad), Some(r#"{"role":"member"}"#)).0, 400);
