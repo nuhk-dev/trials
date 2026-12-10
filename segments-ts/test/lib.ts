@@ -277,7 +277,7 @@ export function expectStructure(seg: Segment, width: number, height: number, sps
   assert.equal(seg.buf.readUInt32BE(trex.payloadStart + 4), 1, 'trex track id');
   // tkhd track id and dimensions
   const tkhd = childBoxes(seg.buf, trak.payloadStart, trak.start + trak.size).find((b) => b.type === 'tkhd')!;
-  assert.equal(seg.buf.readUInt32BE(tkhd.payloadStart + 8), 1, 'track id');
+  assert.equal(seg.buf.readUInt32BE(tkhd.payloadStart + 12), 1, 'track id');
   assert.equal(seg.buf.readUInt32BE(tkhd.payloadStart + 76), width * 65536, 'tkhd width');
   assert.equal(seg.buf.readUInt32BE(tkhd.payloadStart + 80), height * 65536, 'tkhd height');
 }
