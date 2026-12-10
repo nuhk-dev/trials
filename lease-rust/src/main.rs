@@ -602,7 +602,7 @@ struct Conn {
 }
 
 impl Conn {
-    fn new(mut s: TcpStream) -> Conn {
+    fn new(s: TcpStream) -> Conn {
         let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
         let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
         Conn { s, buf: Vec::new() }
@@ -620,7 +620,7 @@ impl Conn {
     fn read_line(&mut self, cap: usize) -> std::io::Result<Option<Vec<u8>>> {
         loop {
             if let Some(p) = self.buf.iter().position(|&b| b == b'\n') {
-                let mut line: Vec<u8> = self.buf.drain(..=p).copied().collect();
+                let mut line: Vec<u8> = self.buf.drain(..=p).collect();
                 while line.ends_with(b"\n") || line.ends_with(b"\r") {
                     line.pop();
                 }
@@ -1394,7 +1394,7 @@ mod tests {
         }
         let (code, _) = post(port, "/acquire", "{\"camera\":\"ok\",\"holder\":\"a\",\"ttl_ms\":60000}");
         assert_eq!(code, 200);
-        for mut s in stalled.drain(..) {
+        for s in stalled.drain(..) {
             let _ = s.shutdown(std::net::Shutdown::Both);
         }
     }
