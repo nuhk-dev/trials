@@ -124,7 +124,7 @@ def parse_sink_bytes(buf: bytes) -> list[tuple[bytes, bytes]]:
 
 
 def test_sps_baseline_640x480() -> None:
-    assert app.sps_dimensions(make_sps(40, 15)) == (640, 480)
+    assert app.sps_dimensions(make_sps(40, 30)) == (640, 480)
 
 
 def test_sps_high_profile_cropped() -> None:
@@ -135,7 +135,7 @@ def test_sps_high_profile_cropped() -> None:
 
 def test_sps_emulation_prevention_stripped() -> None:
     assert app.strip_emulation(b"\x00\x00\x03\x01") == b"\x00\x00\x01"
-    nal = make_sps(40, 15)
+    nal = make_sps(40, 30)
     assert app.sps_dimensions(nal) == (640, 480)
 
 
@@ -279,7 +279,7 @@ def test_parse_sdp_picks_h264() -> None:
     assert v.pt == 96
     assert v.media_control == "video"
     assert v.session_control == "agg"
-    assert v.sps is not None and v.sps[0] == 0x64
+    assert v.sps == base64.b64decode("Z0QAKw2EBQAA")
     assert v.pps == base64.b64decode("Aw==")
     assert app.parse_sdp("v=0\r\nm=audio 0 RTP/AVP 0\r\n") is None
 
@@ -304,13 +304,13 @@ def test_digest_rfc2617_vectors() -> None:
         "auth", "0a4f113b", 1,
     )
     assert got == "6629fae49393a05397450978507c4ef1"
-    # without qop (RFC 2069 style)
+    # without qop (MD5 of HA1:nonce:HA2; verified with md5sum)
     got = app.digest_response(
         "Mufasa", "Circle Of Life", "testrealm@host.com",
         "dcd98b7102dd2f0e8b11d0f600bfb0c093", "GET", "/dir/index.html",
         None, "", 1,
     )
-    assert got == "89fff2929d13d90d01424b3554bf42eee"
+    assert got == "670fd8c2df070c60b045671b8b24ff02"
 
 
 def test_basic_and_challenge_selection() -> None:
@@ -430,6 +430,7 @@ def test_sink_drop_mode_and_size_change() -> None:
     # while in drop mode, small non-key is dropped...
     assert link.submit([b"\x41x"], False, 1, sps, b"\x68p") is False
     # ...as is a keyframe that cannot fit
+    link._pending = app.MAX_PENDING_BYTES + 1
     assert link.submit([b"\x65x"], True, 1, sps, b"\x68p") is False
     # once the backlog drains, a keyframe that fits resumes
     link._pending = 7 * 1024 * 1024
@@ -490,7 +491,7 @@ def test_sink_live_server() -> None:
 
 def test_session_end_to_end() -> None:
     async def main() -> None:
-        sps = make_sps(40, 15)  # 640x480
+        sps = make_sps(40, 30)  # 640x480
         pps = b"\x68\xce\x3c\x80"
         ntp_sec = 2208988800 + 500
         base_ts = 1000

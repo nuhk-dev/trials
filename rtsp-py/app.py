@@ -72,7 +72,7 @@ def strip_emulation(nal: bytes) -> bytes:
     """Remove emulation-prevention 0x03 bytes (RBSP from NAL payload)."""
     out = bytearray(nal)
     i = 2
-    while i < len(out) - 2:
+    while i < len(out) - 1:
         if out[i - 2] == 0 and out[i - 1] == 0 and out[i] == 3 and out[i + 1] <= 3:
             del out[i]
         i += 1
@@ -221,7 +221,8 @@ def sender_report_from_rtcp(buf: bytes) -> Optional[SenderReport]:
         if pt == 200:
             if len(body) < 20:
                 raise ValueError("short sr")
-            ntp_sec, ntp_frac, rtp_ts = struct.unpack_from(">III", body, 8)
+            # body: ssrc(4) ntp_sec(4) ntp_frac(4) rtp_ts(4) packets(4) octets(4)
+            ntp_sec, ntp_frac, rtp_ts = struct.unpack_from(">III", body, 4)
             epoch_ms = (ntp_sec - NTP_UNIX_DELTA) * 1000 + (ntp_frac * 1000 >> 32)
             return SenderReport(ntp_ms=epoch_ms, rtp_ts=rtp_ts)
     return None
@@ -270,10 +271,12 @@ class Depacketizer:
         gap = False
         if self._next_seq is not None:
             d = (pkt.seq - self._next_seq) & 0xFFFF
-            if d == 0xFFFF or 1 <= d <= 0x7FFF:
-                return out  # duplicate or late packet
-            if d > 0x7FFF:
-                gap = True
+            if d == 0:
+                pass  # the packet we expected
+            elif 1 <= d <= 0x7FFF:
+                gap = True  # 1..32767 packets missing
+            else:
+                return out  # duplicate or very late packet
         self._next_seq = (pkt.seq + 1) & 0xFFFF
         if gap:
             self._cur = None  # gap loses the incomplete in-progress frame
@@ -948,9 +951,7 @@ class Session:
                 raise SessionEnd("no connection")
             self._writer.write(data)
             try:
-                resp = await asyncio.wait_for(fut, timeout)
-            except asyncio.TimeoutError:
-                raise SessionEnd(f"{method} timeout") from None
+                resp = await self._await_response(fut, timeout)
             finally:
                 self._pending_resp.pop(cseq, None)
             if resp.status != 401:
@@ -967,6 +968,23 @@ class Session:
                 stale_retried = True
                 continue
             return resp  # 401 that cannot be answered
+
+    async def _await_response(
+        self, fut: asyncio.Future[RtspMsg], timeout: float
+    ) -> RtspMsg:
+        """Wait for a response, dispatching whatever else arrives meanwhile."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while not fut.done():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise SessionEnd("request timeout")
+            try:
+                item = await asyncio.wait_for(self._inbox.get(), remaining)
+            except asyncio.TimeoutError:
+                raise SessionEnd("request timeout") from None
+            await self._dispatch(item)
+        return fut.result()
 
     # -- handshake and media loop -------------------------------------------
 
