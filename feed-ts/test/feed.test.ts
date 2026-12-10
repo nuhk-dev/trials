@@ -537,10 +537,16 @@ test('full disk (ENOSPC): 507, nothing lost, reads live, recovers when space ret
   let s: Started | null = null;
   let base = '';
   let expectedLast = 0;
+  const tAll = Date.now();
+  const log: string[] = [];
+  const L = (m: string): void => {
+    log.push(`${Date.now() - tAll}ms ${m}`);
+  };
   try {
     let r0 = await srv(dir);
     s = r0.s;
     base = r0.base;
+    L('started');
     for (let i = 1; i <= 5; i++) {
       const r = await jpost(base, '/put', { id: `a${i}`, data: 'd'.repeat(60), key: `fk${i}` });
       if (r.status === 507) {
@@ -550,8 +556,10 @@ test('full disk (ENOSPC): 507, nothing lost, reads live, recovers when space ret
       }
       assert.equal(r.status, 200);
     }
+    L('seeded');
     expectedLast = 5;
     const before = (await jget(base, '/since?n=0&limit=1000')).json;
+    L('read before');
 
     // Fill every free byte of the filesystem. /dev/shm is shared on this
     // machine: if some other process keeps freeing space, our writes never
@@ -573,6 +581,7 @@ test('full disk (ENOSPC): 507, nothing lost, reads live, recovers when space ret
     }
     fs.fsyncSync(fd);
     fs.closeSync(fd);
+    L('filled');
 
     // New writes end in 507. A few may still land first: writes that fit the
     // already-allocated tail pages of the log succeed until they run out.
@@ -584,6 +593,7 @@ test('full disk (ENOSPC): 507, nothing lost, reads live, recovers when space ret
       else if (r.status === 200) ok++;
       else throw new Error(`unexpected status ${r.status} during full disk`);
     }
+    L(`z puts: ok=${ok} refused=${refused}`);
     if (!refused && ok >= 55) {
       console.log('skip ENOSPC test: /dev/shm kept freeing space mid-run (shared machine)');
       return;
@@ -611,12 +621,14 @@ test('full disk (ENOSPC): 507, nothing lost, reads live, recovers when space ret
     assert.equal((await jpost(base, '/put', { id: 'a3', data: 'changed', key: 'fk3' })).status, 409);
 
     // A restart works on a full disk: reads fine, keys remembered, writes still refused.
-    console.log('enospc: restarting over full disk');
+    L('closing, restarting over full disk');
     await s.close();
     s = null;
+    L('closed; reopening');
     let r2 = await srv(dir);
     s = r2.s;
     base = r2.base;
+    L('restarted');
     const after = await jget(base, '/since?n=0&limit=1000');
     assert.equal(after.status, 200);
     assert.equal(after.json.last, expectedLast);
@@ -627,16 +639,21 @@ test('full disk (ENOSPC): 507, nothing lost, reads live, recovers when space ret
 
     // Space returns: the same process writes again, no restart needed.
     fs.unlinkSync(filler);
+    L('space freed');
     let p = await jpost(base, '/put', { id: 'free', data: 'at last', key: 'free1' });
     for (let i = 0; i < 8 && p.status === 507; i++) {
       await sleep(300); // a concurrent process may have taken the space; retry
       p = await jpost(base, '/put', { id: 'free', data: 'at last', key: 'free1' });
     }
+    L(`free put: ${p.status}`);
     assert.equal(p.status, 200);
     assert.equal(p.json.n, expectedLast + 1);
     const fin = await jget(base, '/since?n=0&limit=1000');
     assert.equal(fin.json.last, expectedLast + 1);
     assert.equal(fin.json.changes[fin.json.changes.length - 1].id, 'free');
+    L('done');
+  } catch (e: any) {
+    throw new Error(`${e && e.message ? e.message : String(e)}\nphases: ${log.join(' | ')}`);
   } finally {
     if (s) await s.close();
     rmRf(dir);
@@ -656,9 +673,14 @@ test('storage limit via file-size rlimit: 507, server survives, reads work', { t
     env: { ...process.env, PORT: String(port), DATA_DIR: dir },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
+  const tAll = Date.now();
+  const log: string[] = [];
+  const L = (m: string): void => {
+    log.push(`${Date.now() - tAll}ms ${m}`);
+  };
+  let errOut = '';
   try {
     child.stderr.setEncoding('utf8');
-    let errOut = '';
     child.stderr.on('data', (d) => {
       errOut += d;
     });
@@ -670,6 +692,7 @@ test('storage limit via file-size rlimit: 507, server survives, reads work', { t
     });
     for (let i = 0; i < 150 && !url; i++) await sleep(100);
     assert.ok(url, `child never started listening; stderr: ${errOut}`);
+    L(`listening ${url}`);
 
     // Each put appends ~700 B; the log passes 24 KB after a few dozen, and
     // further writes must fail as 507 while the process stays alive.
@@ -681,6 +704,7 @@ test('storage limit via file-size rlimit: 507, server survives, reads work', { t
       else if (r.status === 507) refused = true;
       else throw new Error(`unexpected status ${r.status}`);
     }
+    L(`puts: ok=${ok} refused=${refused} exit=${child.exitCode}/${child.signalCode}`);
     assert.ok(ok > 0, 'some puts must succeed before the limit');
     assert.ok(refused, 'puts past the size limit must answer 507');
     assert.equal(child.exitCode, null, 'server must survive the limit');
@@ -688,6 +712,10 @@ test('storage limit via file-size rlimit: 507, server survives, reads work', { t
     const s2 = await jget(url, '/since?n=0');
     assert.equal(s2.status, 200);
     assert.ok(s2.json.last >= ok);
+    L('done');
+  } catch (e: any) {
+    const st = child.exitCode === null && child.signalCode === null ? 'alive' : `${child.exitCode}/${child.signalCode}`;
+    throw new Error(`${e && e.message ? e.message : String(e)}\nphases: ${log.join(' | ')}\nchild: ${st}; stderr: ${errOut.slice(0, 4000)}`);
   } finally {
     if (child.exitCode === null && child.signalCode === null) {
       child.kill('SIGKILL');
