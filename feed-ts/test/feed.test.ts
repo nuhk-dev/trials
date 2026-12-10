@@ -19,12 +19,12 @@ async function srv(dir: string): Promise<{ s: Started; base: string }> {
   return { s, base: `http://127.0.0.1:${s.port}` };
 }
 
-async function jpost(base: string, p: string, body: unknown): Promise<{ status: number; json: any }> {
+async function jpost(base: string, p: string, body: unknown, timeoutMs = 20000): Promise<{ status: number; json: any }> {
   const r = await fetch(base + p, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: typeof body === 'string' ? body : JSON.stringify(body),
-    signal: AbortSignal.timeout(20000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const j = await r.json().catch(() => null);
   return { status: r.status, json: j };
@@ -459,6 +459,7 @@ test('memory stays small on a long feed; kill -9 restart over it is fast', { tim
     }
     let { child: c1, base, err } = await runChild(app, dir);
     child = c1;
+    console.log(`memory: baseline child RSS ${Math.round(childRssKB(c1.pid) / 1024)} MB`);
     // A long feed of small records. The server's own RSS must stay flat and
     // far under 170 MB; per-change cost is only the 8-byte offset.
     const N = 120000;
@@ -467,7 +468,7 @@ test('memory stays small on a long feed; kill -9 restart over it is fast', { tim
     const workers = Array.from({ length: 64 }, async () => {
       while (done < N) {
         const i = done++;
-        if (i > 0 && i % 40000 === 0) console.log(`memory: ${i} puts, child RSS ${Math.round(childRssKB(child!.pid) / 1024)} MB`);
+        if (i > 0 && i % 20000 === 0) console.log(`memory: ${i} puts, child RSS ${Math.round(childRssKB(child!.pid) / 1024)} MB`);
         const r = await jpost(base, '/put', { id: `id-${i}`, data: payload, key: `mk-${i}` });
         if (r.status !== 200) throw new Error(`put ${i} failed: ${r.status} ${err()}`);
       }
@@ -588,7 +589,9 @@ test('full disk (ENOSPC): 507, nothing lost, reads live, recovers when space ret
     let ok = 0;
     let refused = false;
     for (let i = 0; i < 60 && !refused; i++) {
-      const r = await jpost(base, '/put', { id: `z${i}`, data: 'x', key: `zk${i}` });
+      L(`z${i} ->`);
+      const r = await jpost(base, '/put', { id: `z${i}`, data: 'x', key: `zk${i}` }, 4000);
+      L(`z${i} <- ${r.status}`);
       if (r.status === 507) refused = true;
       else if (r.status === 200) ok++;
       else throw new Error(`unexpected status ${r.status} during full disk`);

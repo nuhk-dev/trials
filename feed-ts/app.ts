@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import v8 from 'node:v8';
 import { fileURLToPath } from 'node:url';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
@@ -481,7 +482,7 @@ function offPush(st: Store, v: number): void {
 
 function readChange(st: Store, n: number): { n: number; id: string; op: Op; data?: string } {
   const off = st.offsets[n - 1];
-  let cap = 1 << 16;
+  let cap = 2048;
   let buf = Buffer.allocUnsafe(cap);
   let len = 0;
   for (;;) {
@@ -537,9 +538,11 @@ function drain(st: Store): void {
   const batchKeys = new Map<number, { hr: number; n: number }>();
   const batchPres = new Map<number, boolean>(); // effective presence within this batch
   let committed = false;
+  let bi = 0; // index of the item being processed; on failure, bi..end are unanswered
   try {
     let pos = startClean;
-    for (const item of batch) {
+    for (; bi < batch.length; bi++) {
+      const item = batch[bi];
       const bk = batchKeys.get(item.hk);
       if (bk !== undefined) {
         if (bk.hr === item.hr) deferred.push({ res: item.res, code: 200, body: { n: bk.n } });
@@ -596,11 +599,17 @@ function drain(st: Store): void {
     // committed record and fail everything (reads keep working, and the next
     // batch retries the same numbers once space returns).
     if (!committed) truncateTo(st, startClean);
-    const full = isFullCode((err as NodeJS.ErrnoException).code);
+    const code = (err as NodeJS.ErrnoException).code;
+    process.stderr.write(`feed: write failed: ${code || String(err)}\n`);
+    const full = isFullCode(code);
     for (const s of staged) {
       deferred.push({ res: s.item.res, code: full ? 507 : 500, body: { error: full ? 'storage full' : 'internal error' } });
     }
     staged.length = 0;
+    // the item that threw and everything after it never got an answer
+    for (let i = bi; i < batch.length; i++) {
+      deferred.push({ res: batch[i].res, code: full ? 507 : 500, body: { error: full ? 'storage full' : 'internal error' } });
+    }
   }
   for (const d of deferred) respond(d.res, d.code, d.body);
   for (const s of staged) respond(s.item.res, 200, { n: s.n });
@@ -637,18 +646,22 @@ function drain(st: Store): void {
 
 // ---------- read path ----------
 
+// Stream the answer record by record so a page of 1000 large changes never
+// becomes one huge string in memory.
 function respondSince(st: Store, res: ServerResponse, n: number, limit: number): void {
-  const changes: unknown[] = [];
-  const end = Math.min(st.last, n + limit);
-  for (let i = n + 1; i <= end; i++) {
-    try {
-      changes.push(readChange(st, i));
-    } catch {
-      respond(res, 500, { error: 'unreadable record' });
-      return;
+  try {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.write('{"changes":[');
+    const end = Math.min(st.last, n + limit);
+    for (let i = n + 1; i <= end; i++) {
+      if (i > n + 1) res.write(',');
+      res.write(JSON.stringify(readChange(st, i)));
     }
+    res.write('],"last":' + st.last + '}');
+    res.end();
+  } catch {
+    respond(res, 500, { error: 'unreadable record' });
   }
-  respond(res, 200, { changes, last: st.last });
 }
 
 function notifyWaiters(st: Store): void {
@@ -887,6 +900,13 @@ export function start(opts: { dataDir: string; port?: number; host?: string }): 
 const argv1 = process.argv[1];
 const isMain = argv1 !== undefined && path.resolve(argv1) === fileURLToPath(import.meta.url);
 if (isMain) {
+  // Keep V8's heap from ratcheting up with request churn: the feed's own
+  // memory is flat (8 bytes per change), and the old-space cap bounds RSS.
+  try {
+    v8.setFlagsFromString('--max-old-space-size=110');
+  } catch {
+    /* ignore */
+  }
   const port = Number(process.env.PORT) > 0 ? Number(process.env.PORT) : 3000;
   const dataDir = process.env.DATA_DIR !== undefined && process.env.DATA_DIR.length > 0 ? process.env.DATA_DIR : '.';
   start({ dataDir, port }).then(
