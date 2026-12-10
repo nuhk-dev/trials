@@ -401,7 +401,7 @@ async fn full_flow() {
 
     // ---- listing
     for i in 0..5 {
-        let (s, _) = req(p, "POST", "/events", &uh(ad), Some(&body("caml", 5000, "person", &[&format!("l{i}")]));
+        let (s, _) = req(p, "POST", "/events", &uh(ad), Some(&body("caml", 5000, "person", &[&format!("l{i}")])));
         assert_eq!(s, 201);
     }
     let (_, v) = req(p, "GET", "/events?camera=caml&limit=100", &uh(ad), None);
