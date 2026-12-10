@@ -169,8 +169,8 @@ export function parseMoof(buf: Buffer, moof: Box): { seq: number; tfdt: number; 
   const samples: Trun['samples'] = [];
   for (let i = 0; i < count; i++) {
     const dur = flags & 0x000004 ? buf.readUInt32BE(off) : 0; if (flags & 0x000004) off += 4;
-    const flagsS = flags & 0x000100 ? buf.readUInt32BE(off) : 0; if (flags & 0x000100) off += 4;
     const size = flags & 0x000200 ? buf.readUInt32BE(off) : 0; if (flags & 0x000200) off += 4;
+    const flagsS = flags & 0x000100 ? buf.readUInt32BE(off) : 0; if (flags & 0x000100) off += 4;
     samples.push({ dur, flags: flagsS, size });
   }
   assert.equal(off, trunBox.start + trunBox.size, 'trun body consumed');

@@ -110,13 +110,13 @@ export type SampleDesc = { dur: number; flags: number; size: number };
 
 export function buildFragment(seq: number, base: number, samples: SampleDesc[], payload: Buffer): Buffer {
   const n = samples.length;
-  const trunSize = 28 + 12 * n;
+  const trunSize = 20 + 12 * n; // hdr + verflags + count + data offset + 12/sample
   const dataOffset = 72 + trunSize; // moof + mdat header, from moof start
   const tfhd = fbox('tfhd', 0, 0x020000, new W().u32(1).buf()); // default-base-is-moof
   const tfdt = fbox('tfdt', 0, 0, new W().u32(base).buf());
   const tb = new W();
-  tb.u32(dataOffset).u32(n);
-  for (const s of samples) tb.u32(s.dur).u32(s.flags).u32(s.size);
+  tb.u32(n).u32(dataOffset);
+  for (const s of samples) tb.u32(s.dur).u32(s.size).u32(s.flags); // ISO order: duration, size, flags
   const trun = fbox('trun', 0, 0x000001 | 0x000004 | 0x000100 | 0x000200, tb.buf());
   const traf = box('traf', Buffer.concat([tfhd, tfdt, trun]));
   const mfhd = fbox('mfhd', 0, 0, new W().u32(seq).buf());
