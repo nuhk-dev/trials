@@ -67,7 +67,10 @@ class RtpSession {
   private preSr: AssembledFrame[] = [];
   private preSrBytes = 0;
 
-  constructor(private opts: RtpSessionOpts) {
+  private readonly opts: RtpSessionOpts;
+
+  constructor(opts: RtpSessionOpts) {
+    this.opts = opts;
     this.auth = new AuthClient(opts.cfg.username, opts.cfg.password);
     this.sink = new SinkClient(opts.cfg.camera, opts.sinkHost, opts.sinkPort);
     this.assembler.onConfig = (nal) => this.handleConfig(nal);
@@ -365,12 +368,17 @@ export class Camera {
   private timer: NodeJS.Timeout | null = null;
   private stopped = false;
 
-  constructor(
-    private cfg: CameraConfig,
-    private sinkHost: string,
-    private sinkPort: number,
-    private log: (line: string) => void,
-  ) {}
+  private readonly cfg: CameraConfig;
+  private readonly sinkHost: string;
+  private readonly sinkPort: number;
+  private readonly log: (line: string) => void;
+
+  constructor(cfg: CameraConfig, sinkHost: string, sinkPort: number, log: (line: string) => void) {
+    this.cfg = cfg;
+    this.sinkHost = sinkHost;
+    this.sinkPort = sinkPort;
+    this.log = log;
+  }
 
   start(): void {
     this.attempt();

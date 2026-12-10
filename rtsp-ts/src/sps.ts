@@ -4,7 +4,10 @@
 
 class BitReader {
   private pos = 0;
-  constructor(private b: Buffer) {}
+  private readonly b: Buffer;
+  constructor(b: Buffer) {
+    this.b = b;
+  }
 
   bit(): number {
     const byte = this.b[this.pos >>> 3] ?? 0;

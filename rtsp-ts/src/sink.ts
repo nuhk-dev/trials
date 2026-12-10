@@ -76,20 +76,26 @@ export class SinkClient {
   private needKey = true;
   private pacing = false;
 
-  constructor(
-    private camera: string,
-    private host: string,
-    private port: number,
-    private maxQueue: number = MAX_QUEUE,
-  ) {}
+  private inflight = 0; // written to the socket, not yet flushed
+  private readonly camera: string;
+  private readonly host: string;
+  private readonly port: number;
+  private readonly maxQueue: number;
+
+  constructor(camera: string, host: string, port: number, maxQueue: number = MAX_QUEUE) {
+    this.camera = camera;
+    this.host = host;
+    this.port = port;
+    this.maxQueue = maxQueue;
+  }
 
   open(): void {
     this.connect();
   }
 
-  // Bytes waiting to be sent (queued + held by the kernel/node buffers).
+  // Bytes waiting to be sent (queued + written but not yet flushed).
   pending(): number {
-    return this.queuedBytes + (this.sock ? this.sock.bufferedLength : 0);
+    return this.queuedBytes + this.inflight;
   }
 
   private connect(): void {
@@ -115,6 +121,8 @@ export class SinkClient {
     sock.on('close', () => {
       if (this.sock !== sock) return;
       this.sock = null;
+      this.inflight = 0;
+      this.pacing = false;
       if (!this.ended && !this.reopening && !this.retryTimer) {
         this.retryTimer = setTimeout(() => {
           this.retryTimer = null;
@@ -155,6 +163,8 @@ export class SinkClient {
         this.sock = null;
         s.destroy();
         this.reopening = false;
+        this.inflight = 0;
+        this.pacing = false;
         this.connect();
       } else {
         this.sentH = false;
@@ -168,13 +178,11 @@ export class SinkClient {
     if (this.ended) return;
     if (this.needKey && !f.isKey) return; // first frame on a connection is a keyframe
     const entry: QItem = { buf: msg('F', buildF(f)), isKey: f.isKey };
-    const queued = this.queuedBytes + (this.sock ? this.sock.bufferedLength : 0);
-    if (queued + entry.buf.length > this.maxQueue) {
+    if (this.pending() + entry.buf.length > this.maxQueue) {
       // too much waiting to be sent: drop frames until a keyframe that fits
       this.dropQueuedFrames();
       this.needKey = true;
-      const now = this.queuedBytes + (this.sock ? this.sock.bufferedLength : 0);
-      if (!f.isKey || now + entry.buf.length > this.maxQueue) return;
+      if (!f.isKey || this.pending() + entry.buf.length > this.maxQueue) return;
     }
     if (f.isKey) this.needKey = false;
     this.queue.push(entry);
@@ -244,7 +252,11 @@ export class SinkClient {
     const it = this.queue.shift();
     if (!it || !this.sock) return;
     this.queuedBytes -= it.buf.length;
-    const ok = this.sock.write(it.buf);
+    this.inflight += it.buf.length;
+    const ok = this.sock.write(it.buf, () => {
+      this.inflight = Math.max(0, this.inflight - it.buf.length);
+      if (this.ended) this.closeIfFlushed();
+    });
     if (!ok) this.pacing = true;
   }
 
@@ -269,9 +281,8 @@ export class SinkClient {
   }
 
   private closeIfFlushed(): void {
-    const sock = this.sock;
-    if (!sock) return;
-    if (this.queue.length === 0 && !this.pacing && sock.bufferedLength === 0) this.closeNow();
+    if (!this.sock) return;
+    if (this.queue.length === 0 && !this.pacing && this.inflight === 0) this.closeNow();
   }
 
   private closeNow(): void {

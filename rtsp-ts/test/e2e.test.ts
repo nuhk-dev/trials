@@ -178,7 +178,7 @@ function startCamera(opts: { realm: string; nonce: string; qop: boolean; user: s
           new Promise<void>((res) => {
             for (const t of timers) clearTimeout(t);
             for (const s of sockets) s.destroy();
-            server.closeAllConnections?.();
+            (server as net.Server & { closeAllConnections?: () => void }).closeAllConnections?.();
             server.close(() => res());
           }),
       });
@@ -244,7 +244,7 @@ test('end to end: camera -> app -> recorder', async (t) => {
   assert.deepEqual(h, { type: 'H', camera: 'cam1', epoch: EXPECTED_EPOCH, width: 640, height: 360 });
   assert.equal(msgs[1].type, 'C');
   const c = decode(msgs[1]);
-  assert.ok(c.type === 'C');
+  if (c.type !== 'C') throw new Error('expected a C message second');
   assert.deepEqual(c.sps, sps);
   assert.deepEqual(c.pps, pps);
 

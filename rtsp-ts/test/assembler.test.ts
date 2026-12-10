@@ -8,7 +8,7 @@ const sps = makeSps({ profile: 66, widthInMbs: 10, heightInMapUnits: 8 });
 const pps = makePps();
 
 function pkt(seq: number, ts: number, payload: Buffer, marker = false): RtpPacket {
-  return { marker, pt: 96, seq: seq & 0xffff, ts, ssrc: 0xabcd, payload };
+  return { marker, pt: 96, seq: seq & 0xffff, timestamp: ts, ssrc: 0xabcd, payload };
 }
 
 function newAssembler(): { asm: FrameAssembler; frames: AssembledFrame[]; configs: Buffer[] } {

@@ -50,7 +50,7 @@ export function startRecorder(): Promise<Recorder> {
         conns,
         close: () =>
           new Promise<void>((res) => {
-            server.closeAllConnections?.();
+            (server as net.Server & { closeAllConnections?: () => void }).closeAllConnections?.();
             server.close(() => res());
           }),
       });

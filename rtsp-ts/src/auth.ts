@@ -61,8 +61,13 @@ function quote(s: string): string {
 export class AuthClient {
   private challenge: Challenge | null = null;
   private nc = 0;
+  private readonly username: string;
+  private readonly password: string;
 
-  constructor(private username: string, private password: string) {}
+  constructor(username: string, password: string) {
+    this.username = username;
+    this.password = password;
+  }
 
   get active(): boolean {
     return this.challenge !== null;
