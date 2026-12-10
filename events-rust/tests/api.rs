@@ -370,21 +370,23 @@ async fn full_flow() {
     let (s, e3) = req(p, "POST", "/events", &hm, Some(&b1));
     assert_eq!(s, 201);
     assert_ne!(e3["id"], e1["id"]);
-    // burst of the same request at once: one event, all get 201
-    let mut ids = Vec::new();
-    let mut hs = Vec::new();
+    // burst of the same request all at once: one event, all get 201
+    let mut handles = Vec::new();
     for _ in 0..8 {
         let port = p;
         let bb = b1.clone();
         let adm = admin.clone();
-        let (s, id) = std::thread::spawn(move || {
+        handles.push(std::thread::spawn(move || {
             let mut hh = uh(&adm);
             hh.push(("Idempotency-Key", "burst-key".into()));
             let (s, e) = req(port, "POST", "/events", &hh, Some(&bb));
             (s, e["id"].as_str().unwrap_or_default().to_string())
-        })
-        .join()
-        .unwrap();
+        }));
+    }
+    let mut ids = Vec::new();
+    let mut hs = Vec::new();
+    for h in handles {
+        let (s, id) = h.join().unwrap();
         hs.push(s);
         ids.push(id);
     }
