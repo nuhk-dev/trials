@@ -1,0 +1,11 @@
+# How it stays correct
+- Postgres is the only state; every request re-reads role+grants, so user/grant changes apply to every later request in every copy.
+- Schema via CREATE TABLE IF NOT EXISTS under a session advisory lock; N copies starting at once migrate the same DB safely, and the 1 s loop re-runs it.
+- Admin bootstrap is atomic: INSERT ... WHERE NOT EXISTS (SELECT 1 FROM users) ON CONFLICT DO NOTHING — only ever fires on a userless DB.
+- Last-admin and device-with-manage checks run in a transaction holding an advisory lock shared by user/grant writes, so racing deletes/demotes serialize and one gets 409.
+- Optimistic versioning: PATCH updates WHERE id AND version=If-Match; 0 rows -> 412; version++ per change. 2xx only after COMMIT, so acknowledged changes survive crashes.
+- Idempotency: idem(user,key) row and event inserted in one transaction under PK ON CONFLICT DO NOTHING; concurrent duplicates block then replay the stored event (201); different body hash -> 409; rows >24 h are taken over atomically.
+- Keyset paging on (at DESC, id ASC) with opaque cursor: concurrent inserts/deletes can neither repeat nor skip pre-existing events.
+- DB faults: pool max 10, 1.2 s connect timeout, short circuit breaker => 503 in <2 s while down; a 1 s probe closes it so service resumes <5 s after the DB returns, no restart.
+- Grants are rows keyed (user,camera) with CHECK'd roles/levels; manage includes view in code (canAccess), '*' matches unseen cameras.
+- Requests are read with a 64 KiB cap (413), bodies/params validated before any write (400), auth before everything (401).
