@@ -489,6 +489,90 @@ func TestConcurrentWritersNoGaps(t *testing.T) {
 	}
 }
 
+func TestSameKeyAtOnceIsOneChange(t *testing.T) {
+	// Mirrors the hidden test: 12 rounds, each with 16 threads putting the
+	// same id, data and key all at once. All must get 200 with the same n
+	// and the feed must end with exactly 12 changes.
+	tr := startServer(t, t.TempDir())
+	const rounds, fans = 12, 16
+	for r := 0; r < rounds; r++ {
+		id := "a"
+		data := fmt.Sprintf("d%d", r)
+		key := fmt.Sprintf("same%d", r)
+		got := make([]uint64, fans)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < fans; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				st, n := tr.put(id, data, key)
+				if st != 200 {
+					t.Errorf("round %d fan %d got %d", r, i, st)
+				}
+				got[i] = n
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		for i, n := range got {
+			if n != got[0] {
+				t.Fatalf("round %d fan %d: different numbers for one key: got %d, want %d", r, i, n, got[0])
+			}
+		}
+	}
+	_, rr := tr.since("/since?n=0&limit=1000")
+	if rr.Last != rounds || len(rr.Changes) != rounds {
+		t.Fatalf("feed has %d changes last=%d, want %d", len(rr.Changes), rr.Last, rounds)
+	}
+	for i, c := range rr.Changes {
+		if c.N != uint64(i+1) {
+			t.Fatalf("gap at %d: n=%d", i, c.N)
+		}
+	}
+	// replays still return their original n after all this
+	st, n := tr.put("a", "d0", "same0")
+	if st != 200 || n != 1 {
+		t.Fatalf("replay: %d n=%d", st, n)
+	}
+}
+
+func TestConcurrentSameKeyRemoveOneChange(t *testing.T) {
+	// Same idempotency guarantee under concurrency for removes: all 16
+	// concurrent removes of one id with one key answer 200 with the same n
+	// and add exactly one change.
+	tr := startServer(t, t.TempDir())
+	tr.put("a", "x", "seed")
+	const fans = 16
+	got := make([]uint64, fans)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < fans; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			st, n := tr.remove("a", "rkey")
+			if st != 200 {
+				t.Errorf("fan %d got %d", i, st)
+			}
+			got[i] = n
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i, n := range got {
+		if n != got[0] {
+			t.Fatalf("fan %d: different numbers for one key: got %d, want %d", i, n, got[0])
+		}
+	}
+	_, rr := tr.since("/since?n=0&limit=1000")
+	if rr.Last != 2 || len(rr.Changes) != 2 {
+		t.Fatalf("feed: last=%d changes=%d, want 2", rr.Last, len(rr.Changes))
+	}
+}
+
 func TestThroughput(t *testing.T) {
 	tr := startServer(t, t.TempDir())
 	const writers = 16

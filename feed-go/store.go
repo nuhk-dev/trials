@@ -185,8 +185,19 @@ func (s *Store) commit(batch []*writeReq) {
 	type pend struct {
 		req *writeReq
 		rec []byte
+		dup []*writeReq // same key and same request queued in this batch; they share n
 	}
 	var toWrite []pend
+	// Keys claimed by records still waiting to be written in this batch:
+	// s.keys only gains a key after its write is durable, so a concurrent
+	// retry of the same request can slip into the same batch and must not
+	// create a second change with a different n.
+	claimed := make(map[string]int)
+	// Live-id view as it stands partway through this batch, so a remove
+	// sees puts and removes ahead of it just as it would if run one at a
+	// time; the real s.live changes only after the batch is durable.
+	putNow := make(map[string]bool)
+	goneNow := make(map[string]bool)
 	for _, r := range batch {
 		if e, ok := s.keys[r.key]; ok {
 			if e.hash == r.hash {
@@ -196,13 +207,30 @@ func (s *Store) commit(batch []*writeReq) {
 			}
 			continue
 		}
+		if i, ok := claimed[r.key]; ok {
+			// Same key already waiting in this batch: a retry shares the
+			// original's n, a different request is 409.
+			if toWrite[i].req.hash == r.hash {
+				toWrite[i].dup = append(toWrite[i].dup, r)
+			} else {
+				r.resp <- writeResp{status: 409}
+			}
+			continue
+		}
 		if r.op == opRemove {
-			if _, ok := s.live[r.id]; !ok {
+			_, wasLive := s.live[r.id]
+			if !putNow[r.id] && (goneNow[r.id] || !wasLive) {
 				r.resp <- writeResp{status: 404} // key is not consumed
 				continue
 			}
+			goneNow[r.id] = true
+			delete(putNow, r.id)
+		} else {
+			putNow[r.id] = true
+			delete(goneNow, r.id)
 		}
-		toWrite = append(toWrite, pend{r, encodeRec(r.op, r.id, r.key, r.data, r.hash)})
+		claimed[r.key] = len(toWrite)
+		toWrite = append(toWrite, pend{r, encodeRec(r.op, r.id, r.key, r.data, r.hash), nil})
 	}
 	if len(toWrite) == 0 {
 		return
@@ -219,11 +247,15 @@ func (s *Store) commit(batch []*writeReq) {
 	if err != nil {
 		// Disk full (or any write error): roll the file back to the last
 		// durable byte so nothing half-written can ever be read back.
+		// Nothing is remembered, so no key is consumed.
 		if terr := s.f.Truncate(s.goodLen); terr != nil {
 			log.Printf("warn: truncate after write error: %v", terr)
 		}
 		for _, p := range toWrite {
 			p.req.resp <- writeResp{status: 507}
+			for _, d := range p.dup {
+				d.resp <- writeResp{status: 507}
+			}
 		}
 		return
 	}
@@ -240,6 +272,9 @@ func (s *Store) commit(batch []*writeReq) {
 			delete(s.live, p.req.id)
 		}
 		p.req.resp <- writeResp{n: n, status: 200}
+		for _, d := range p.dup {
+			d.resp <- writeResp{n: n, status: 200}
+		}
 	}
 	s.cond.Broadcast()
 }
