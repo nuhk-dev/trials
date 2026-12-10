@@ -538,7 +538,7 @@ def test_session_end_to_end() -> None:
             p1 = bytes([0x7C, 0x85]) + big[1:100]
             p2 = bytes([0x7C, 0x45]) + big[100:]
             blob = b"".join([
-                il(2, sr),
+                il(3, sr),  # RTCP on the rtcp channel, RTP on the rtp channel
                 il(2, rtp(0, base_ts, stap)),                      # cfg AU
                 il(2, rtp(1, base_ts + 45000, b"\x65" + b"I" * 8, True)),
                 il(2, rtp(2, base_ts + 48600, b"\x41" + b"f" * 8, True)),

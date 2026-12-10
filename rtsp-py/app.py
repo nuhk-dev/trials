@@ -603,6 +603,7 @@ class SinkLink:
             self._enqueue(build_c(sps, pps))
             self._last_cfg = cfg
         self._enqueue(frame)
+        self._await_key = False  # only the first frame on a connection must be a keyframe
         return True
 
     def _enqueue(self, item: bytes) -> None:
