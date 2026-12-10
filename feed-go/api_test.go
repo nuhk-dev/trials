@@ -178,6 +178,37 @@ func TestIdempotentKey(t *testing.T) {
 	}
 }
 
+func TestSameKeyAtOnceIsOneChange(t *testing.T) {
+	tr := startServer(t, t.TempDir())
+	const m = 50
+	var wg sync.WaitGroup
+	codes := make([]int, m)
+	ns := make([]uint64, m)
+	start := make(chan struct{})
+	for i := 0; i < m; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			codes[i], ns[i] = tr.put("a", "same", "k")
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i := 0; i < m; i++ {
+		if codes[i] != 200 {
+			t.Fatalf("request %d got %d", i, codes[i])
+		}
+		if ns[i] != 1 {
+			t.Fatalf("request %d got n=%d, want 1", i, ns[i])
+		}
+	}
+	_, r := tr.since("/since?n=0")
+	if r.Last != 1 || len(r.Changes) != 1 {
+		t.Fatalf("same key at once added %d changes (last %d)", len(r.Changes), r.Last)
+	}
+}
+
 func TestKeyConflict(t *testing.T) {
 	tr := startServer(t, t.TempDir())
 	tr.put("a", "one", "key")

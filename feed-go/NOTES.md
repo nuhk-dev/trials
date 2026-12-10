@@ -10,6 +10,7 @@
   below a seen `n` reappears.
 - Every record stores its key and a SHA-256 hash of its request; the key map is rebuilt from the log at
   startup, so a retry returns the original `n` forever, a different request under the same key is 409,
-  and a 404 never consumes the key.
+  and a 404 never consumes the key. Keys claimed in the current write batch are tracked too, so one
+  key arriving twice at once still adds one change.
 - RAM keeps only offsets, key entries and live ids — data is streamed from disk by offset — so memory
   stays small however big the feed. One writer goroutine serialises appends and batches fsyncs.

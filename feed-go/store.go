@@ -187,6 +187,16 @@ func (s *Store) commit(batch []*writeReq) {
 		rec []byte
 	}
 	var toWrite []pend
+	// Keys claimed earlier in this same batch are not yet in s.keys, so
+	// duplicates arriving at once must be caught here or they would both
+	// be written as separate changes.
+	batchIdx := make(map[string]int)
+	type dup struct {
+		req  *writeReq
+		hash [16]byte
+		idx  int
+	}
+	var dups []dup
 	for _, r := range batch {
 		if e, ok := s.keys[r.key]; ok {
 			if e.hash == r.hash {
@@ -196,12 +206,17 @@ func (s *Store) commit(batch []*writeReq) {
 			}
 			continue
 		}
+		if i, ok := batchIdx[r.key]; ok {
+			dups = append(dups, dup{r, r.hash, i})
+			continue
+		}
 		if r.op == opRemove {
 			if _, ok := s.live[r.id]; !ok {
 				r.resp <- writeResp{status: 404} // key is not consumed
 				continue
 			}
 		}
+		batchIdx[r.key] = len(toWrite)
 		toWrite = append(toWrite, pend{r, encodeRec(r.op, r.id, r.key, r.data, r.hash)})
 	}
 	if len(toWrite) == 0 {
@@ -225,12 +240,17 @@ func (s *Store) commit(batch []*writeReq) {
 		for _, p := range toWrite {
 			p.req.resp <- writeResp{status: 507}
 		}
+		for _, d := range dups {
+			d.req.resp <- writeResp{status: 507}
+		}
 		return
 	}
 
-	for _, p := range toWrite {
+	ns := make([]uint64, len(toWrite))
+	for i, p := range toWrite {
 		s.last++
 		n := s.last
+		ns[i] = n
 		s.offs = append(s.offs, recOff{s.goodLen, int64(len(p.rec))})
 		s.goodLen += int64(len(p.rec))
 		s.keys[p.req.key] = keyEnt{n, p.req.hash}
@@ -239,7 +259,16 @@ func (s *Store) commit(batch []*writeReq) {
 		} else {
 			delete(s.live, p.req.id)
 		}
-		p.req.resp <- writeResp{n: n, status: 200}
+	}
+	for i, p := range toWrite {
+		p.req.resp <- writeResp{n: ns[i], status: 200}
+	}
+	for _, d := range dups {
+		if d.hash == toWrite[d.idx].req.hash {
+			d.req.resp <- writeResp{n: ns[d.idx], status: 200}
+		} else {
+			d.req.resp <- writeResp{status: 409}
+		}
 	}
 	s.cond.Broadcast()
 }
