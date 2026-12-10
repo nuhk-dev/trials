@@ -262,7 +262,7 @@ export function expectStructure(seg: Segment, width: number, height: number, sps
   assert.equal(seg.buf.readUInt16BE(avc1.payloadStart + 24), width, 'avc1 width');
   assert.equal(seg.buf.readUInt16BE(avc1.payloadStart + 26), height, 'avc1 height');
   const avcC = childBoxes(seg.buf, avc1.payloadStart + 78, avc1.start + avc1.size).find((b) => b.type === 'avcC')!;
-  const spsLen = seg.buf.readUInt16BE(avcC.payloadStart + 5);
+  const spsLen = seg.buf.readUInt16BE(avcC.payloadStart + 6);
   assert.equal(spsLen, sps.length, 'SPS length in avcC');
   assert.deepEqual(Buffer.from(seg.buf.subarray(avcC.payloadStart + 7, avcC.payloadStart + 7 + spsLen)), sps, 'SPS bytes');
   const ppsCnt = seg.buf[avcC.payloadStart + 7 + spsLen]!;
