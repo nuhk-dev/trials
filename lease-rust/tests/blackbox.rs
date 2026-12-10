@@ -506,7 +506,7 @@ fn large_body_refused() {
     let mut s2 = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
     s2.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let pad = " ".repeat(65536 - body.len());
-    s2.write_all(format!("POST /acquire HTTP/1.1\r\nHost: x\r\nContent-Length: 65536\r\n\r\n{}{}", body, pad).as_bytes())
+    s2.write_all(format!("POST /acquire HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 65536\r\n\r\n{}{}", body, pad).as_bytes())
         .unwrap();
     let mut resp = String::new();
     s2.read_to_string(&mut resp).unwrap();
@@ -558,6 +558,86 @@ fn one_winner_under_contention() {
     let holder = jstr(&body, "holder").unwrap_or_default();
     holder_ok &= holder.starts_with("racer");
     assert!(holder_ok);
+    s.kill_hard();
+}
+
+// Read one full HTTP response (status + Content-Length bytes) from a
+// connection that stays open (keep-alive), sharing one read buffer.
+fn read_response(s: &mut TcpStream, buf: &mut Vec<u8>) -> (u16, String) {
+    let mut tmp = [0u8; 4096];
+    loop {
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..p]).to_string();
+            buf.drain(..p + 4);
+            let code: u16 = head
+                .split("\r\n")
+                .next()
+                .unwrap_or("")
+                .split(' ')
+                .nth(1)
+                .unwrap_or("0")
+                .parse()
+                .unwrap_or(0);
+            let cl: usize = head
+                .split("\r\n")
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while buf.len() < cl {
+                let n = s.read(&mut tmp).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let take = cl.min(buf.len());
+            let body = String::from_utf8_lossy(&buf[..take]).to_string();
+            buf.drain(..take);
+            return (code, body);
+        }
+        let n = s.read(&mut tmp).unwrap();
+        if n == 0 {
+            panic!("connection closed mid-headers");
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+#[test]
+fn keep_alive_and_pipeline() {
+    let d = tmpdir("ka");
+    let mut s = Server::start(&d);
+    let mut c = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut buf = Vec::new();
+    // four requests on one connection, none asking for close until the last
+    for i in 1..=4u64 {
+        let body = format!("{{\"camera\":\"ka\",\"holder\":\"h{}\",\"ttl_ms\":60000}}", i);
+        c.write_all(format!("POST /acquire HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).as_bytes())
+            .unwrap();
+        let (code, resp) = read_response(&mut c, &mut buf);
+        if i == 1 {
+            assert_eq!(code, 200);
+            assert_eq!(jnum(&resp, "token"), Some(1));
+        } else {
+            assert_eq!(code, 409, "second acquire must lose");
+        }
+    }
+    // pipelined: two GETs written at once, both answered in order
+    c.write_all(
+        b"GET /lease?camera=ka HTTP/1.1\r\nHost: x\r\n\r\nGET /lease?camera=none HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    )
+    .unwrap();
+    let (code, resp) = read_response(&mut c, &mut buf);
+    assert_eq!(code, 200);
+    assert_eq!(jstr(&resp, "holder").as_deref(), Some("h1"));
+    assert_eq!(read_response(&mut c, &mut buf).0, 404);
     s.kill_hard();
 }
 
