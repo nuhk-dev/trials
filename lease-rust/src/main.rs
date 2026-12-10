@@ -1,6 +1,7 @@
 // Lease service: decides who holds each camera. Std-only HTTP/1.1 server with a
 // durable append-only log in $DATA_DIR. State survives kill -9 because every
-// operation answered 200 is fsynced to the log before the response is sent.
+// operation answered 200 is written to the log file before the response is
+// sent, and the kernel keeps written data across a process kill.
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -20,6 +21,7 @@ const MAX_FIELD: usize = 200;
 enum JV {
     Str(String),
     Int(i128),
+    BigInt { neg: bool },
     Float,
     Bool,
     Null,
@@ -130,17 +132,19 @@ impl<'a> P<'a> {
                             let hi = self.hex4()?;
                             let mut cp = hi;
                             if (0xD800..0xDC00).contains(&hi) {
-                                if *self.b.get(self.i)? != b'\\' || *self.b.get(self.i + 1)? != b'u' {
-                                    return None;
+                                if self.b.get(self.i) == Some(&b'\\') && self.b.get(self.i + 1) == Some(&b'u') {
+                                    self.i += 2;
+                                    let lo = self.hex4()?;
+                                    if (0xDC00..0xE000).contains(&lo) {
+                                        cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                                    } else {
+                                        cp = 0xFFFD; // broken pair: replacement, not an error
+                                    }
+                                } else {
+                                    cp = 0xFFFD; // lone surrogate: replacement, not an error
                                 }
-                                self.i += 2;
-                                let lo = self.hex4()?;
-                                if !(0xDC00..0xE000).contains(&lo) {
-                                    return None;
-                                }
-                                cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
                             } else if (0xDC00..0xE000).contains(&hi) {
-                                return None;
+                                cp = 0xFFFD;
                             }
                             out.push(char::from_u32(cp)?);
                         }
@@ -206,7 +210,8 @@ impl<'a> P<'a> {
     }
     fn number(&mut self) -> Option<JV> {
         let start = self.i;
-        if self.peek()? == b'-' {
+        let neg = self.peek()? == b'-';
+        if neg {
             self.i += 1;
         }
         let ds = self.i;
@@ -247,7 +252,11 @@ impl<'a> P<'a> {
             Some(JV::Float)
         } else {
             let txt = std::str::from_utf8(&self.b[start..self.i]).ok()?;
-            Some(JV::Int(txt.parse::<i128>().ok()?))
+            match txt.parse::<i128>() {
+                Ok(v) => Some(JV::Int(v)),
+                // A valid whole number beyond i128: not a parse error, just huge.
+                Err(_) => Some(JV::BigInt { neg }),
+            }
         }
     }
     fn skip_nested(&mut self) -> Option<()> {
@@ -303,14 +312,26 @@ fn valid_field(s: &str) -> bool {
 fn get_ttl(m: &HashMap<String, JV>) -> Option<u64> {
     match m.get("ttl_ms") {
         Some(JV::Int(v)) if *v >= 1 && *v <= MAX_TTL => Some(*v as u64),
-        _ => None,
+        _ => None, // Float, BigInt, out of range or wrong type: not a whole number in 1..=86400000
     }
 }
 
-fn get_token(m: &HashMap<String, JV>) -> Option<u64> {
+// `token` must be a whole number >= 1. A valid token too large to ever have
+// been issued is Tok::Huge: accepted input (so not 400) that can never match,
+// hence 409 from /write, /renew and /release.
+#[derive(Debug, PartialEq)]
+enum Tok {
+    Bad,
+    Small(u64),
+    Huge,
+}
+
+fn get_token(m: &HashMap<String, JV>) -> Tok {
     match m.get("token") {
-        Some(JV::Int(v)) if *v >= 1 && *v <= u64::MAX as i128 => Some(*v as u64),
-        _ => None,
+        Some(JV::Int(v)) if *v >= 1 && *v <= u64::MAX as i128 => Tok::Small(*v as u64),
+        Some(JV::Int(v)) if *v > u64::MAX as i128 => Tok::Huge,
+        Some(JV::BigInt { neg: false }) => Tok::Huge,
+        _ => Tok::Bad,
     }
 }
 
@@ -450,10 +471,16 @@ impl Store {
         Ok(Store { leases, max_token, log })
     }
 
+    // One write syscall, newline inside it: a torn file can only lose a
+    // trailing record, and durability against kill -9 is provided by write()
+    // itself (the kernel keeps written data across a process kill). No fsync
+    // per op: it would cap throughput at the disk's sync rate, below the
+    // required 10 acquires/s on a slow disk.
     fn append(&mut self, line: &str) -> std::io::Result<()> {
-        self.log.write_all(line.as_bytes())?;
-        self.log.write_all(b"\n")?;
-        self.log.sync_all()
+        let mut buf = String::with_capacity(line.len() + 1);
+        buf.push_str(line);
+        buf.push('\n');
+        self.log.write_all(buf.as_bytes())
     }
 
     fn acquire(&mut self, c: &str, h: &str, ttl: u64, now: u64) -> std::io::Result<Result<u64, String>> {
@@ -488,6 +515,7 @@ impl Store {
         }
         self.append(&record_line("x", c, None, tok, None))?;
         self.leases.remove(c);
+        self.max_token.insert(c.to_string(), tok);
         Ok(true)
     }
 
@@ -529,6 +557,7 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
+// Build a response once; it is only written after the store lock is released.
 fn respond(s: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
     let head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -538,10 +567,6 @@ fn respond(s: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
     );
     s.write_all(head.as_bytes())?;
     s.write_all(body.as_bytes())
-}
-
-fn send_ok(s: &mut TcpStream, body: &str) {
-    let _ = respond(s, 200, body);
 }
 
 fn hexval(c: u8) -> Option<u8> {
@@ -581,7 +606,79 @@ fn percent_decode(v: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn dispatch(s: &mut TcpStream, store: &Arc<Mutex<Store>>) -> Result<(), (u16, String)> {
+// Buffered reads: bytes that arrived with the headers stay in `buf`.
+struct NetBuf<'a> {
+    s: &'a mut TcpStream,
+    buf: Vec<u8>,
+}
+
+impl<'a> NetBuf<'a> {
+    fn fill(&mut self) -> std::io::Result<usize> {
+        let mut tmp = [0u8; 8192];
+        let n = self.s.read(&mut tmp)?;
+        self.buf.extend_from_slice(&tmp[..n]);
+        Ok(n)
+    }
+    fn read_line(&mut self) -> Result<String, (u16, String)> {
+        let mut line: Vec<u8> = Vec::new();
+        loop {
+            if let Some(p) = self.buf.iter().position(|&c| c == b'\n') {
+                line.extend_from_slice(&self.buf.drain(..p));
+                self.buf.drain(..1); // consume the '\n'
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                if line.len() > 8192 {
+                    return Err(err400());
+                }
+                return Ok(String::from_utf8_lossy(&line).into_owned());
+            }
+            line.extend_from_slice(&self.buf.drain(..));
+            if line.len() > 8192 {
+                return Err(err400());
+            }
+            let n = self.fill().map_err(|_| err400())?;
+            if n == 0 {
+                return Err(err400());
+            }
+        }
+    }
+    fn read_take(&mut self, n: usize) -> Result<Vec<u8>, (u16, String)> {
+        while self.buf.len() < n {
+            let r = self.fill().map_err(|_| err400())?;
+            if r == 0 {
+                return Err(err400());
+            }
+        }
+        Ok(self.buf.drain(..n).collect())
+    }
+}
+
+fn read_chunked(nb: &mut NetBuf) -> Result<Vec<u8>, (u16, String)> {
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let line = nb.read_line()?;
+        let hex = line.split(';').next().unwrap_or("").trim();
+        let n = usize::from_str_radix(hex, 16).map_err(|_| err400())?;
+        if n == 0 {
+            loop {
+                let t = nb.read_line()?; // trailer lines until the blank one
+                if t.is_empty() {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        if out.len() as u64 + n as u64 > MAX_BODY {
+            return Err((413, "{}".to_string()));
+        }
+        out.extend(nb.read_take(n)?);
+        nb.read_take(2)?; // trailing CRLF of the chunk
+    }
+}
+
+fn route(s: &mut TcpStream, store: &Arc<Mutex<Store>>) -> Result<(u16, String), (u16, String)> {
+    // 1. request line + headers
     let mut buf: Vec<u8> = Vec::new();
     let mut tmp = [0u8; 4096];
     let hdr_end = loop {
@@ -607,31 +704,54 @@ fn dispatch(s: &mut TcpStream, store: &Arc<Mutex<Store>>) -> Result<(), (u16, St
     let method = parts[0].to_string();
     let path = parts[1].to_string();
     let mut cl: u64 = 0;
+    let mut chunked = false;
+    let mut expect100 = false;
     for l in it0 {
         let (k, v) = match l.split_once(':') {
             Some(kv) => kv,
             None => continue,
         };
-        if k.trim().eq_ignore_ascii_case("content-length") {
-            cl = v.trim().parse::<u64>().map_err(|_| err400())?;
+        let k = k.trim();
+        let v = v.trim();
+        if k.eq_ignore_ascii_case("content-length") {
+            cl = v.parse::<u64>().map_err(|_| err400())?;
+        } else if k.eq_ignore_ascii_case("transfer-encoding") {
+            if v.to_lowercase().contains("chunked") {
+                chunked = true;
+            }
+        } else if k.eq_ignore_ascii_case("expect") {
+            if v.to_lowercase().contains("100-continue") {
+                expect100 = true;
+            }
         }
     }
-    if cl > MAX_BODY {
-        return Err((413, "{}".to_string()));
-    }
-    let mut body = buf[hdr_end..].to_vec();
-    while (body.len() as u64) < cl {
-        let n = s.read(&mut tmp).map_err(|_| err400())?;
-        if n == 0 {
-            return Err(err400());
+
+    // 2. body
+    let mut nb = NetBuf { s, buf: buf[hdr_end..].to_vec() };
+    let body: Vec<u8> = if chunked {
+        if expect100 {
+            let _ = nb.s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            let _ = nb.s.flush();
         }
-        body.extend_from_slice(&tmp[..n]);
-    }
-    let (route, query): (&str, &str) = match path.split_once('?') {
-        Some((r, q)) => (r, q),
-        None => (&path, ""),
+        read_chunked(&mut nb)?
+    } else {
+        if cl > MAX_BODY {
+            return Err((413, "{}".to_string()));
+        }
+        if expect100 && cl > 0 {
+            let _ = nb.s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            let _ = nb.s.flush();
+        }
+        nb.read_take(cl as usize)?
     };
-    match route {
+
+    // 3. route. The store lock is taken only inside a small block per op, so
+    // a slow client reading the response can never block other clients.
+    let (route_path, query) = match path.split_once('?') {
+        Some((r, q)) => (r, q),
+        None => (path.as_str(), ""),
+    };
+    match route_path {
         "/lease" => {
             if method != "GET" {
                 return Err((405, "{}".to_string()));
@@ -643,7 +763,7 @@ fn dispatch(s: &mut TcpStream, store: &Arc<Mutex<Store>>) -> Result<(), (u16, St
                 }
                 let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
                 if k == "camera" {
-                    camera = percent_decode(v);
+                    camera = Some(percent_decode(v).ok_or_else(err400)?);
                     break;
                 }
             }
@@ -651,12 +771,12 @@ fn dispatch(s: &mut TcpStream, store: &Arc<Mutex<Store>>) -> Result<(), (u16, St
             if !valid_field(&camera) {
                 return Err(err400());
             }
-            let st = store.lock().map_err(|_| (500u16, "{}".to_string()))?;
-            match st.get(&camera, now_ms()) {
-                Some((holder, token)) => {
-                    send_ok(s, &format!("{{\"holder\":{},\"token\":{}}}", esc(&holder), token));
-                    Ok(())
-                }
+            let r = {
+                let st = store.lock().map_err(|_| (500u16, "{}".to_string()))?;
+                st.get(&camera, now_ms())
+            };
+            match r {
+                Some((holder, token)) => Ok((200, format!("{{\"holder\":{},\"token\":{}}}", esc(&holder), token))),
                 None => Err((404, "{}".to_string())),
             }
         }
@@ -670,19 +790,19 @@ fn dispatch(s: &mut TcpStream, store: &Arc<Mutex<Store>>) -> Result<(), (u16, St
                 return Err(err400());
             }
             let now = now_ms();
-            let mut st = store.lock().map_err(|_| (500u16, "{}".to_string()))?;
-            match route {
+            match route_path {
                 "/acquire" => {
                     let holder = get_str(&m, "holder").ok_or_else(err400)?.to_string();
                     if !valid_field(&holder) {
                         return Err(err400());
                     }
                     let ttl = get_ttl(&m).ok_or_else(err400)?;
-                    match st.acquire(&camera, &holder, ttl, now) {
-                        Ok(Ok(token)) => {
-                            send_ok(s, &format!("{{\"token\":{}}}", token));
-                            Ok(())
-                        }
+                    let r = {
+                        let mut st = store.lock().map_err(|_| (500u16, "{}".to_string()))?;
+                        st.acquire(&camera, &holder, ttl, now)
+                    };
+                    match r {
+                        Ok(Ok(token)) => Ok((200, format!("{{\"token\":{}}}", token))),
                         Ok(Err(h)) => Err((409, format!("{{\"holder\":{}}}", esc(&h)))),
                         Err(_) => Err((500, "{}".to_string())),
                     }
@@ -692,13 +812,18 @@ fn dispatch(s: &mut TcpStream, store: &Arc<Mutex<Store>>) -> Result<(), (u16, St
                     if !valid_field(&holder) {
                         return Err(err400());
                     }
-                    let token = get_token(&m).ok_or_else(err400)?;
+                    let token = match get_token(&m) {
+                        Tok::Small(t) => t,
+                        Tok::Bad => return Err(err400()),
+                        Tok::Huge => return Ok((409, "{}".to_string())),
+                    };
                     let ttl = get_ttl(&m).ok_or_else(err400)?;
-                    match st.renew(&camera, &holder, token, ttl, now) {
-                        Ok(true) => {
-                            send_ok(s, "{}");
-                            Ok(())
-                        }
+                    let r = {
+                        let mut st = store.lock().map_err(|_| (500u16, "{}".to_string()))?;
+                        st.renew(&camera, &holder, token, ttl, now)
+                    };
+                    match r {
+                        Ok(true) => Ok((200, "{}".to_string())),
                         Ok(false) => Err((409, "{}".to_string())),
                         Err(_) => Err((500, "{}".to_string())),
                     }
@@ -708,22 +833,34 @@ fn dispatch(s: &mut TcpStream, store: &Arc<Mutex<Store>>) -> Result<(), (u16, St
                     if !valid_field(&holder) {
                         return Err(err400());
                     }
-                    let token = get_token(&m).ok_or_else(err400)?;
-                    match st.release(&camera, &holder, token, now) {
-                        Ok(true) => {
-                            send_ok(s, "{}");
-                            Ok(())
-                        }
+                    let token = match get_token(&m) {
+                        Tok::Small(t) => t,
+                        Tok::Bad => return Err(err400()),
+                        Tok::Huge => return Ok((409, "{}".to_string())),
+                    };
+                    let r = {
+                        let mut st = store.lock().map_err(|_| (500u16, "{}".to_string()))?;
+                        st.release(&camera, &holder, token, now)
+                    };
+                    match r {
+                        Ok(true) => Ok((200, "{}".to_string())),
                         Ok(false) => Err((409, "{}".to_string())),
                         Err(_) => Err((500, "{}".to_string())),
                     }
                 }
                 _ => {
-                    // /write : token must be the newest ever issued for this camera.
-                    let token = get_token(&m).ok_or_else(err400)?;
-                    if st.write_ok(&camera, token) {
-                        send_ok(s, "{}");
-                        Ok(())
+                    // /write : token must be the newest token ever issued.
+                    let token = match get_token(&m) {
+                        Tok::Small(t) => t,
+                        Tok::Bad => return Err(err400()),
+                        Tok::Huge => return Ok((409, "{}".to_string())),
+                    };
+                    let ok = {
+                        let st = store.lock().map_err(|_| (500u16, "{}".to_string()))?;
+                        st.write_ok(&camera, token)
+                    };
+                    if ok {
+                        Ok((200, "{}".to_string()))
                     } else {
                         Err((409, "{}".to_string()))
                     }
@@ -735,11 +872,14 @@ fn dispatch(s: &mut TcpStream, store: &Arc<Mutex<Store>>) -> Result<(), (u16, St
 }
 
 fn handle_conn(mut s: TcpStream, store: Arc<Mutex<Store>>) {
-    let _ = s.set_read_timeout(Some(Duration::from_secs(300)));
+    let _ = s.set_read_timeout(Some(Duration::from_secs(120)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
-    if let Err((status, body)) = dispatch(&mut s, &store) {
-        let _ = respond(&mut s, status, &body);
-    }
+    // dispatch never holds the store lock while touching the socket.
+    let (status, body) = match route(&mut s, &store) {
+        Ok(r) => r,
+        Err(e) => e,
+    };
+    let _ = respond(&mut s, status, &body);
     let _ = s.flush();
     let _ = s.shutdown(std::net::Shutdown::Write);
 }
@@ -751,9 +891,12 @@ fn spawn_server(data_dir: std::path::PathBuf) -> u16 {
     let port = listener.local_addr().expect("addr").port();
     thread::spawn(move || {
         for c in listener.incoming() {
-            if let Ok(s) = c {
-                let st = store.clone();
-                thread::spawn(move || handle_conn(s, st));
+            match c {
+                Ok(s) => {
+                    let st = store.clone();
+                    thread::spawn(move || handle_conn(s, st));
+                }
+                Err(_) => thread::sleep(Duration::from_millis(2)),
             }
         }
     });
@@ -766,11 +909,19 @@ fn main() {
     fs::create_dir_all(&data_dir).expect("cannot create DATA_DIR");
     let store = Arc::new(Mutex::new(Store::open(Path::new(&data_dir)).expect("cannot open store")));
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("cannot bind");
-    println!("listening on 127.0.0.1:{}", port);
+    {
+        // never panic if the stdout pipe is gone
+        let _ = writeln!(std::io::stdout(), "listening on 127.0.0.1:{}", port);
+        let _ = std::io::stdout().flush();
+    }
     for c in listener.incoming() {
-        if let Ok(s) = c {
-            let st = store.clone();
-            thread::spawn(move || handle_conn(s, st));
+        match c {
+            Ok(s) => {
+                let st = store.clone();
+                thread::spawn(move || handle_conn(s, st));
+            }
+            // e.g. fd exhaustion in a connect storm: back off instead of spinning
+            Err(_) => thread::sleep(Duration::from_millis(2)),
         }
     }
 }
@@ -805,6 +956,26 @@ mod tests {
         assert!(parse_object("nope").is_none());
         assert!(parse_object("{\"a\":1} x").is_none());
         assert!(parse_object("{\"c\":\"\\ud83d\\ude00\"}").unwrap().get("c") == Some(&JV::Str("😀".to_string())));
+        // lone surrogate decodes to U+FFFD instead of failing
+        let m = parse_object("{\"c\":\"x\\ud800y\"}").unwrap();
+        assert_eq!(m.get("c"), Some(&JV::Str("x\u{FFFD}y".to_string())));
+        // huge integers parse as BigInt, not a failure
+        let m = parse_object("{\"n\":99999999999999999999999999999999999999}").unwrap();
+        assert_eq!(m.get("n"), Some(&JV::BigInt { neg: false }));
+        assert_eq!(get_ttl(&m), None);
+        assert_eq!(get_token(&m), Tok::Huge);
+        assert_eq!(get_token(&parse_object("{\"token\":1}").unwrap()), Tok::Small(1));
+        assert_eq!(get_token(&parse_object("{\"token\":0}").unwrap()), Tok::Bad);
+        assert_eq!(get_token(&parse_object("{\"token\":-1}").unwrap()), Tok::Bad);
+        assert_eq!(get_token(&parse_object("{\"token\":1.5}").unwrap()), Tok::Bad);
+        assert_eq!(get_token(&parse_object("{\"token\":\"1\"}").unwrap()), Tok::Bad);
+        assert_eq!(get_token(&parse_object("{\"token\":null}").unwrap()), Tok::Bad);
+        // u64 boundary
+        assert_eq!(get_token(&parse_object(&format!("{{\"token\":{}}}", u64::MAX)).unwrap()), Tok::Small(u64::MAX));
+        assert_eq!(
+            get_token(&parse_object(&format!("{{\"token\":{}}}", u64::MAX as u128 + 1)).unwrap()),
+            Tok::Huge
+        );
     }
 
     fn acq(st: &mut Store, c: &str, h: &str, ttl: u64, now: u64) -> Result<u64, String> {
@@ -937,12 +1108,54 @@ mod tests {
         assert_eq!(post(port, "/acquire", "{\"camera\":\"c9\",\"holder\":\"a\",\"ttl_ms\":-5}").0, 400);
         assert_eq!(post(port, "/write", "{\"camera\":\"c9\",\"token\":0}").0, 400);
         assert_eq!(post(port, "/write", "{\"camera\":\"c9\",\"token\":\"1\"}").0, 400);
+        // huge tokens are valid input (>= 1) but can never match: 409, not 400
+        assert_eq!(post(port, "/write", "{\"camera\":\"c9\",\"token\":99999999999999999999999999}").0, 409);
+        assert_eq!(post(port, "/renew", "{\"camera\":\"c9\",\"holder\":\"a\",\"token\":99999999999999999999999999,\"ttl_ms\":1}").0, 409);
+        assert_eq!(post(port, "/release", "{\"camera\":\"c9\",\"holder\":\"a\",\"token\":99999999999999999999999999}").0, 409);
         assert_eq!(get(port, "/lease").0, 400); // missing camera param
         assert_eq!(get(port, "/lease?camera=").0, 400); // empty camera
         // unicode + url-encoded camera name works
         let (code, _) = post(port, "/acquire", "{\"camera\":\"日本\",\"holder\":\"a\",\"ttl_ms\":60000}");
         assert_eq!(code, 200);
         assert_eq!(get(port, "/lease?camera=%E6%97%A5%E6%9C%AC").0, 200);
+    }
+
+    #[test]
+    fn chunked_and_expect() {
+        let d = tmpdir("h3");
+        let port = spawn_server(d);
+        // chunked POST body
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // body = {"camera":"ck","holder":"a","ttl_ms":60000} (43 B) in chunks 15+17+5+6
+        s.write_all(
+            b"POST /acquire HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n\
+              F\r\n{\"camera\":\"ck\",\r\n11\r\n\"holder\":\"a\",\"tt\r\n5\r\n_ms\":\r\n6\r\n60000}\r\n0\r\n\r\n",
+        )
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "got: {}", resp);
+        // Expect: 100-continue
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let body = "{\"camera\":\"ck\",\"holder\":\"b\",\"ttl_ms\":60000}";
+        s.write_all(
+            format!(
+                "POST /acquire HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        // wait for the interim response before sending the body
+        let mut pre = [0u8; 64];
+        let n = s.read(&mut pre).unwrap();
+        assert_eq!(&pre[..n], b"HTTP/1.1 100 Continue\r\n\r\n");
+        s.write_all(body.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.contains("409"), "got: {}", resp); // ck held by a
     }
 
     #[test]
@@ -955,11 +1168,38 @@ mod tests {
         let mut resp = String::new();
         s.read_to_string(&mut resp).unwrap();
         assert!(resp.starts_with("HTTP/1.1 413"), "got: {}", resp);
+        // chunked body that overflows: 413 as well
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(b"POST /acquire HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n12000\r\n").unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 413"), "got: {}", resp);
+    }
+
+    #[test]
+    fn slow_client_does_not_block_store() {
+        // A client that sends a full request but never reads must not block
+        // other clients: the response is written after the lock is released.
+        let d = tmpdir("h4");
+        let port = spawn_server(d);
+        let slow = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        slow.write_all(
+            b"POST /acquire HTTP/1.1\r\nHost: x\r\nContent-Length: 39\r\n\r\n{\"camera\":\"zz\",\"holder\":\"a\",\"ttl_ms\":1}",
+        )
+        .unwrap();
+        // give the slow request time to be served (its write would block)
+        thread::sleep(Duration::from_millis(100));
+        let t = std::time::Instant::now();
+        let (code, _) = post(port, "/acquire", "{\"camera\":\"ok\",\"holder\":\"b\",\"ttl_ms\":60000}");
+        assert_eq!(code, 200);
+        assert!(t.elapsed() < Duration::from_secs(2), "slow client blocked others: {:?}", t.elapsed());
+        drop(slow);
     }
 
     #[test]
     fn concurrent_acquire_single_winner() {
-        let d = tmpdir("h3");
+        let d = tmpdir("h5");
         let port = spawn_server(d);
         let mut handles = Vec::new();
         for i in 0..20 {
