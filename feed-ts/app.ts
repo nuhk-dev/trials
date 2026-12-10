@@ -1,8 +1,6 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import crypto from 'node:crypto';
-import v8 from 'node:v8';
 import { fileURLToPath } from 'node:url';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
@@ -96,6 +94,38 @@ interface Store {
 export interface Started {
   port: number;
   close: () => Promise<void>;
+}
+
+// k and r are stable 128-bit content hashes (four independent FNV passes =
+// 32 hex chars): unique for practical purposes, recomputable byte-for-byte
+// from the stored value during replay, and pure JS (no crypto/OpenSSL).
+function fnv32(s: string, seed: number, rev: boolean): number {
+  let h = seed >>> 0;
+  if (!rev) {
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+  } else {
+    for (let i = s.length - 1; i >= 0; i--) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+  }
+  return h >>> 0;
+}
+
+function hex8(v: number): string {
+  return (v >>> 0).toString(16).padStart(8, '0');
+}
+
+function digestHex(s: string): string {
+  return (
+    hex8(fnv32(s, 0x811c9dc5, false)) +
+    hex8(fnv32(s, 0x9e3779b9, false)) +
+    hex8(fnv32(s, 0x85ebca6b, false)) +
+    hex8(fnv32(s, 0xc2b2ae35, true))
+  );
 }
 
 // 52-bit hash, exactly representable as a double; recomputed identically from
@@ -805,20 +835,22 @@ async function handle(st: Store, req: IncomingMessage, res: ServerResponse): Pro
       data = j.data;
     }
     // k and r identify the key and the exact request; they go into the log,
-    // so they must be stable forever. The request hash is streamed to avoid
-    // building an intermediate copy of a 32 KB payload.
-    const kH = crypto.createHash('sha256');
-    kH.update('key\n');
-    kH.update(key);
-    const k = kH.digest('hex');
-    const rH = crypto.createHash('sha256');
-    rH.update(p + '\n' + id.length + ':' + id + '\n' + key.length + ':' + key + '\n');
-    if (data === undefined) rH.update('\u0000-');
-    else {
-      rH.update('\u0000' + data.length + ':');
-      rH.update(data);
-    }
-    const r = rH.digest('hex');
+    // so they must be stable forever. The identity string is length-prefixed
+    // so different (id, key, data) splits cannot collide.
+    const k = digestHex('key\n' + key);
+    const r = digestHex(
+      p +
+        '\n' +
+        id.length +
+        ':' +
+        id +
+        '\n' +
+        key.length +
+        ':' +
+        key +
+        '\n' +
+        (data === undefined ? '\u0000-' : '\u0000' + data.length + ':' + data)
+    );
     st.pending.push({
       op: p === '/put' ? 'put' : 'remove',
       id,
@@ -900,20 +932,11 @@ export function start(opts: { dataDir: string; port?: number; host?: string }): 
 const argv1 = process.argv[1];
 const isMain = argv1 !== undefined && path.resolve(argv1) === fileURLToPath(import.meta.url);
 if (isMain) {
-  // Keep V8's heap from ratcheting up with request churn: the feed's own
-  // memory is flat (8 bytes per change), and the heap cap bounds RSS. /since
-  // is streamed, so live memory stays far below the cap even for 1000-record pages.
-  try {
-    v8.setFlagsFromString('--max-old-space-size=80');
-  } catch {
-    /* ignore */
-  }
   const port = Number(process.env.PORT) > 0 ? Number(process.env.PORT) : 3000;
   const dataDir = process.env.DATA_DIR !== undefined && process.env.DATA_DIR.length > 0 ? process.env.DATA_DIR : '.';
   start({ dataDir, port }).then(
     (s) => {
       console.log(`feed-ts listening on 127.0.0.1:${s.port}, data dir ${dataDir}`);
-      console.log(`heap limit ${Math.round(v8.getHeapStatistics().heap_size_limit / 1048576)} MB`);
     },
     (err) => {
       console.error('failed to start:', err);

@@ -518,31 +518,27 @@ test('memory stays small on a long feed; kill -9 restart over it is fast', { tim
     assert.equal((await jget(base, '/since?n=0')).json.last, last + 1);
     assert.ok(childRssKB(child.pid) * 1024 < 170 * 1024 * 1024, 'child RSS after restart');
 
-    // ---- memory floor probes (diagnostic) ----
-    const probe2 = net.createServer();
-    probe2.listen(0, '127.0.0.1');
-    await once(probe2, 'listening');
-    const p2 = (probe2.address() as any).port as number;
-    probe2.close();
-    await once(probe2, 'close');
-    const cFloor = spawn('bash', ['-c', `exec node -e "setInterval(function(){},9e9)"`], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    const cHttp = spawn('bash', [
-      '-c',
-      `exec node -e "require('node:http').createServer(function(q,s){q.resume();s.writeHead(200,{'content-type':'application/json'});s.end(JSON.stringify({n:1}))}).listen(${p2},'127.0.0.1',function(){console.log('listening on 127.0.0.1:${p2}')})"`,
-    ], { stdio: ['ignore', 'pipe', 'pipe'] });
-    try {
-      await sleep(2000);
-      console.log(`floor bare-node RSS ${Math.round(childRssKB(cFloor.pid) / 1024)} MB`);
-      console.log(`floor bare-http RSS ${Math.round(childRssKB(cHttp.pid) / 1024)} MB`);
-      let done4 = 0;
-      const N4 = 40000;
+    // ---- memory floor probes (diagnostic): bare node vs http vs raw net ----
+    const freePort = async (): Promise<number> => {
+      const probe = net.createServer();
+      probe.listen(0, '127.0.0.1');
+      await once(probe, 'listening');
+      const p = (probe.address() as any).port as number;
+      probe.close();
+      await once(probe, 'close');
+      return p;
+    };
+    const CODE_HTTP = String.raw`require('node:http').createServer(function(q,s){q.resume();s.writeHead(200,{'content-type':'application/json'});s.end(JSON.stringify({n:1}))}).listen(Number(process.env.PORT),'127.0.0.1',function(){console.log('listening')})`;
+    const CODE_NET = String.raw`require('node:net').createServer(function(sk){var buf=Buffer.alloc(0),seq=0;sk.on('data',function(d){buf=Buffer.concat([buf,d]);var i;while((i=buf.indexOf('\r\n\r\n'))>=0){var m=buf.slice(0,i).toString().match(/content-length: (\d+)/i);var cl=m?Number(m[1]):0;var total=i+4+cl;if(buf.length<total)break;buf=buf.slice(total);seq++;var j='{"n":'+seq+'}';sk.write('HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: '+j.length+'\r\nconnection: keep-alive\r\n\r\n'+j)}})}).listen(Number(process.env.PORT),'127.0.0.1',function(){console.log('listening')})`;
+    const spawnNode = (code: string, port: number) =>
+      spawn('node', ['-e', code], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, PORT: String(port) } });
+    const hammer = async (port: number, n: number) => {
+      let done = 0;
       await Promise.all(
         Array.from({ length: 48 }, async () => {
-          while (done4 < N4) {
-            done4++;
-            await fetch(`http://127.0.0.1:${p2}/put`, {
+          while (done < n) {
+            done++;
+            await fetch(`http://127.0.0.1:${port}/put`, {
               method: 'POST',
               body: '{"x":1}',
               signal: AbortSignal.timeout(15000),
@@ -550,10 +546,26 @@ test('memory stays small on a long feed; kill -9 restart over it is fast', { tim
           }
         })
       );
+    };
+    const pHttp = await freePort();
+    const pNet = await freePort();
+    const cFloor = spawn('node', ['-e', 'setInterval(function(){},9e9)'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const cHttp = spawnNode(CODE_HTTP, pHttp);
+    const cNet = spawnNode(CODE_NET, pNet);
+    try {
+      await sleep(2000);
+      console.log(`floor bare-node RSS ${Math.round(childRssKB(cFloor.pid) / 1024)} MB`);
+      console.log(`floor bare-http RSS ${Math.round(childRssKB(cHttp.pid) / 1024)} MB`);
+      console.log(`floor bare-net RSS ${Math.round(childRssKB(cNet.pid) / 1024)} MB`);
+      const N4 = 40000;
+      await hammer(pHttp, N4);
       console.log(`bare-http after ${N4} puts RSS ${Math.round(childRssKB(cHttp.pid) / 1024)} MB`);
+      await hammer(pNet, N4);
+      console.log(`bare-net after ${N4} puts RSS ${Math.round(childRssKB(cNet.pid) / 1024)} MB`);
     } finally {
       cFloor.kill('SIGKILL');
       cHttp.kill('SIGKILL');
+      cNet.kill('SIGKILL');
     }
   } finally {
     if (child && child.exitCode === null && child.signalCode === null) {
