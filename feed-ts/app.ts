@@ -97,16 +97,21 @@ export interface Started {
   close: () => Promise<void>;
 }
 
-function sha256hex(s: string): string {
-  return crypto.createHash('sha256').update(s, 'utf8').digest('hex');
-}
-
-// 52-bit value out of a sha256 hex prefix; exactly representable as a double,
-// and recomputed identically from the stored hex during replay.
-function hash13(hex: string): number {
-  const h = parseInt(hex.slice(0, 13), 16);
-  if (!Number.isFinite(h) || h === 0) return 1;
-  return h;
+// 52-bit hash, exactly representable as a double; recomputed identically from
+// the stored k/r hex during replay. No allocation per call.
+function fnv52(s: string): number {
+  let h = 0x811c9dc5 >>> 0;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  let g = 0x9e3779b9 >>> 0;
+  for (let i = s.length - 1; i >= 0; i--) {
+    g ^= s.charCodeAt(i);
+    g = Math.imul(g, 0x85ebca6b) >>> 0;
+  }
+  const v = (h % 0x40000000) * 0x400000 + (g % 0x400000); // 30 + 22 = 52 bits
+  return v === 0 ? 1 : v;
 }
 
 function respond(res: ServerResponse, code: number, body: unknown): void {
@@ -296,11 +301,8 @@ function truncateTo(st: Store, len: number): void {
 }
 
 function applyToIndex(st: Store, rec: any): void {
-  const hk = hash13(String(rec.k));
-  const hr = hash13(String(rec.r));
-  const hi = hash13(sha256hex('id\n' + String(rec.id)));
-  idxPutKeyIfAbsent(st, hk, hr, rec.n);
-  idxSetPres(st, hi, rec.n, rec.op === 'put');
+  idxPutKeyIfAbsent(st, fnv52(String(rec.k)), fnv52(String(rec.r)), rec.n);
+  idxSetPres(st, fnv52(String(rec.id)), rec.n, rec.op === 'put');
 }
 
 // Scan the whole log. Every committed line gets its byte offset recorded in
@@ -789,17 +791,30 @@ async function handle(st: Store, req: IncomingMessage, res: ServerResponse): Pro
       if (j.data.length > MAX_DATA) return respond(res, 413, { error: 'data too long' });
       data = j.data;
     }
-    const k = sha256hex('key\n' + key);
-    const r = sha256hex(JSON.stringify([p, id, key, data ?? null]));
+    // k and r identify the key and the exact request; they go into the log,
+    // so they must be stable forever. The request hash is streamed to avoid
+    // building an intermediate copy of a 32 KB payload.
+    const kH = crypto.createHash('sha256');
+    kH.update('key\n');
+    kH.update(key);
+    const k = kH.digest('hex');
+    const rH = crypto.createHash('sha256');
+    rH.update(p + '\n' + id.length + ':' + id + '\n' + key.length + ':' + key + '\n');
+    if (data === undefined) rH.update('\u0000-');
+    else {
+      rH.update('\u0000' + data.length + ':');
+      rH.update(data);
+    }
+    const r = rH.digest('hex');
     st.pending.push({
       op: p === '/put' ? 'put' : 'remove',
       id,
       data,
       k,
       r,
-      hk: hash13(k),
-      hr: hash13(r),
-      hi: hash13(sha256hex('id\n' + id)),
+      hk: fnv52(k),
+      hr: fnv52(r),
+      hi: fnv52(id),
       res,
     });
     scheduleDrain(st);

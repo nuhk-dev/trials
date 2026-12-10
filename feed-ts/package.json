@@ -6,7 +6,7 @@
   "description": "Change feed HTTP service (TypeScript, Node 24)",
   "scripts": {
     "build": "tsc --noEmit",
-    "test": "node --test test/*.test.ts",
+    "test": "node --test --test-timeout=120000 test/*.test.ts",
     "start": "node app.ts"
   },
   "engines": {
