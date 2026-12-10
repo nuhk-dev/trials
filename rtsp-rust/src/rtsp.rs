@@ -241,7 +241,7 @@ mod tests {
         fr.feed(b"there");
         match fr.next_event().unwrap().unwrap() {
             Event::Msg(m) => {
-                assert_eq!(m.body, b"hithi");
+                assert_eq!(m.body, b"hithe");
                 assert!(m.is_response());
             }
             _ => panic!("wrong event"),
