@@ -454,7 +454,20 @@ pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
                                                             c_queued_gen = None;
                                                         }
                                                     }
-                                                    if sq.total > 0 {
+                                                    // make sure the H/C prefix survived any trimming
+                                                    if !sq.has_h() {
+                                                        if let Some(hb) = h_bytes.clone() {
+                                                            sq.prepend(Out::new(Kind::H, false, hb));
+                                                            h_queued = true;
+                                                        }
+                                                    }
+                                                    if c_queued_gen != Some(cfg_gen) {
+                                                        if let Some(pps) = acc.cfg.pps.as_ref() {
+                                                            sq.prepend(sinkq::c_msg(&acc.cfg.sps, pps));
+                                                            c_queued_gen = Some(cfg_gen);
+                                                        }
+                                                    }
+                                                    if sink_wr.is_some() && !sq.q.is_empty() {
                                                         sink_dirty = true;
                                                     }
                                                 }
@@ -532,12 +545,15 @@ pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
                         let _ = st.set_nodelay(true);
                         let (_, w) = st.into_split();
                         sink_wr = Some(w);
-                        // a new recorder connection starts again with H, C and a keyframe
-                        sq.clear();
-                        sink_dirty = false;
-                        need_key = true;
-                        h_queued = false;
-                        c_queued_gen = None;
+                        // A new recorder connection starts with H, C and a
+                        // keyframe: any queued H/C/key can stay; otherwise the
+                        // next keyframe will re-prefix them.
+                        sink_dirty = !sq.q.is_empty();
+                        need_key = !sq.has_key();
+                        h_queued = sq.has_h();
+                        if c_queued_gen.is_some() && !sq.has_c() {
+                            c_queued_gen = None;
+                        }
                     }
                     None => {
                         sink_retry_at = Some(Instant::now() + Duration::from_secs(1));

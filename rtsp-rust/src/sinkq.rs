@@ -56,6 +56,11 @@ impl SinkQueue {
         self.q.push_back(o);
     }
 
+    pub fn prepend(&mut self, o: Out) {
+        self.total += o.remaining();
+        self.q.push_front(o);
+    }
+
     pub fn clear(&mut self) {
         self.q.clear();
         self.total = 0;
@@ -63,6 +68,14 @@ impl SinkQueue {
 
     pub fn has_c(&self) -> bool {
         self.q.iter().any(|o| o.kind == Kind::C)
+    }
+
+    pub fn has_h(&self) -> bool {
+        self.q.iter().any(|o| o.kind == Kind::H)
+    }
+
+    pub fn has_key(&self) -> bool {
+        self.q.iter().any(|o| o.kind == Kind::F && o.key)
     }
 
     /// If more than 8 MB is waiting, drop frames until a keyframe that fits.
