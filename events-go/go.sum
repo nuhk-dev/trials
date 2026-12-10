@@ -1,0 +1,14 @@
+github.com/jackc/pgpassfile v1.0.0 h1:3UgLAyF0RFHRPXj9PLsVEU1Vhtwjx2V3FuX5CyZt/9I=
+github.com/jackc/pgpassfile v1.0.0/go.mod h1:G5fcPzLfC+SWaHPsZqwQEL+kIpR6D3OtjrREpnYSf3k=
+github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 h1:iOX5B5O+dEiIm83HTdLpgvXJ84VsipR1piBQhn8UVZA=
+github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761/go.mod h1:my3KQ/0GVNolvqpOGqUSyLcNQHCIVDjp6vwfXAFwlbg=
+github.com/jackc/pgx/v5 v5.7.4 h1:53ES2vQ1CPRXnQgi8xqwdM6vwIfNiFYaDCfUKr3Uoug=
+github.com/jackc/pgx/v5 v5.7.4/go.mod h1:1sZDoEaTb/yZYC83f4BfTc/UhrBiPsCfGwedxo/zaLs=
+github.com/jackc/puddle/v2 v2.2.2 h1:KLxlDlI3riCD+idb6cpZscZhAgSf7GEmK0kxwD1A3QQ=
+github.com/jackc/puddle/v2 v2.2.2/go.mod h1:CW4nzpXBvAdLKMjPzUKI0ytVpbGLBJ9b6XmbMqfXeDo=
+golang.org/x/crypto v0.31.0 h1:orD+nmVCjhGugnNVg2Hs3Wxh5YSVbaLih9gHhKzQgrE=
+golang.org/x/crypto v0.31.0/go.mod h1:QUwM77WiaZyIZ91+AdXdg209ZeF3nz2ptsEnAFCtQoo=
+golang.org/x/sync v0.10.0 h1:j0yvTLS6OMxSVrF8fZ05CW3DL8Ax2cOuaSRmR0L7ttw=
+golang.org/x/sync v0.10.0/go.mod h1:GiOiJsdDxu9nN4a9oKNIeVU84XhA1jZ+BRl42nFinL8=
+golang.org/x/text v0.21.0 h1:uaIJod5S1gDrM/EoHpKG40RuwYGQyDwM5R1kxvWczJU=
+golang.org/x/text v0.21.0/go.mod h1:7nYIhNGFnEfzZDRxZAiW0rD7SeTwYesJBJjlgxLoc68=
