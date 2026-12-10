@@ -264,12 +264,12 @@ export function expectStructure(seg: Segment, width: number, height: number, sps
   const avcC = childBoxes(seg.buf, avc1.payloadStart + 78, avc1.start + avc1.size).find((b) => b.type === 'avcC')!;
   const spsLen = seg.buf.readUInt16BE(avcC.payloadStart + 6);
   assert.equal(spsLen, sps.length, 'SPS length in avcC');
-  assert.deepEqual(Buffer.from(seg.buf.subarray(avcC.payloadStart + 7, avcC.payloadStart + 7 + spsLen)), sps, 'SPS bytes');
-  const ppsCnt = seg.buf[avcC.payloadStart + 7 + spsLen]!;
+  assert.deepEqual(Buffer.from(seg.buf.subarray(avcC.payloadStart + 8, avcC.payloadStart + 8 + spsLen)), sps, 'SPS bytes');
+  const ppsCnt = seg.buf[avcC.payloadStart + 8 + spsLen]!;
   assert.equal(ppsCnt, 1, 'one PPS');
-  const ppsLen = seg.buf.readUInt16BE(avcC.payloadStart + 8 + spsLen);
+  const ppsLen = seg.buf.readUInt16BE(avcC.payloadStart + 9 + spsLen);
   assert.equal(ppsLen, pps.length, 'PPS length in avcC');
-  assert.deepEqual(Buffer.from(seg.buf.subarray(avcC.payloadStart + 10 + spsLen, avcC.payloadStart + 10 + spsLen + ppsLen)), pps, 'PPS bytes');
+  assert.deepEqual(Buffer.from(seg.buf.subarray(avcC.payloadStart + 11 + spsLen, avcC.payloadStart + 11 + spsLen + ppsLen)), pps, 'PPS bytes');
   // mvex/trex
   const mvex = kids[2]!;
   const trex = childBoxes(seg.buf, mvex.payloadStart, mvex.start + mvex.size)[0]!;
