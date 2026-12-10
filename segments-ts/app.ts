@@ -499,17 +499,16 @@ function parseMoof(b: Buffer): { n: number; dur: number } | null {
         const ty2 = b.toString('latin1', p + 4, p + 8);
         if (sz2 < 8 || p + sz2 > off + sz) return null;
         if (ty2 === 'trun') {
-          const flags = b.readUInt32BE(p + 4) & 0xffffff;
+          const flags = b.readUInt32BE(p + 8) & 0xffffff;
           let q = p + 12;
           const n = b.readUInt32BE(q);
           q += 4;
           if (flags & 0x000001) q += 4; // data offset
-          if (flags & 0x000004) q += 0; // per-sample duration follows below
           let dur = 0;
           for (let i = 0; i < n; i++) {
-            if (flags & 0x000004) { dur += b.readUInt32BE(q); q += 4; }
-            if (flags & 0x000100) q += 4; // sample flags
-            if (flags & 0x000200) q += 4; // sample size
+            if (flags & 0x000004) { dur += b.readUInt32BE(q); q += 4; } // duration
+            if (flags & 0x000200) q += 4; // size
+            if (flags & 0x000100) q += 4; // flags
             if (flags & 0x000400) q += 4; // composition offset
           }
           return { n, dur };

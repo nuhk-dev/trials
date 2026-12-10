@@ -257,7 +257,7 @@ export function expectStructure(seg: Segment, width: number, height: number, sps
   const minf = mdiaKids[2]!;
   const stbl = childBoxes(seg.buf, minf.payloadStart, minf.start + minf.size).find((b) => b.type === 'stbl')!;
   const stsd = childBoxes(seg.buf, stbl.payloadStart, stbl.start + stbl.size).find((b) => b.type === 'stsd')!;
-  const avc1 = childBoxes(seg.buf, stsd.payloadStart + 4, stsd.start + stsd.size)[0]!;
+  const avc1 = childBoxes(seg.buf, stsd.payloadStart + 8, stsd.start + stsd.size)[0]!;
   assert.equal(avc1.type, 'avc1');
   assert.equal(seg.buf.readUInt16BE(avc1.payloadStart + 24), width, 'avc1 width');
   assert.equal(seg.buf.readUInt16BE(avc1.payloadStart + 26), height, 'avc1 height');
