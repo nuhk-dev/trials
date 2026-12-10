@@ -941,20 +941,17 @@ fn handle_conn(mut s: TcpStream, store: Arc<Mutex<Store>>) {
     // and it never holds the store lock while waiting.
     let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
-    let mut keep = false;
     {
         let mut c = Conn { s: &mut s, buf: Vec::new() };
         loop {
-            keep = match serve_one(&mut c, &store) {
-                Ok(k) => k,
+            match serve_one(&mut c, &store) {
+                Ok(true) => {} // connection stays open for the next request
+                Ok(false) => break,
                 Err((Some(status), body)) => {
                     let _ = respond(c.s, status, &body, false);
-                    false
+                    break;
                 }
-                Err((None, _)) => false, // unreadable request: drop it quietly
-            };
-            if !keep {
-                break;
+                Err((None, _)) => break, // unreadable request: drop it quietly
             }
         }
     }
