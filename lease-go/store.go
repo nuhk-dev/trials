@@ -26,14 +26,34 @@ type lease struct {
 	expireMs int64
 }
 
+// pendingRec is one record waiting for its batch to reach disk.
+type pendingRec struct {
+	data []byte
+	done chan error
+}
+
 // store keeps all state in memory and mirrors every accepted change into an
-// append-only, fsynced log. On start it replays the log to recover.
+// append-only log. Decisions are made one at a time under s.mu; the record is
+// then handed to a single writer goroutine that coalesces everything queued
+// while it is writing into one write+fsync (group commit). So a burst of
+// simultaneous requests pays only a few fsyncs even on a slow disk, while a
+// 200 is still sent only after that request's own record is durable.
 type store struct {
 	mu     sync.Mutex
 	leases map[string]lease
 	maxTok map[string]int64
 	f      *os.File
 	now    func() time.Time
+
+	wmu      sync.Mutex // guards pending, werr, stopping; never held during I/O
+	wake     chan struct{}
+	stop     chan struct{}
+	doneW    chan struct{}
+	pending  []*pendingRec
+	werr     error // sticky: first write/fsync failure; further appends fail fast
+	stopping bool  // writer has taken its final batch
+
+	syncDelay time.Duration // test hook: pretend the disk is this slow per fsync
 }
 
 func openStore(path string) (*store, error) {
@@ -53,14 +73,19 @@ func openStore(path string) (*store, error) {
 		maxTok: make(map[string]int64),
 		f:      f,
 		now:    time.Now,
+		wake:   make(chan struct{}, 1),
+		stop:   make(chan struct{}),
+		doneW:  make(chan struct{}),
 	}
 	s.replay(data)
+	go s.writer()
 	return s, nil
 }
 
 // replay applies every complete, parseable line. A torn tail (crash during a
 // write) or corrupt line ends the replay and is truncated away; such a record
-// was never answered 200, so dropping it is safe.
+// was never answered 200, so dropping it is safe. The single writer appends
+// sequentially, so a torn record can only ever be the last line.
 func (s *store) replay(data []byte) {
 	off := 0
 	for off < len(data) {
@@ -103,56 +128,142 @@ func (s *store) apply(rec leaseRec) bool {
 	return false
 }
 
-// append writes one record and fsyncs it. Callers hold s.mu.
-func (s *store) append(rec leaseRec) error {
+// enqueue queues rec for the writer. Callers hold s.mu, so the log order
+// matches the decision order. It returns the pending record to wait on, or an
+// error if the disk already failed or the store is closing.
+func (s *store) enqueue(rec leaseRec) (*pendingRec, error) {
 	b, err := json.Marshal(rec)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	b = append(b, '\n')
-	if _, err := s.f.Write(b); err != nil {
-		return err
+	p := &pendingRec{data: b, done: make(chan error, 1)}
+	s.wmu.Lock()
+	if s.werr != nil || s.stopping {
+		e := s.werr
+		s.wmu.Unlock()
+		if e == nil {
+			e = errors.New("store closing")
+		}
+		return nil, e
 	}
-	return s.f.Sync()
+	s.pending = append(s.pending, p)
+	s.wmu.Unlock()
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+	return p, nil
 }
 
-func (s *store) close() error { return s.f.Close() }
+// writer is the only goroutine touching the log file for writes. Each pass
+// takes everything queued, writes it as one buffer and fsyncs once.
+func (s *store) writer() {
+	defer close(s.doneW)
+	for {
+		select {
+		case <-s.wake:
+			s.flushAll()
+		case <-s.stop:
+			s.wmu.Lock()
+			s.stopping = true
+			s.wmu.Unlock()
+			s.flushAll()
+			return
+		}
+	}
+}
+
+func (s *store) flushAll() {
+	s.wmu.Lock()
+	batch := s.pending
+	s.pending = nil
+	err := s.werr
+	s.wmu.Unlock()
+	if len(batch) == 0 {
+		return
+	}
+	if err == nil {
+		if d := s.syncDelay; d > 0 {
+			time.Sleep(d)
+		}
+		var buf []byte
+		for _, p := range batch {
+			buf = append(buf, p.data...)
+		}
+		if _, werr := s.f.Write(buf); werr != nil {
+			err = werr
+		} else if serr := s.f.Sync(); serr != nil {
+			err = serr
+		}
+		if err != nil {
+			s.wmu.Lock()
+			if s.werr == nil {
+				s.werr = err
+			}
+			s.wmu.Unlock()
+		}
+	}
+	for _, p := range batch {
+		p.done <- err
+	}
+}
+
+func (s *store) close() error {
+	close(s.stop)
+	<-s.doneW
+	return s.f.Close()
+}
 
 func (s *store) nowMs() int64 { return s.now().UnixMilli() }
 
 // acquire grants a new token iff nobody currently holds cam. The decision and
-// its log append happen under s.mu, so exactly one of any number of concurrent
-// acquires wins, and the 200 is only sent after the record is fsynced.
+// the memory update happen under s.mu, so of any number of concurrent
+// acquires exactly one wins and every queued loser already sees the winner's
+// lease. The 200 is sent only after the record is fsynced, but s.mu is
+// released while waiting so other requests (and the writer) make progress.
 func (s *store) acquire(cam, holder string, ttlMs int64) (code int, token int64, curHolder string, err error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if l, ok := s.leases[cam]; ok && s.nowMs() < l.expireMs {
+		s.mu.Unlock()
 		return http.StatusConflict, 0, l.holder, nil
 	}
 	token = s.maxTok[cam] + 1
 	exp := s.nowMs() + ttlMs
-	if err := s.append(leaseRec{Op: "a", Camera: cam, Holder: holder, Token: token, Expire: exp}); err != nil {
+	p, err := s.enqueue(leaseRec{Op: "a", Camera: cam, Holder: holder, Token: token, Expire: exp})
+	if err != nil {
+		s.mu.Unlock()
 		return http.StatusInternalServerError, 0, "", err
 	}
 	s.leases[cam] = lease{holder: holder, token: token, expireMs: exp}
 	s.maxTok[cam] = token
+	s.mu.Unlock()
+	if err := <-p.done; err != nil {
+		return http.StatusInternalServerError, 0, "", err
+	}
 	return http.StatusOK, token, "", nil
 }
 
 // renew extends the current unexpired lease for holder+token.
 func (s *store) renew(cam, holder string, token, ttlMs int64) (int, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	l, ok := s.leases[cam]
 	if !ok || l.holder != holder || l.token != token || s.nowMs() >= l.expireMs {
+		s.mu.Unlock()
 		return http.StatusConflict, nil
 	}
 	exp := s.nowMs() + ttlMs
-	if err := s.append(leaseRec{Op: "u", Camera: cam, Holder: holder, Token: token, Expire: exp}); err != nil {
+	p, err := s.enqueue(leaseRec{Op: "u", Camera: cam, Holder: holder, Token: token, Expire: exp})
+	if err != nil {
+		s.mu.Unlock()
 		return http.StatusInternalServerError, err
 	}
 	l.expireMs = exp
 	s.leases[cam] = l
+	s.mu.Unlock()
+	if err := <-p.done; err != nil {
+		return http.StatusInternalServerError, err
+	}
 	return http.StatusOK, nil
 }
 
@@ -160,15 +271,21 @@ func (s *store) renew(cam, holder string, token, ttlMs int64) (int, error) {
 // token counter stays raised, so the next acquire gets a strictly newer token.
 func (s *store) release(cam, holder string, token int64) (int, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	l, ok := s.leases[cam]
 	if !ok || l.holder != holder || l.token != token || s.nowMs() >= l.expireMs {
+		s.mu.Unlock()
 		return http.StatusConflict, nil
 	}
-	if err := s.append(leaseRec{Op: "r", Camera: cam}); err != nil {
+	p, err := s.enqueue(leaseRec{Op: "r", Camera: cam})
+	if err != nil {
+		s.mu.Unlock()
 		return http.StatusInternalServerError, err
 	}
 	delete(s.leases, cam)
+	s.mu.Unlock()
+	if err := <-p.done; err != nil {
+		return http.StatusInternalServerError, err
+	}
 	return http.StatusOK, nil
 }
 

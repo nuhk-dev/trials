@@ -468,6 +468,105 @@ func TestConcurrentAcquireExactlyOneWinner(t *testing.T) {
 	}
 }
 
+// Many simultaneous acquires with distinct holders: exactly one wins, and
+// every 409 names the winner in the spec shape {holder}.
+func TestOneWinnerUnderContention(t *testing.T) {
+	ts, _ := newTest(t)
+	const n = 64
+	var ok, conflict int32
+	var wg sync.WaitGroup
+	codes := make([]int, n)
+	holders := make([]string, n)
+	tokens := make([]float64, n)
+	winner := ""
+	var wmu sync.Mutex
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			h := fmt.Sprintf("h%02d", i)
+			code, out := postJSON(t, ts, "/acquire", fmt.Sprintf(`{"camera":"hot","holder":%q,"ttl_ms":60000}`, h))
+			codes[i] = code
+			switch code {
+			case 200:
+				tokens[i] = num(out, "token")
+				wmu.Lock()
+				if winner != "" {
+					t.Errorf("second winner %s alongside %s", h, winner)
+				}
+				winner = h
+				wmu.Unlock()
+				atomic.AddInt32(&ok, 1)
+			case 409:
+				holders[i] = str(out, "holder")
+				atomic.AddInt32(&conflict, 1)
+			default:
+				t.Errorf("unexpected acquire code %d", code)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if ok != 1 || conflict != n-1 || winner == "" {
+		t.Fatalf("want exactly 1 winner, got ok=%d conflict=%d", ok, conflict)
+	}
+	if tokens200 := tokens[firstIndex(codes, 200)]; tokens200 != 1 {
+		t.Fatalf("winner token: want 1, got %v", tokens200)
+	}
+	for i, c := range codes {
+		if c == 409 && holders[i] != winner {
+			t.Errorf("409 from %d names %q, want winner %q", i, holders[i], winner)
+		}
+	}
+	code, out := do(t, ts, http.MethodGet, "/lease?camera=hot", "")
+	if code != 200 || str(out, "holder") != winner || num(out, "token") != 1 {
+		t.Fatalf("lease after contention: %d %v, want %s", code, out, winner)
+	}
+}
+
+func firstIndex(a []int, v int) int {
+	for i, x := range a {
+		if x == v {
+			return i
+		}
+	}
+	return -1
+}
+
+// Same burst but with a pretend slow disk (30 ms per fsync). Serial
+// per-request fsyncs would need >= 3 s of just fsyncing; grouped commits
+// coalesce the burst into a handful, so everything must finish quickly and
+// still leave exactly one winner.
+func TestOneWinnerUnderSlowDisk(t *testing.T) {
+	ts, st := newTest(t)
+	st.syncDelay = 30 * time.Millisecond
+	const n = 100
+	var ok, conflict int32
+	var wg sync.WaitGroup
+	start := time.Now()
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			code, _ := postJSON(t, ts, "/acquire", fmt.Sprintf(`{"camera":"slow","holder":"h%03d","ttl_ms":60000}`, i))
+			switch code {
+			case 200:
+				atomic.AddInt32(&ok, 1)
+			case 409:
+				atomic.AddInt32(&conflict, 1)
+			default:
+				t.Errorf("unexpected acquire code %d", code)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if ok != 1 || conflict != n-1 {
+		t.Fatalf("want exactly 1 winner, got ok=%d conflict=%d", ok, conflict)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("contention burst took %v with 30ms fsync: appends are not being grouped", d)
+	}
+}
+
 func TestSlowClientDoesNotBlockOthers(t *testing.T) {
 	ts, _ := newTest(t)
 

@@ -1,14 +1,15 @@
 # Correctness notes
 
-- All state is an append-only log (leases.jsonl) in $DATA_DIR; on start it is
-  replayed to rebuild the in-memory maps.
-- A request is answered 200 only after its record is written and fsynced, so
-  kill -9 loses nothing acknowledged; a torn trailing line is truncated at
-  replay because it was by definition never answered 200.
+- All state is an append-only log (leases.jsonl) in $DATA_DIR, replayed at
+  start. A 200 is sent only after its record is written and fsynced, so
+  kill -9 loses nothing; the writer appends in one goroutine, so a torn
+  record can only be the last line, and replay truncates it.
 - Expiry is absolute wall-clock ms, so restarts neither lengthen nor shorten
   a lease; tokens are max(persisted)+1 per camera, so they only rise.
-- One mutex covers validate-check-append-apply, so of any number of
-  concurrent acquires exactly one wins, and losers see the winner's lease.
-- The lock is held only for a short fsync; each connection reads its body
-  (64 KiB cap, over it 413) before locking in its own goroutine, so slow or
-  silent clients block nobody and >10 acquires/s are easy.
+- One mutex covers validate-decide-apply, so of any number of concurrent
+  acquires exactly one wins; memory is updated at decision time under it, so
+  losers queued behind an in-flight fsync still see the winner and get 409.
+- A writer goroutine folds everything queued during one write+fsync into
+  that fsync (group commit), so a burst pays ~one fsync, on a slow disk too.
+- Each connection reads its body (64 KiB cap, over it 413) in its own
+  goroutine before locking, so slow or silent clients block nobody.

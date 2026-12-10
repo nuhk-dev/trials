@@ -109,7 +109,8 @@ func (s *server) acquire(w http.ResponseWriter, body []byte) {
 	if code == http.StatusOK {
 		writeJSON(w, code, map[string]int64{"token": token})
 	} else {
-		writeJSON(w, code, map[string]any{"error": "conflict", "holder": holder})
+		// Spec shape: 409 {holder} — exactly the current holder.
+		writeJSON(w, code, map[string]string{"holder": holder})
 	}
 }
 
