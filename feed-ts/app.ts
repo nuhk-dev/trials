@@ -178,7 +178,7 @@ function idxWriteSlot(st: Store, base: number, slot: number, a: number, b: numbe
   v[3] = d;
   let w = 0;
   while (w < ENTRY) {
-    const r = fs.pwriteSync(st.idxFd, st.ebuf, w, ENTRY - w, off + w);
+    const r = fs.writeSync(st.idxFd, st.ebuf, w, ENTRY - w, off + w);
     if (r <= 0) throw new Error('index write');
     w += r;
   }
@@ -257,7 +257,7 @@ function writeMeta(st: Store): void {
   metaEncode(st);
   let w = 0;
   while (w < PAGE) {
-    const r = fs.pwriteSync(st.idxFd, st.metaBuf, w, PAGE - w, w);
+    const r = fs.writeSync(st.idxFd, st.metaBuf, w, PAGE - w, w);
     if (r <= 0) throw new Error('meta write');
     w += r;
   }
