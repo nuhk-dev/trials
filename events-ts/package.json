@@ -8,7 +8,7 @@
   },
   "scripts": {
     "build": "tsc --noEmit",
-    "test": "node --test test/"
+    "test": "node --test"
   },
   "dependencies": {
     "pg": "^8.16.0"
