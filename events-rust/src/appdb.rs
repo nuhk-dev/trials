@@ -62,7 +62,7 @@ pub const ENSURE_ADMIN_SQL: &str = "INSERT INTO users (id, role) \
 // ---------- bounded pool ----------
 
 struct DbInner {
-    cfg: tokio_postgres::Config,
+    url: String,
     slots: Arc<Semaphore>, // at most 10 live connections, ever
     idle: Mutex<Vec<tokio_postgres::Client>>,
 }
@@ -75,10 +75,10 @@ pub struct Pool {
 }
 
 impl Pool {
-    pub fn new(cfg: tokio_postgres::Config) -> Pool {
+    pub fn new(url: String) -> Pool {
         Pool {
             inner: Arc::new(DbInner {
-                cfg,
+                url,
                 slots: Arc::new(Semaphore::new(10)),
                 idle: Mutex::new(Vec::new()),
             }),
@@ -87,20 +87,23 @@ impl Pool {
 
     async fn get(&self) -> Result<Pooled, ()> {
         let permit = self.inner.slots.clone().acquire_owned().await.map_err(|_| ())?;
-        // reuse an idle connection if one is still alive
-        let mut cand = self.inner.idle.lock().unwrap().pop();
-        while let Some(c) = cand.take() {
-            if c.is_valid() {
+        // reuse an idle connection, checking (cheaply, bounded) that it is
+        // still alive; a dead one is closed by dropping it here
+        for _ in 0..3 {
+            let Some(mut c) = self.inner.idle.lock().unwrap().pop() else {
+                break;
+            };
+            if alive(&mut c, Duration::from_millis(200)).await {
                 return Ok(Pooled {
                     permit,
                     inner: self.inner.clone(),
                     client: Some(c),
                 });
             }
-            cand = self.inner.idle.lock().unwrap().pop();
         }
-        let cfg = self.inner.cfg.clone();
-        let (client, conn) = cfg.connect(tokio_postgres::NoTls).await.map_err(|_| ())?;
+        let (client, conn) = tokio_postgres::connect(self.inner.url.as_str(), tokio_postgres::NoTls)
+            .await
+            .map_err(|_| ())?;
         tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -119,11 +122,16 @@ pub struct Pooled {
 }
 
 impl Pooled {
-    /// never hand this connection to anyone again (used when a request gave
-    /// up while it might still be busy)
-    fn discard(&mut self) {
-        self.client = None;
+    /// return it to the idle set (caller checked it is healthy)
+    fn put_back(mut self) {
+        if let Some(c) = self.client.take() {
+            if let Ok(mut idle) = self.inner.idle.lock() {
+                idle.push(c);
+            }
+        }
     }
+    /// never hand this connection to anyone again: dropping self closes it
+    fn discard(self) {}
 }
 
 impl Deref for Pooled {
@@ -138,22 +146,19 @@ impl DerefMut for Pooled {
     }
 }
 
-impl Drop for Pooled {
-    fn drop(&mut self) {
-        if let Some(c) = self.client.take() {
-            if c.is_valid() {
-                if let Ok(mut idle) = self.inner.idle.lock() {
-                    idle.push(c);
-                }
-            }
-            // anything else: dropping the client closes its connection
-        }
+fn alive(c: &mut tokio_postgres::Client, budget: Duration) -> impl Future<Output = bool> + Send + '_ {
+    async move {
+        tokio::time::timeout(budget, c.simple_query("SELECT 1"))
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false)
     }
 }
 
 /// Runs `f` on one pooled connection under one overall deadline (well under
-/// the 2 s the brief allows for 503). On timeout the connection is discarded
-/// so a connection that might still be busy is never reused.
+/// the 2 s the brief allows for 503). A connection whose request timed out is
+/// dropped (closing it) rather than reused dirty; one that answered an error
+/// is probed first.
 pub async fn db<T, F>(pool: &Pool, f: F) -> R<T>
 where
     T: Send + 'static,
@@ -169,15 +174,20 @@ where
     };
     let fut = f(&mut p);
     match tokio::time::timeout_at(deadline, fut).await {
-        Ok(r) => r,
-        Err(_) => {
-            let mut p = p;
-            // ask the server to stop what it is running, then throw away
-            // this connection instead of risking a dirty one in the pool
-            {
-                let mut ct = p.cancel_token();
-                let _ = tokio::time::timeout(Duration::from_millis(250), ct.cancel()).await;
+        Ok(Ok(v)) => {
+            p.put_back();
+            Ok(v)
+        }
+        Ok(Err(e)) => {
+            // keep the connection only while the database is still talking on it
+            if alive(&mut p, Duration::from_millis(250)).await {
+                p.put_back();
+            } else {
+                p.discard();
             }
+            Err(e)
+        }
+        Err(_) => {
             p.discard();
             Err(App::Unavailable)
         }

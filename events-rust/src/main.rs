@@ -19,8 +19,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn build_pool(url: &str) -> Result<Pool, Box<dyn std::error::Error + Send + Sync>> {
-    let cfg: tokio_postgres::Config = url.parse()?;
-    Ok(Pool::new(cfg))
+    if url.trim().is_empty() {
+        return Err("DATABASE_URL is empty".into());
+    }
+    Ok(Pool::new(url.to_string()))
 }
 
 #[tokio::main]
