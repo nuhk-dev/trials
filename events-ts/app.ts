@@ -292,8 +292,9 @@ export function createApp(opts: AppOpts) {
   }
 
   async function ensureSchema(): Promise<void> {
-    const c = await pool.connect();
+    let c: PoolClient | null = null;
     try {
+      c = await pool.connect();
       await c.query('SELECT pg_advisory_lock($1)', [SCHEMA_LOCK]);
       try {
         for (const ddl of DDL) await c.query(ddl);
@@ -301,11 +302,11 @@ export function createApp(opts: AppOpts) {
         try { await c.query('SELECT pg_advisory_unlock($1)', [SCHEMA_LOCK]); } catch { /* ignore */ }
       }
       schemaReady = true;
-    } catch (e: any) {
+    } catch {
       lastDown = Date.now();
       throw new DbDownError();
     } finally {
-      c.release();
+      if (c) c.release();
     }
   }
 

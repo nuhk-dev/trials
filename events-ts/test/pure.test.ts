@@ -105,7 +105,8 @@ test('cursor round-trips; garbage decodes to null', () => {
 });
 
 function hit(h: unknown): any {
-  assert.notEqual((h as any).status, undefined, 'expected a route hit, got ' + JSON.stringify(h));
+  assert.equal((h as any).status, undefined, 'expected a route hit, got ' + JSON.stringify(h));
+  assert.ok(typeof (h as any).handler === 'string', 'expected a handler, got ' + JSON.stringify(h));
   return h as any;
 }
 function miss(h: unknown): any {
