@@ -1,0 +1,4 @@
+starlette==0.46.2
+uvicorn==0.34.2
+asyncpg==0.30.0
+httpx==0.28.1
