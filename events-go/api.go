@@ -179,8 +179,8 @@ func (e *errWrap) Write(p []byte) (int, error) {
 	if !e.wrote {
 		e.wrote = true
 		if e.Header().Get("X-Api") == "" {
-			e.ResponseWriter.WriteHeader(e.status)
 			e.Header().Set("Content-Type", "application/json")
+			e.ResponseWriter.WriteHeader(e.status)
 			b, _ := json.Marshal(map[string]string{"error": http.StatusText(e.status)})
 			return e.ResponseWriter.Write(b)
 		}
@@ -507,7 +507,6 @@ type httpResult struct {
 func (s *server) postOnce(ctx context.Context, user, key, hash string, in *eventInput) (httpResult, bool, error) {
 	var out *httpResult
 	err := s.inTx(ctx, pgx.ReadCommitted, func(tx pgx.Tx) error {
-		own := key == ""
 		if key != "" {
 			tag, err := tx.Exec(ctx,
 				`INSERT INTO idempotency("user", "key", body_hash) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`,
@@ -515,9 +514,7 @@ func (s *server) postOnce(ctx context.Context, user, key, hash string, in *event
 			if err != nil {
 				return err
 			}
-			if tag.RowsAffected() == 1 {
-				own = true
-			} else {
+			if tag.RowsAffected() == 0 {
 				var bh, eid string
 				var expired bool
 				err := tx.QueryRow(ctx,
@@ -535,7 +532,6 @@ func (s *server) postOnce(ctx context.Context, user, key, hash string, in *event
 					if _, err := tx.Exec(ctx, `DELETE FROM idempotency WHERE "user"=$1 AND "key"=$2`, user, key); err != nil {
 						return err
 					}
-					own = true
 				case bh != hash:
 					out = &httpResult{409, map[string]string{"error": "Idempotency-Key already used with another body"}}
 					return nil
@@ -549,7 +545,6 @@ func (s *server) postOnce(ctx context.Context, user, key, hash string, in *event
 						if _, err := tx.Exec(ctx, `DELETE FROM idempotency WHERE "user"=$1 AND "key"=$2`, user, key); err != nil {
 							return err
 						}
-						own = true
 					} else if err != nil {
 						return err
 					} else {

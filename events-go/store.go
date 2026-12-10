@@ -44,7 +44,6 @@ func newPool(url string) (*pgxpool.Pool, error) {
 	}
 	cfg.MaxConns = 10
 	cfg.MinConns = 0
-	cfg.WaitTimeout = 1 * time.Second
 	cfg.HealthCheckPeriod = time.Second
 	cfg.MaxConnIdleTime = 30 * time.Second
 	cfg.MaxConnLifetime = 5 * time.Minute
