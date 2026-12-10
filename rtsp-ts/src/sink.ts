@@ -75,6 +75,7 @@ export class SinkClient {
   private sentCfgKey: string | null = null;
   private needKey = true;
   private pacing = false;
+  private connected = false; // only write after 'connect'; 'connect' restarts H/C/keyframe
 
   private inflight = 0; // written to the socket, not yet flushed
   private readonly camera: string;
@@ -108,6 +109,7 @@ export class SinkClient {
       this.sentH = false;
       this.sentCfgKey = null;
       this.pacing = false;
+      this.connected = true;
       this.pruneToKey();
       this.drain();
     });
@@ -123,6 +125,7 @@ export class SinkClient {
       this.sock = null;
       this.inflight = 0;
       this.pacing = false;
+      this.connected = false;
       if (!this.ended && !this.reopening && !this.retryTimer) {
         this.retryTimer = setTimeout(() => {
           this.retryTimer = null;
@@ -219,7 +222,7 @@ export class SinkClient {
 
   private drain(): void {
     const sock = this.sock;
-    if (!sock || this.pacing) return;
+    if (!sock || !this.connected || this.pacing) return;
     for (;;) {
       if (this.queue.length === 0) break;
       const head = this.queue[0];
@@ -232,13 +235,17 @@ export class SinkClient {
       if (!this.sentH) {
         if (this.epoch === null || !this.dims || !this.sps || !this.pps) break;
         const h = { camera: this.camera, epoch: this.epoch, width: this.dims.width, height: this.dims.height };
-        this.queue.unshift({ buf: msg('H', Buffer.from(JSON.stringify(h), 'utf8')), isKey: null });
+        const hbuf = msg('H', Buffer.from(JSON.stringify(h), 'utf8'));
+        this.queue.unshift({ buf: hbuf, isKey: null });
+        this.queuedBytes += hbuf.length;
         this.sentH = true;
         continue;
       }
       if (this.sentCfgKey !== this.cfgKey()) {
         if (!this.sps || !this.pps) break;
-        this.queue.unshift({ buf: msg('C', buildC(this.sps, this.pps)), isKey: null });
+        const cbuf = msg('C', buildC(this.sps, this.pps));
+        this.queue.unshift({ buf: cbuf, isKey: null });
+        this.queuedBytes += cbuf.length;
         this.sentCfgKey = this.cfgKey();
         continue;
       }
