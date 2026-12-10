@@ -187,6 +187,10 @@ impl<'a> P<'a> {
         Some(v)
     }
     fn value(&mut self) -> Option<JV> {
+        // Skip whitespace between ':' and the value. Clients like Python's
+        // json.dumps emit `{"k": v}` with a space after every colon; without
+        // this the whole body fails to parse and every POST gets a 400.
+        self.ws();
         match self.peek()? {
             b'"' => self.string().map(JV::Str),
             b'{' | b'[' => {
@@ -1208,6 +1212,180 @@ mod tests {
         assert_eq!(get(port, "/lease?camera=%E6%97%A5%E6%9C%AC").0, 200);
     }
 
+    // Python's json.dumps (used by `requests.post(..., json=...)`) puts a space
+    // after every ':' and ','. These tests run the whole API through spaced
+    // bodies so a parser regression on that exact format fails loudly.
+
+    fn jstr(v: &str) -> String {
+        let mut o = String::from("\"");
+        for c in v.chars() {
+            match c {
+                '"' => o.push_str("\\\""),
+                '\\' => o.push_str("\\\\"),
+                '\n' => o.push_str("\\n"),
+                '\t' => o.push_str("\\t"),
+                c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+                c => o.push(c),
+            }
+        }
+        o.push('"');
+        o
+    }
+
+    fn dumps_acquire(cam: &str, holder: &str, ttl: u64) -> String {
+        format!("{{\"camera\": {}, \"holder\": {}, \"ttl_ms\": {}}}", jstr(cam), jstr(holder), ttl)
+    }
+
+    fn dumps_release(cam: &str, holder: &str, tok: u64) -> String {
+        format!("{{\"camera\": {}, \"holder\": {}, \"token\": {}}}", jstr(cam), jstr(holder), tok)
+    }
+
+    fn dumps_write(cam: &str, tok: u64) -> String {
+        format!("{{\"camera\": {}, \"token\": {}, \"seq\": {}}}", jstr(cam), tok, tok)
+    }
+
+    fn tok_of(body: &str) -> u64 {
+        let m = parse_object(body).expect("json body");
+        match m.get("token") {
+            Some(JV::Int(v)) if *v >= 1 => *v as u64,
+            _ => panic!("no token in {:?}", body),
+        }
+    }
+
+    fn holder_of(body: &str) -> Option<String> {
+        let m = parse_object(body)?;
+        match m.get("holder") {
+            Some(JV::Str(s)) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn json_parse_with_spaces() {
+        let m = parse_object("{\"camera\": \"c1\", \"holder\": \"h0\", \"ttl_ms\": 5000}").unwrap();
+        assert_eq!(get_str(&m, "camera"), Some("c1"));
+        assert_eq!(get_str(&m, "holder"), Some("h0"));
+        assert_eq!(get_ttl(&m), Some(5000));
+        let m = parse_object("{\n\t\"ttl_ms\" :\t5 ,\n \"camera\":\r\n \"c\" , \"x\" : [ 1 , { \"y\" : 2 } ] }").unwrap();
+        assert_eq!(get_ttl(&m), Some(5));
+        assert_eq!(get_str(&m, "camera"), Some("c"));
+        // still strict about types
+        let m = parse_object("{\"ttl_ms\": \"1000\"}").unwrap();
+        assert_eq!(get_ttl(&m), None);
+        let m = parse_object("{\"ttl_ms\": 1.5}").unwrap();
+        assert_eq!(get_ttl(&m), None);
+    }
+
+    #[test]
+    fn spaced_bodies_full_api() {
+        let d = tmpdir("s1");
+        let port = spawn_server(d);
+        // get_lease with no lease: 404
+        assert_eq!(get(port, "/lease?camera=c1").0, 404);
+        // acquire by a: 200, token rises
+        let (code, body) = post(port, "/acquire", &dumps_acquire("c1", "a", 400));
+        assert_eq!(code, 200, "spaced acquire got {}: {}", code, body);
+        let t1 = tok_of(&body);
+        assert_eq!(t1, 1);
+        // conflict names holder
+        let (code, body) = post(port, "/acquire", &dumps_acquire("c1", "b", 400));
+        assert_eq!((code, holder_of(&body).as_deref()), (409, Some("a")));
+        // same holder cannot take twice
+        assert_eq!(post(port, "/acquire", &dumps_acquire("c1", "a", 400)).0, 409);
+        // cameras independent
+        assert_eq!(post(port, "/acquire", &dumps_acquire("c2", "a", 60000)).0, 200);
+        // write with current token ok, older/newer refused (fence + future token)
+        assert_eq!(post(port, "/write", &dumps_write("c1", t1)).0, 200);
+        assert_eq!(post(port, "/write", &dumps_write("c1", t1 + 1)).0, 409);
+        // renew with wrong token 409, right token 200
+        assert_eq!(
+            post(port, "/renew", &format!("{{\"camera\": \"c1\", \"holder\": \"a\", \"token\": {}, \"ttl_ms\": 60000}}", t1 + 1)).0,
+            409
+        );
+        assert_eq!(
+            post(port, "/renew", &format!("{{\"camera\": \"c1\", \"holder\": \"a\", \"token\": {}, \"ttl_ms\": 60000}}", t1)).0,
+            200
+        );
+        // lease_survives-style renew then GET shows the token
+        let (code, body) = get(port, "/lease?camera=c1");
+        assert_eq!(code, 200);
+        assert_eq!(holder_of(&body).as_deref(), Some("a"));
+        assert_eq!(tok_of(&body), t1);
+        // release by the wrong holder or wrong token: 409, lease still held
+        assert_eq!(post(port, "/release", &dumps_release("c1", "b", t1)).0, 409);
+        assert_eq!(post(port, "/release", &dumps_release("c1", "a", t1 + 1)).0, 409);
+        assert_eq!(post(port, "/acquire", &dumps_acquire("c1", "b", 60000)).0, 409);
+        // correct release: 200, camera free
+        assert_eq!(post(port, "/release", &dumps_release("c1", "a", t1)).0, 200);
+        assert_eq!(get(port, "/lease?camera=c1").0, 404);
+        assert_eq!(post(port, "/acquire", &dumps_acquire("c1", "b", 60000)).0, 200);
+        // bad input is 400 even in spaced form; normal acquire still works after
+        let bad = [
+            "",
+            "{",
+            "[]",
+            "null",
+            "{\"camera\": \"\", \"holder\": \"a\", \"ttl_ms\": 1000}",
+            "{\"camera\": \"c9\", \"holder\": \"\", \"ttl_ms\": 1000}",
+            "{\"camera\": \"c9\", \"holder\": \"a\"}",
+            "{\"camera\": \"c9\", \"holder\": \"a\", \"ttl_ms\": 0}",
+            "{\"camera\": \"c9\", \"holder\": \"a\", \"ttl_ms\": -5}",
+            "{\"camera\": \"c9\", \"holder\": \"a\", \"ttl_ms\": \"1000\"}",
+            "{\"camera\": \"c9\", \"holder\": \"a\", \"ttl_ms\": 1.5}",
+            "{\"camera\": \"c9\", \"holder\": \"a\", \"ttl_ms\": 86400001}",
+            "{\"camera\": 5, \"holder\": \"a\", \"ttl_ms\": 1000}",
+            &format!("{{\"camera\": \"{}\", \"holder\": \"a\", \"ttl_ms\": 1000}}", "x".repeat(201)),
+        ];
+        for b in bad {
+            assert_eq!(post(port, "/acquire", b).0, 400, "bad body {:?}", b);
+        }
+        assert_eq!(post(port, "/acquire", &dumps_acquire("ok-after-bad", "a", 60000)).0, 200);
+    }
+
+    #[test]
+    fn spaced_tokens_only_rise_with_release() {
+        let d = tmpdir("s2");
+        let port = spawn_server(d);
+        let mut prev = 0;
+        for i in 0..6 {
+            let (code, body) = post(port, "/acquire", &dumps_acquire("c1", &format!("h{}", i), 5000));
+            assert_eq!(code, 200);
+            let t = tok_of(&body);
+            assert!(t > prev, "token {} did not rise past {}", t, prev);
+            prev = t;
+            assert_eq!(post(port, "/release", &dumps_release("c1", &format!("h{}", i), t)).0, 200);
+        }
+    }
+
+    #[test]
+    fn spaced_odd_names() {
+        let d = tmpdir("s3");
+        let port = spawn_server(d.clone());
+        for cam in ["../../etc/passwd", "a/b", "a b", "ünï", "x';drop table", "\u{0}z", "CON", "."] {
+            let (code, _) = post(port, "/acquire", &dumps_acquire(cam, "a", 60000));
+            assert_eq!(code, 200, "camera {:?}", cam);
+            let (code2, body2) = post(port, "/acquire", &dumps_acquire(cam, "b", 60000));
+            assert_eq!((code2, holder_of(&body2).as_deref()), (409, Some("a")), "camera {:?}", cam);
+        }
+        // durable + safe after reopen from the log
+        drop(Store::open(&d)); // simulate restart: replays + compacts
+        let st = Store::open(&d).unwrap();
+        for cam in ["../../etc/passwd", "a/b", "ünï", "\u{0}z"] {
+            assert_eq!(st.get(cam, now_ms()).map(|l| l.0), Some("a".to_string()), "camera {:?}", cam);
+        }
+    }
+
+    #[test]
+    fn many_acquires_spaced() {
+        let d = tmpdir("s4");
+        let port = spawn_server(d);
+        for i in 0..60 {
+            let (code, body) = post(port, "/acquire", &dumps_acquire(&format!("m{}", i), "a", 60000));
+            assert_eq!(code, 200, "m{}", i);
+            assert_eq!(tok_of(&body), 1);
+        }
+    }
+
     #[test]
     fn oversize_body_413() {
         let d = tmpdir("h2");
@@ -1230,7 +1408,7 @@ mod tests {
         let mut handles = Vec::new();
         for i in 0..20 {
             let h = thread::spawn(move || {
-                post(port, "/acquire", &format!("{{\"camera\":\"big\",\"holder\":\"h{}\",\"ttl_ms\":60000}}", i))
+                post(port, "/acquire", &dumps_acquire("big", &format!("h{}", i), 60000))
             });
             handles.push(h);
         }
