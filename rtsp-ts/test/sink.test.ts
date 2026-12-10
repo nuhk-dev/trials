@@ -61,7 +61,12 @@ test('a config change sends C before the next frame', async () => {
     await waitFor(() => rec.conns[0]?.msgs.length === 3, 1500, 'first batch');
     sink.provideConfig(null, pps2);
     sink.pushFrame(keyFrame());
-    await waitFor(() => rec.conns[0].msgs.length === 5, 1500, 'C + F');
+    try {
+      await waitFor(() => rec.conns[0].msgs.length === 5, 1500, 'C + F');
+    } catch (e) {
+      const got = rec.conns.map((c) => `[${c.msgs.map((m) => m.type).join(',')}]`).join(' ');
+      throw new Error(`${e.message}: conns=${got} pending=${sink.pending()}`);
+    }
     const c2 = decode(rec.conns[0].msgs[3]);
     assert.equal(c2.type, 'C');
     if (c2.type === 'C') assert.deepEqual(c2.pps, pps2);
