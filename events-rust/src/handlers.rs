@@ -123,7 +123,7 @@ pub async fn put_user(
                         tx.execute("SELECT pg_advisory_xact_lock($1)", &[&ADV_LOCK])
                             .await?;
                         let n: i64 = tx
-                            .query_one("SELECT count(*) FROM users WHERE role = 'admin'")
+                            .query_one("SELECT count(*) FROM users WHERE role = 'admin'", &[])
                             .await?
                             .get(0);
                         if n <= 1 {
@@ -183,7 +183,7 @@ pub async fn del_user(
                 tx.execute("SELECT pg_advisory_xact_lock($1)", &[&ADV_LOCK])
                     .await?;
                 let n: i64 = tx
-                    .query_one("SELECT count(*) FROM users WHERE role = 'admin'")
+                    .query_one("SELECT count(*) FROM users WHERE role = 'admin'", &[])
                     .await?
                     .get(0);
                 if n <= 1 {
@@ -413,10 +413,11 @@ pub async fn patch_event(
 ) -> R<(StatusCode, Json<Value>)> {
     let c = ctx_of(&st, &headers).await?;
     // does the event exist and may the caller manage it?
+    let id_check = id.clone();
     let cam = db(&st.pool, move |cli| {
         Box::pin(async move {
             let r = cli
-                .query_opt("SELECT camera FROM events WHERE id = $1", &[&id])
+                .query_opt("SELECT camera FROM events WHERE id = $1", &[&id_check])
                 .await?;
             Ok(r.map(|r| r.get::<_, String>(0)))
         })
@@ -467,10 +468,11 @@ pub async fn del_event(
     Path(id): Path<String>,
 ) -> R<(StatusCode, Json<Value>)> {
     let c = ctx_of(&st, &headers).await?;
+    let id_check = id.clone();
     let cam = db(&st.pool, move |cli| {
         Box::pin(async move {
             let r = cli
-                .query_opt("SELECT camera FROM events WHERE id = $1", &[&id])
+                .query_opt("SELECT camera FROM events WHERE id = $1", &[&id_check])
                 .await?;
             Ok(r.map(|r| r.get::<_, String>(0)))
         })

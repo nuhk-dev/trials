@@ -30,11 +30,6 @@ impl From<tokio_postgres::Error> for App {
     }
 }
 
-impl From<deadpool_postgres::PoolError> for App {
-    fn from(_: deadpool_postgres::PoolError) -> Self {
-        App::Unavailable
-    }
-}
 
 impl IntoResponse for App {
     fn into_response(self) -> Response {

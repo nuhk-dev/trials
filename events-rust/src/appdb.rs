@@ -1,16 +1,18 @@
-//! Database plumbing: the bounded pool, the per-request deadline wrapper,
-//! schema bootstrap and the caller context (role + grants) read fresh on
-//! every request so user/grant changes apply to the next request instantly.
+//! Database plumbing: a small pool bounded at 10 connections, the
+//! per-request deadline wrapper, schema bootstrap, and the caller context
+//! (role + grants) read fresh on every request so user/grant changes apply
+//! to the next request instantly, in every running copy.
 
 use crate::error::{App, R};
 use crate::validate::Role;
 use axum::http::StatusCode;
-use deadpool_postgres::Pool;
 use std::collections::HashMap;
 use std::future::Future;
+use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 pub struct State {
@@ -21,46 +23,137 @@ pub struct State {
 /// advisory lock key protecting "there is always at least one admin"
 pub const ADV_LOCK: i64 = 776_512_345;
 
-pub const DDL: &str = "
-CREATE TABLE IF NOT EXISTS users (
-  id text PRIMARY KEY,
-  role text NOT NULL CHECK (role IN ('admin','member','device'))
-);
-CREATE TABLE IF NOT EXISTS grants (
-  \"user\" text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  camera text NOT NULL,
-  level text NOT NULL CHECK (level IN ('view','manage')),
-  PRIMARY KEY (\"user\", camera)
-);
-CREATE TABLE IF NOT EXISTS events (
-  id text PRIMARY KEY,
-  camera text NOT NULL,
-  at bigint NOT NULL CHECK (at >= 0),
-  kind text NOT NULL CHECK (kind IN ('person','vehicle','animal','motion')),
-  labels text[] NOT NULL DEFAULT '{}',
-  note text NOT NULL DEFAULT '',
-  version bigint NOT NULL DEFAULT 1 CHECK (version >= 1)
-);
-CREATE TABLE IF NOT EXISTS idem (
-  \"user\" text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  key text NOT NULL,
-  body text NOT NULL,
-  event_id text NOT NULL,
-  created_at timestamptz NOT NULL DEFAULT now(),
-  PRIMARY KEY (\"user\", key)
-);
-CREATE INDEX IF NOT EXISTS events_at_id ON events (at DESC, id);
-CREATE INDEX IF NOT EXISTS events_cam_at ON events (camera, at DESC, id);
-";
+pub const DDL: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS users (
+       id text PRIMARY KEY,
+       role text NOT NULL CHECK (role IN ('admin','member','device'))
+     )",
+    "CREATE TABLE IF NOT EXISTS grants (
+       \"user\" text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+       camera text NOT NULL,
+       level text NOT NULL CHECK (level IN ('view','manage')),
+       PRIMARY KEY (\"user\", camera)
+     )",
+    "CREATE TABLE IF NOT EXISTS events (
+       id text PRIMARY KEY,
+       camera text NOT NULL,
+       at bigint NOT NULL CHECK (at >= 0),
+       kind text NOT NULL CHECK (kind IN ('person','vehicle','animal','motion')),
+       labels text[] NOT NULL DEFAULT '{}',
+       note text NOT NULL DEFAULT '',
+       version bigint NOT NULL DEFAULT 1 CHECK (version >= 1)
+     )",
+    "CREATE TABLE IF NOT EXISTS idem (
+       \"user\" text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+       key text NOT NULL,
+       body text NOT NULL,
+       event_id text NOT NULL,
+       created_at timestamptz NOT NULL DEFAULT now(),
+       PRIMARY KEY (\"user\", key)
+     )",
+    "CREATE INDEX IF NOT EXISTS events_at_id ON events (at DESC, id)",
+    "CREATE INDEX IF NOT EXISTS events_cam_at ON events (camera, at DESC, id)",
+];
 
 /// creates $ADMIN as admin only while the users table holds no users
-pub const ENSURE_ADMIN_SQL: &str =
-    "INSERT INTO users (id, role) SELECT $1, 'admin' WHERE NOT EXISTS (SELECT 1 FROM users) ON CONFLICT (id) DO NOTHING";
+pub const ENSURE_ADMIN_SQL: &str = "INSERT INTO users (id, role) \
+     SELECT $1, 'admin' WHERE NOT EXISTS (SELECT 1 FROM users) ON CONFLICT (id) DO NOTHING";
+
+// ---------- bounded pool ----------
+
+struct DbInner {
+    cfg: tokio_postgres::Config,
+    slots: Arc<Semaphore>, // at most 10 live connections, ever
+    idle: Mutex<Vec<tokio_postgres::Client>>,
+}
+
+/// A pool of at most 10 PostgreSQL connections, created lazily, reused while
+/// valid, and discarded the moment they turn bad or a request gives up on
+/// them — so a database that comes back is picked up without a restart.
+pub struct Pool {
+    inner: Arc<DbInner>,
+}
+
+impl Pool {
+    pub fn new(cfg: tokio_postgres::Config) -> Pool {
+        Pool {
+            inner: Arc::new(DbInner {
+                cfg,
+                slots: Arc::new(Semaphore::new(10)),
+                idle: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    async fn get(&self) -> Result<Pooled, ()> {
+        let permit = self.inner.slots.clone().acquire_owned().await.map_err(|_| ())?;
+        // reuse an idle connection if one is still alive
+        let mut cand = self.inner.idle.lock().unwrap().pop();
+        while let Some(c) = cand.take() {
+            if c.is_valid() {
+                return Ok(Pooled {
+                    permit,
+                    inner: self.inner.clone(),
+                    client: Some(c),
+                });
+            }
+            cand = self.inner.idle.lock().unwrap().pop();
+        }
+        let cfg = self.inner.cfg.clone();
+        let (client, conn) = cfg.connect(tokio_postgres::NoTls).await.map_err(|_| ())?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(Pooled {
+            permit,
+            inner: self.inner.clone(),
+            client: Some(client),
+        })
+    }
+}
+
+pub struct Pooled {
+    permit: OwnedSemaphorePermit,
+    inner: Arc<DbInner>,
+    client: Option<tokio_postgres::Client>,
+}
+
+impl Pooled {
+    /// never hand this connection to anyone again (used when a request gave
+    /// up while it might still be busy)
+    fn discard(&mut self) {
+        self.client = None;
+    }
+}
+
+impl Deref for Pooled {
+    type Target = tokio_postgres::Client;
+    fn deref(&self) -> &tokio_postgres::Client {
+        self.client.as_ref().unwrap()
+    }
+}
+impl DerefMut for Pooled {
+    fn deref_mut(&mut self) -> &mut tokio_postgres::Client {
+        self.client.as_mut().unwrap()
+    }
+}
+
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        if let Some(c) = self.client.take() {
+            if c.is_valid() {
+                if let Ok(mut idle) = self.inner.idle.lock() {
+                    idle.push(c);
+                }
+            }
+            // anything else: dropping the client closes its connection
+        }
+    }
+}
 
 /// Runs `f` on one pooled connection under one overall deadline (well under
-/// the 2 s the brief allows for 503). On timeout the in-flight query is
-/// cancelled and the connection is detached (closed, never reused) so a
-/// connection stuck mid-transaction can never poison the pool.
+/// the 2 s the brief allows for 503). On timeout the connection is discarded
+/// so a connection that might still be busy is never reused.
 pub async fn db<T, F>(pool: &Pool, f: F) -> R<T>
 where
     T: Send + 'static,
@@ -69,28 +162,35 @@ where
         + 'static,
 {
     let deadline = Instant::now() + Duration::from_millis(1600);
-    let mut obj = match tokio::time::timeout_at(deadline, pool.get()).await {
+    let mut p = match tokio::time::timeout_at(deadline, pool.get()).await {
         Err(_) => return Err(App::Unavailable),
         Ok(Err(_)) => return Err(App::Unavailable),
-        Ok(Ok(o)) => o,
+        Ok(Ok(p)) => p,
     };
-    let fut = f(&mut obj);
+    let fut = f(&mut p);
     match tokio::time::timeout_at(deadline, fut).await {
         Ok(r) => r,
         Err(_) => {
-            let mut ct = obj.cancel_token();
-            let _ = tokio::time::timeout(Duration::from_millis(250), ct.cancel_attempt()).await;
-            let _ = obj.detach();
+            let mut p = p;
+            // ask the server to stop what it is running, then throw away
+            // this connection instead of risking a dirty one in the pool
+            {
+                let mut ct = p.cancel_token();
+                let _ = tokio::time::timeout(Duration::from_millis(250), ct.cancel()).await;
+            }
+            p.discard();
             Err(App::Unavailable)
         }
     }
 }
 
+// ---------- caller context ----------
+
 #[derive(Clone)]
 pub struct Ctx {
     pub id: String,
     pub role: Role,
-    pub view_all: bool,  // a grant on '*'
+    pub view_all: bool,   // a grant on '*'
     pub manage_all: bool, // a manage grant on '*'
     /// specific cameras -> grants manage (view is implied by presence)
     pub cams: HashMap<String, bool>,
@@ -156,11 +256,15 @@ pub async fn load_ctx(pool: &Pool, id: &str, admin: &str) -> R<Ctx> {
     .await
 }
 
+// ---------- bootstrap ----------
+
 pub async fn init_once(st: &Arc<State>) {
     let admin = st.admin.clone();
     let _ = db(&st.pool, move |c| {
         Box::pin(async move {
-            c.batch(DDL).await?;
+            for stmt in DDL {
+                c.execute(*stmt, &[]).await?;
+            }
             c.execute(ENSURE_ADMIN_SQL, &[&admin]).await?;
             Ok(())
         })

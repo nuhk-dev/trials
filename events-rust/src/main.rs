@@ -10,20 +10,17 @@ mod error;
 mod handlers;
 mod validate;
 
-use crate::appdb::{init_loop, init_once, State};
+use crate::appdb::{init_loop, init_once, Pool, State};
 use crate::validate::valid_name;
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{get, patch, post, put};
 use axum::Router;
-use deadpool_postgres::Pool;
 use std::sync::Arc;
 use std::time::Duration;
 
 fn build_pool(url: &str) -> Result<Pool, Box<dyn std::error::Error + Send + Sync>> {
-    let cfg = deadpool_postgres::Config::from_url(url)?;
-    let mgr = deadpool_postgres::Manager::new::<tokio_postgres::NoTls>(cfg)?;
-    // at most 10 database connections, ever
-    Ok(deadpool_postgres::Pool::builder().max_size(10).build(mgr)?)
+    let cfg: tokio_postgres::Config = url.parse()?;
+    Ok(Pool::new(cfg))
 }
 
 #[tokio::main]
@@ -64,33 +61,49 @@ async fn main() {
     axum::serve(listener, app).await.expect("serve");
 }
 
+/// wrong method on a known path is 405; every verb a path does not serve
+/// gets this handler explicitly (axum 0.7 gives no JSON 405 otherwise)
 pub fn router(st: Arc<State>) -> Router {
     Router::new()
-        .route("/me", get(handlers::me).method_not_allowed_fallback(handlers::method_not_allowed))
+        .route(
+            "/me",
+            get(handlers::me)
+                .post(handlers::method_not_allowed)
+                .put(handlers::method_not_allowed)
+                .patch(handlers::method_not_allowed)
+                .delete(handlers::method_not_allowed),
+        )
         .route(
             "/users/:id",
             put(handlers::put_user)
                 .delete(handlers::del_user)
-                .method_not_allowed_fallback(handlers::method_not_allowed),
+                .get(handlers::method_not_allowed)
+                .post(handlers::method_not_allowed)
+                .patch(handlers::method_not_allowed),
         )
         .route(
             "/grants",
             put(handlers::put_grant)
                 .delete(handlers::del_grant)
-                .method_not_allowed_fallback(handlers::method_not_allowed),
+                .get(handlers::method_not_allowed)
+                .post(handlers::method_not_allowed)
+                .patch(handlers::method_not_allowed),
         )
         .route(
             "/events",
             post(handlers::post_event)
                 .get(handlers::list_events)
-                .method_not_allowed_fallback(handlers::method_not_allowed),
+                .put(handlers::method_not_allowed)
+                .patch(handlers::method_not_allowed)
+                .delete(handlers::method_not_allowed),
         )
         .route(
             "/events/:id",
             get(handlers::get_event)
                 .patch(handlers::patch_event)
                 .delete(handlers::del_event)
-                .method_not_allowed_fallback(handlers::method_not_allowed),
+                .post(handlers::method_not_allowed)
+                .put(handlers::method_not_allowed),
         )
         .fallback(handlers::not_found)
         // a body over 64 KiB is refused with 413
