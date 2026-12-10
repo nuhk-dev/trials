@@ -47,7 +47,7 @@ fn main() {
         loop {
             if let Some(l) = &listener {
                 match tokio::time::timeout(Duration::from_secs(3600), l.accept()).await {
-                    Ok(Ok((sock, _))) => {
+                    Ok(Ok((mut sock, _))) => {
                         tokio::spawn(async move {
                             let mut buf = [0u8; 64];
                             let _ = sock.read(&mut buf).await;
