@@ -140,7 +140,7 @@ mod tests {
         rest.extend_from_slice(&[0u8; 8]); // ext data
         rest.extend_from_slice(b"XY"); // payload
         rest.extend_from_slice(&[0, 0, 3]); // padding, pad len 3
-        let p = pkt(0b1001_1000 + 1, 0x60 | 0x80, 1, 2, 3, &rest);
+        let p = pkt(0b1011_0001, 0x60 | 0x80, 1, 2, 3, &rest);
         let r = parse_rtp(&p).unwrap();
         assert!(r.marker);
         assert_eq!(r.payload, b"XY");
@@ -157,7 +157,8 @@ mod tests {
     #[test]
     fn sr_in_compound() {
         // first packet: BYE (PT 201), then SR (PT 200)
-        let mut v: Vec<u8> = vec![0x81, 201, 0x00, 0x01, 1, 2, 3, 4, 1];
+        // BYE: 2-byte header + len=1 word -> 8 bytes total
+        let mut v: Vec<u8> = vec![0x80, 201, 0x00, 0x01, 1, 2, 3, 4];
         let sr: Vec<u8> = vec![
             0x80, 200, 0x00, 0x06, 9, 9, 9, 9, 0x63, 0x3A, 0x2F, 0x92, 0x00, 0x00, 0x00, 0x00,
             0x01, 0x02, 0x03, 0x04, 0, 0, 0, 10, 0, 0, 0, 100,

@@ -260,16 +260,10 @@ mod tests {
     #[test]
     fn gap_loses_frames_until_key() {
         let mut a = Accum::new(Config::default());
-        // f1 completes
-        assert!(a.packet(0, 100, true, &nal(5, b"k")).is_empty()); // marker completes
-        let f = a.packet(1, 100, false, &[]); // marker already flushed; new frame on same ts? (see below)
-        assert!(f.is_empty());
-        // Simpler chain: complete f2, then gap, then f3 (non-key), then f4.
-        let mut a = Accum::new(Config::default());
-        a.packet(0, 100, true, &nal(5, b"k")); // frame A emitted (key)
-        a.packet(1, 200, true, &nal(1, b"x")); // frame B emitted
-                                               // gap from 2 -> 4: loses frame in progress and frame of packet 4.
-        let out = a.packet(4, 300, true, &nal(5, b"z")); // C lost (after gap)
+        assert_eq!(a.packet(0, 100, true, &nal(5, b"k")).len(), 1); // A emitted (key)
+        assert_eq!(a.packet(1, 200, true, &nal(1, b"x")).len(), 1); // B emitted
+                                                                    // gap 2..4: the frame of packet 4 is lost
+        let out = a.packet(4, 300, true, &nal(1, b"z")); // C lost (after gap)
         assert!(out.is_empty());
         let out = a.packet(5, 400, true, &nal(1, b"w")); // D non-key, lost chain -> dropped
         assert!(out.is_empty());

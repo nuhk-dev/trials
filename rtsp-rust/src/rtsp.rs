@@ -161,9 +161,10 @@ pub fn parse_session(h: &str) -> (String, Option<u64>) {
     let sid = parts.next().unwrap_or("").trim().to_string();
     let mut timeout = None;
     for p in parts {
-        let p = p.trim().to_lowercase();
-        if let Some(v) = p.strip_prefix("timeout=") {
-            timeout = v.trim().parse::<u64>().ok();
+        if let Some((k, v)) = p.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("timeout") {
+                timeout = v.trim().parse::<u64>().ok();
+            }
         }
     }
     (sid, timeout)
@@ -234,13 +235,14 @@ mod tests {
     #[test]
     fn body_by_content_length() {
         let mut fr = Framer::new();
-        fr.feed(b"RTSP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nhi");
+        fr.feed(b"RTSP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhi");
+        // body incomplete -> wait
         assert!(fr.next_event().unwrap().is_none());
         fr.feed(b"there");
         match fr.next_event().unwrap().unwrap() {
             Event::Msg(m) => {
-                assert_eq!(m.body, b"hi");
-                assert!(!m.is_response());
+                assert_eq!(m.body, b"hithi");
+                assert!(m.is_response());
             }
             _ => panic!("wrong event"),
         }

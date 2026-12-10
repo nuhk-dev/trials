@@ -235,12 +235,12 @@ mod tests {
 
     #[test]
     fn rfc2617_digest_vector() {
-        let hdr = r#"Digest realm="realm@host.com", qop="auth,auth-int", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093", opaque="5ccc069c403ebaf9f0171e9517f40e41""#;
+        let hdr = r#"Digest realm="testrealm@host.com", qop="auth,auth-int", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093", opaque="5ccc069c403ebaf9f0171e9517f40e41""#;
         let chs = parse_challenges(hdr);
         assert_eq!(chs.len(), 1);
         assert_eq!(chs[0].scheme, Scheme::Digest);
         assert!(chs[0].qop_auth);
-        assert_eq!(chs[0].realm, "realm@host.com");
+        assert_eq!(chs[0].realm, "testrealm@host.com");
         let ch = pick(&chs).unwrap();
         let a = Auth::new("Mufasa", "Circle Of Life");
         let h = a.header_with(&ch, "GET", "/dir/index.html", 1, "0a4f113b");

@@ -25,6 +25,7 @@ pub fn parse_sdp(sdp: &[u8]) -> (Option<String>, Option<MediaSel>) {
     let mut session_ctrl: Option<String> = None;
     let mut media: Option<MediaSel> = None;
     let mut cur: Option<CurMedia> = None;
+    let mut in_media = false;
 
     for raw in text.lines() {
         let line = raw.trim_end_matches('\r');
@@ -33,6 +34,7 @@ pub fn parse_sdp(sdp: &[u8]) -> (Option<String>, Option<MediaSel>) {
                 media = Some(sel);
                 break;
             }
+            in_media = true;
             let parts: Vec<&str> = rest.split_whitespace().collect();
             let is_video = parts.first().copied() == Some("video");
             if is_video {
@@ -50,8 +52,10 @@ pub fn parse_sdp(sdp: &[u8]) -> (Option<String>, Option<MediaSel>) {
             if let Some(rest) = a.strip_prefix("control:") {
                 let v = rest.trim().to_string();
                 if !v.is_empty() {
-                    if cur.is_some() {
-                        cur.as_mut().unwrap().control = Some(v);
+                    if in_media {
+                        if let Some(cm) = cur.as_mut() {
+                            cm.control = Some(v);
+                        }
                     } else {
                         session_ctrl = Some(v);
                     }
