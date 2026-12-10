@@ -28,12 +28,17 @@ type lease struct {
 
 // store keeps all state in memory and mirrors every accepted change into an
 // append-only, fsynced log. On start it replays the log to recover.
+//
+// The mutex covers decide + record-write + apply only. fsync runs after the
+// mutex is released, so one slow fsync never queues other decisions: losers
+// answer 409 immediately and requests for other cameras answer at once.
 type store struct {
 	mu     sync.Mutex
 	leases map[string]lease
 	maxTok map[string]int64
 	f      *os.File
 	now    func() time.Time
+	syncFn func() error
 }
 
 func openStore(path string) (*store, error) {
@@ -53,8 +58,14 @@ func openStore(path string) (*store, error) {
 		maxTok: make(map[string]int64),
 		f:      f,
 		now:    time.Now,
+		syncFn: f.Sync,
 	}
 	s.replay(data)
+	// Best effort: make the log's presence in its directory durable too.
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
 	return s, nil
 }
 
@@ -103,56 +114,73 @@ func (s *store) apply(rec leaseRec) bool {
 	return false
 }
 
-// append writes one record and fsyncs it. Callers hold s.mu.
-func (s *store) append(rec leaseRec) error {
+// writeLocked appends one record's bytes to the log. Callers hold s.mu, so
+// the file order equals the decision order and replay rebuilds exactly the
+// state the clients were answered with. No fsync here: s.sync runs after the
+// mutex is released, before any 200 is sent.
+func (s *store) writeLocked(rec leaseRec) error {
 	b, err := json.Marshal(rec)
 	if err != nil {
 		return err
 	}
 	b = append(b, '\n')
-	if _, err := s.f.Write(b); err != nil {
-		return err
-	}
-	return s.f.Sync()
+	_, err = s.f.Write(b)
+	return err
 }
+
+// sync makes every record written so far durable. Safe to call concurrently.
+func (s *store) sync() error { return s.syncFn() }
 
 func (s *store) close() error { return s.f.Close() }
 
 func (s *store) nowMs() int64 { return s.now().UnixMilli() }
 
-// acquire grants a new token iff nobody currently holds cam. The decision and
-// its log append happen under s.mu, so exactly one of any number of concurrent
-// acquires wins, and the 200 is only sent after the record is fsynced.
+// acquire grants a new token iff nobody currently holds cam. Decide, record
+// write and apply happen under s.mu, so exactly one of any number of
+// concurrent acquires wins and every loser sees the winner's lease without
+// waiting on the disk. The 200 goes out only after the record is fsynced.
 func (s *store) acquire(cam, holder string, ttlMs int64) (code int, token int64, curHolder string, err error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if l, ok := s.leases[cam]; ok && s.nowMs() < l.expireMs {
-		return http.StatusConflict, 0, l.holder, nil
+		h := l.holder
+		s.mu.Unlock()
+		return http.StatusConflict, 0, h, nil
 	}
 	token = s.maxTok[cam] + 1
 	exp := s.nowMs() + ttlMs
-	if err := s.append(leaseRec{Op: "a", Camera: cam, Holder: holder, Token: token, Expire: exp}); err != nil {
+	if err := s.writeLocked(leaseRec{Op: "a", Camera: cam, Holder: holder, Token: token, Expire: exp}); err != nil {
+		s.mu.Unlock()
 		return http.StatusInternalServerError, 0, "", err
 	}
 	s.leases[cam] = lease{holder: holder, token: token, expireMs: exp}
 	s.maxTok[cam] = token
+	s.mu.Unlock()
+	if err := s.sync(); err != nil {
+		return http.StatusInternalServerError, 0, "", err
+	}
 	return http.StatusOK, token, "", nil
 }
 
-// renew extends the current unexpired lease for holder+token.
+// renew extends the current unexpired lease for holder+token. The 409 answers
+// return without touching the disk; the 200 waits for its record to be fsynced.
 func (s *store) renew(cam, holder string, token, ttlMs int64) (int, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	l, ok := s.leases[cam]
 	if !ok || l.holder != holder || l.token != token || s.nowMs() >= l.expireMs {
+		s.mu.Unlock()
 		return http.StatusConflict, nil
 	}
 	exp := s.nowMs() + ttlMs
-	if err := s.append(leaseRec{Op: "u", Camera: cam, Holder: holder, Token: token, Expire: exp}); err != nil {
+	if err := s.writeLocked(leaseRec{Op: "u", Camera: cam, Holder: holder, Token: token, Expire: exp}); err != nil {
+		s.mu.Unlock()
 		return http.StatusInternalServerError, err
 	}
 	l.expireMs = exp
 	s.leases[cam] = l
+	s.mu.Unlock()
+	if err := s.sync(); err != nil {
+		return http.StatusInternalServerError, err
+	}
 	return http.StatusOK, nil
 }
 
@@ -160,15 +188,20 @@ func (s *store) renew(cam, holder string, token, ttlMs int64) (int, error) {
 // token counter stays raised, so the next acquire gets a strictly newer token.
 func (s *store) release(cam, holder string, token int64) (int, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	l, ok := s.leases[cam]
 	if !ok || l.holder != holder || l.token != token || s.nowMs() >= l.expireMs {
+		s.mu.Unlock()
 		return http.StatusConflict, nil
 	}
-	if err := s.append(leaseRec{Op: "r", Camera: cam}); err != nil {
+	if err := s.writeLocked(leaseRec{Op: "r", Camera: cam}); err != nil {
+		s.mu.Unlock()
 		return http.StatusInternalServerError, err
 	}
 	delete(s.leases, cam)
+	s.mu.Unlock()
+	if err := s.sync(); err != nil {
+		return http.StatusInternalServerError, err
+	}
 	return http.StatusOK, nil
 }
 

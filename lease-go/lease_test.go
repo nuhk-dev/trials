@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -440,6 +441,122 @@ func mustRead(t *testing.T, path string) []byte {
 
 func dialTo(ts *httptest.Server) (net.Conn, error) {
 	return net.Dial("tcp", ts.Listener.Addr().String())
+}
+
+// tryAcquire is postJSON for use inside goroutines: it reports failures as
+// errors instead of calling t.Fatal from a non-test goroutine.
+func tryAcquire(url, body string) (int, error) {
+	resp, err := http.Post(url, "application/json", strings.NewReader(body))
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode, nil
+}
+
+// TestContentionRoundsExactlyOneWinner mirrors the stress shape of the
+// requirement: 15 rounds; in each, 24 goroutines released together POST
+// /acquire for one fresh camera (k0, k1, ...) with 24 different holders.
+// Exactly one 200, twenty-three 409, every round, with ttl_ms 5000 so the
+// round must also complete well inside a lease lifetime.
+func TestContentionRoundsExactlyOneWinner(t *testing.T) {
+	ts, _ := newTest(t)
+	for round := 0; round < 15; round++ {
+		const n = 24
+		start := make(chan struct{})
+		codes := make([]int, n)
+		var wg sync.WaitGroup
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				code, err := tryAcquire(ts.URL+"/acquire",
+					fmt.Sprintf(`{"camera":"k%d","holder":"h%d","ttl_ms":5000}`, round, i))
+				if err != nil {
+					t.Errorf("round %d request %d: %v", round, i, err)
+					return
+				}
+				codes[i] = code
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		ok, conflict := 0, 0
+		for _, c := range codes {
+			switch c {
+			case 200:
+				ok++
+			case 409:
+				conflict++
+			default:
+				t.Errorf("round %d: unexpected acquire code %d", round, c)
+			}
+		}
+		if ok != 1 || conflict != n-1 {
+			t.Fatalf("round %d: winners: got %d, want 1 (409s %d)", round, ok, conflict)
+		}
+	}
+}
+
+// TestFsyncDoesNotHoldDecisionLock keeps a slow disk from turning concurrent
+// acquires into a queue: while one winner's fsync is still running, requests
+// for another camera must already be answered. If the decision mutex were
+// held across fsync, camB would block until camA's fsync finished and the
+// test would time out here.
+func TestFsyncDoesNotHoldDecisionLock(t *testing.T) {
+	ts, st := newTest(t)
+	gate := make(chan struct{})
+	var syncCalls int32
+	st.syncFn = func() error {
+		if atomic.AddInt32(&syncCalls, 1) == 1 {
+			<-gate // the first fsync "hangs" on a very slow disk
+		}
+		return nil
+	}
+
+	// Two acquires on different cameras race; whichever reaches fsync first
+	// hangs on the gate. While that fsync is stuck, the other acquire must
+	// still be answered with 200. If the decision mutex were held across
+	// fsync, both would block and the select below would time out.
+	acq := func(cam, holder string) chan int {
+		ch := make(chan int, 1)
+		go func() {
+			code, err := tryAcquire(ts.URL+"/acquire",
+				fmt.Sprintf(`{"camera":%q,"holder":%q,"ttl_ms":60000}`, cam, holder))
+			if err != nil {
+				t.Errorf("acquire %s: %v", cam, err)
+			}
+			ch <- code
+		}()
+		return ch
+	}
+	camA, camB := acq("camA", "a"), acq("camB", "b")
+
+	var blocked chan int
+	select {
+	case code := <-camA:
+		if code != 200 {
+			close(gate)
+			t.Fatalf("camA while another fsync runs: want 200, got %d", code)
+		}
+		blocked = camB
+	case code := <-camB:
+		if code != 200 {
+			close(gate)
+			t.Fatalf("camB while another fsync runs: want 200, got %d", code)
+		}
+		blocked = camA
+	case <-time.After(2 * time.Second):
+		close(gate)
+		t.Fatal("both acquires blocked behind one stuck fsync")
+	}
+
+	close(gate) // the hung fsync completes
+	if code := <-blocked; code != 200 {
+		t.Fatalf("blocked acquire after its fsync: want 200, got %d", code)
+	}
 }
 
 func TestConcurrentAcquireExactlyOneWinner(t *testing.T) {
