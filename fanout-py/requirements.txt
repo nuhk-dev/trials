@@ -1,0 +1,2 @@
+# No third-party dependencies: the service is pure Python 3.13 stdlib
+# (asyncio, json, hashlib, secrets...). Tests use only pytest + stdlib.
