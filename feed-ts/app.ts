@@ -901,9 +901,10 @@ const argv1 = process.argv[1];
 const isMain = argv1 !== undefined && path.resolve(argv1) === fileURLToPath(import.meta.url);
 if (isMain) {
   // Keep V8's heap from ratcheting up with request churn: the feed's own
-  // memory is flat (8 bytes per change), and the old-space cap bounds RSS.
+  // memory is flat (8 bytes per change), and the heap cap bounds RSS. /since
+  // is streamed, so live memory stays far below the cap even for 1000-record pages.
   try {
-    v8.setFlagsFromString('--max-old-space-size=110');
+    v8.setFlagsFromString('--max-old-space-size=80');
   } catch {
     /* ignore */
   }
@@ -912,6 +913,7 @@ if (isMain) {
   start({ dataDir, port }).then(
     (s) => {
       console.log(`feed-ts listening on 127.0.0.1:${s.port}, data dir ${dataDir}`);
+      console.log(`heap limit ${Math.round(v8.getHeapStatistics().heap_size_limit / 1048576)} MB`);
     },
     (err) => {
       console.error('failed to start:', err);

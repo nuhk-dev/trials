@@ -417,7 +417,11 @@ function childRssKB(pid: number | undefined): number {
   }
 }
 
-async function runChild(app: string, dir: string): Promise<{ child: ReturnType<typeof spawn>; base: string; err: () => string }> {
+async function runChild(
+  app: string,
+  dir: string,
+  extraEnv: Record<string, string> = {}
+): Promise<{ child: ReturnType<typeof spawn>; base: string; err: () => string; out: () => string }> {
   const probe = net.createServer();
   probe.listen(0, '127.0.0.1');
   await once(probe, 'listening');
@@ -425,14 +429,16 @@ async function runChild(app: string, dir: string): Promise<{ child: ReturnType<t
   probe.close();
   await once(probe, 'close');
   const child = spawn('bash', ['-c', `exec node "${app}"`], {
-    env: { ...process.env, PORT: String(port), DATA_DIR: dir },
+    env: { ...process.env, ...extraEnv, PORT: String(port), DATA_DIR: dir },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   child.stdout!.setEncoding('utf8');
   child.stderr!.setEncoding('utf8');
   let url = '';
   let err = '';
+  let out = '';
   child.stdout!.on('data', (d) => {
+    out += d;
     const m = String(d).match(/listening on (127\.0\.0\.1:\d+)/);
     if (m && !url) url = 'http://' + m[1];
   });
@@ -445,10 +451,10 @@ async function runChild(app: string, dir: string): Promise<{ child: ReturnType<t
     await once(child, 'exit').catch(() => undefined);
   }
   assert.ok(url, `server child did not listen; stderr: ${err}`);
-  return { child, base: url, err: () => err };
+  return { child, base: url, err: () => err, out: () => out };
 }
 
-test('memory stays small on a long feed; kill -9 restart over it is fast', { timeout: 150000 }, async () => {
+test('memory stays small on a long feed; kill -9 restart over it is fast', { timeout: 200000 }, async () => {
   const dir = tmpDir();
   const app = fileURLToPath(new URL('../app.ts', import.meta.url));
   let child: ReturnType<typeof spawn> | null = null;
@@ -457,8 +463,9 @@ test('memory stays small on a long feed; kill -9 restart over it is fast', { tim
       console.log('skip memory test: less than 400 MB free in tmpdir');
       return;
     }
-    let { child: c1, base, err } = await runChild(app, dir);
+    let { child: c1, base, err, out } = await runChild(app, dir);
     child = c1;
+    console.log(`child boot: ${out().replace(/\n/g, ' | ')}`);
     console.log(`memory: baseline child RSS ${Math.round(childRssKB(c1.pid) / 1024)} MB`);
     // A long feed of small records. The server's own RSS must stay flat and
     // far under 170 MB; per-change cost is only the 8-byte offset.
@@ -510,6 +517,33 @@ test('memory stays small on a long feed; kill -9 restart over it is fast', { tim
     assert.equal((await jpost(base, '/remove', { id: 'id-0', key: 'gone-1' })).status, 404);
     assert.equal((await jget(base, '/since?n=0')).json.last, last + 1);
     assert.ok(childRssKB(child.pid) * 1024 < 170 * 1024 * 1024, 'child RSS after restart');
+
+    // Control experiment: a fresh child with a heap cap via NODE_OPTIONS.
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL');
+      await once(child, 'exit').catch(() => undefined);
+    }
+    const r3 = await runChild(app, dir, { NODE_OPTIONS: '--max-old-space-size=96' });
+    child = r3.child;
+    base = r3.base;
+    console.log(`control child boot: ${r3.out().replace(/\n/g, ' | ')}`);
+    const rssBefore = childRssKB(child.pid);
+    let done3 = 0;
+    const N3 = 40000;
+    const w3 = Array.from({ length: 48 }, async () => {
+      while (done3 < N3) {
+        const i = done3++;
+        const r = await jpost(base, '/put', { id: `c-${i}`, data: payload, key: `ck-${i}` });
+        if (r.status !== 200) throw new Error(`cput ${i} failed: ${r.status}`);
+      }
+    });
+    const t3 = Date.now();
+    await Promise.all(w3);
+    console.log(
+      `control (env heap cap): ${N3} puts in ${Date.now() - t3}ms; child RSS ${rssBefore} KB -> ${Math.round(
+        childRssKB(child.pid) / 1024
+      )} MB`
+    );
   } finally {
     if (child && child.exitCode === null && child.signalCode === null) {
       child.kill('SIGKILL');
