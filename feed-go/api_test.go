@@ -521,6 +521,26 @@ func TestSameKeyAtOnceIsOneChange(t *testing.T) {
 				t.Fatalf("round %d fan %d: different numbers for one key: got %d, want %d", r, i, n, got[0])
 			}
 		}
+		// a different request under the same key, also concurrent, is always 409
+		codes := make([]int, fans)
+		start2 := make(chan struct{})
+		var wg2 sync.WaitGroup
+		for i := 0; i < fans; i++ {
+			wg2.Add(1)
+			go func(i int) {
+				defer wg2.Done()
+				<-start2
+				st, _ := tr.put(id, "other", key)
+				codes[i] = st
+			}(i)
+		}
+		close(start2)
+		wg2.Wait()
+		for i, st := range codes {
+			if st != 409 {
+				t.Fatalf("round %d fan %d: conflicting put got %d, want 409", r, i, st)
+			}
+		}
 	}
 	_, rr := tr.since("/since?n=0&limit=1000")
 	if rr.Last != rounds || len(rr.Changes) != rounds {
