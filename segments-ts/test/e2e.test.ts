@@ -199,7 +199,7 @@ test('protocol errors end the connection', async () => {
     ['frame flags high bits', (s) => {
       sendH(s, 'err-7', EPOCH);
       sendC(s);
-      const b = Buffer.from(frameB(3, 0, [0x41])); // flags 3 -> not allowed
+      const b = frameRaw(3, 0, Buffer.from([0x41, 0x42])); // flags 3 -> not allowed
       s.write(Buffer.concat([Buffer.from([0x46]), len32(b.length), b]));
     }],
     ['trailing bytes after config', (s) => {
@@ -216,17 +216,13 @@ test('protocol errors end the connection', async () => {
   }
 });
 
-function frameB(key: boolean, pts: number, nals: number[]): Buffer {
-  const parts: Buffer[] = [Buffer.from([key ? 1 : 0])];
-  const p = Buffer.alloc(8);
-  p.writeBigUInt64BE(BigInt(pts), 0);
-  parts.push(p);
-  for (const n of nals) {
-    const h = Buffer.alloc(4);
-    h.writeUInt32BE(n, 0);
-    parts.push(h, Buffer.alloc(n, 0x41));
-  }
-  return Buffer.concat(parts);
+function frameRaw(flags: number, pts: number, nal: Buffer): Buffer {
+  const b = Buffer.alloc(9 + 4 + nal.length);
+  b.writeUInt8(flags, 0);
+  b.writeBigUInt64BE(BigInt(pts), 1);
+  b.writeUInt32BE(nal.length, 9);
+  nal.copy(b, 13);
+  return b;
 }
 
 test('body over 4 MiB ends the connection', async () => {

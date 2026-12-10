@@ -8,7 +8,7 @@ import { open, readdir, mkdir, rename, rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import type { FileHandle } from 'node:fs/promises';
 
-const VIDEO_DIR = process.env.VIDEO_DIR || 'video';
+const VIDEO_DIR = process.env.VIDEO_DIR || process.env.DATA_DIR || 'video';
 const PORT = Number(process.env.PORT ?? 0);
 
 const MAX_BODY = 4 * 1024 * 1024;
