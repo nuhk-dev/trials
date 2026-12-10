@@ -1,12 +1,13 @@
 import fs from 'node:fs';
-import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Socket } from 'node:net';
 
 const MAX_STR = 200; // max length for id and key
 const MAX_DATA = 32768; // max length for data
 const MAX_BODY = 256 * 1024; // max request body we will even read
+const MAX_HEAD = 64 * 1024; // max request header size
 const LOG_NAME = 'feed.log';
 const IDX_NAME = 'feed.idx';
 
@@ -23,7 +24,6 @@ const KEY_BASE = PAGE;
 const REGION_SIZE = SLOT_COUNT * ENTRY;
 const PRES_BASE = KEY_BASE + REGION_SIZE;
 const IDX_SIZE = PRES_BASE + REGION_SIZE;
-const META_MAGIC = 0x4eed1234;
 
 // Errors that mean "no space for you" and should answer 507.
 function isFullCode(code: string | undefined): boolean {
@@ -36,23 +36,23 @@ interface PendingOp {
   op: Op;
   id: string;
   data: string | undefined;
-  k: string; // sha256 hex of the key
-  r: string; // sha256 hex of the whole request
+  k: string; // stable hash hex of the key
+  r: string; // stable hash hex of the whole request
   hk: number; // 52-bit index hash of k
   hr: number; // 52-bit index hash of r
   hi: number; // 52-bit index hash of id
-  res: ServerResponse;
+  res: Resp;
 }
 
 interface Waiter {
   n: number;
   limit: number;
-  res: ServerResponse;
+  res: Resp;
   timer: ReturnType<typeof setTimeout>;
 }
 
 interface Deferred {
-  res: ServerResponse;
+  res: Resp;
   code: number;
   body: unknown;
 }
@@ -79,14 +79,14 @@ interface Store {
   pending: PendingOp[];
   drainScheduled: boolean;
   waiters: Waiter[];
+  conns: Set<Conn>;
   page: Buffer; // one-page read buffer for the index
   pageView: Float64Array;
   pgLoaded: number; // file offset of the page currently in st.page, -1 = none
   ebuf: Buffer; // 32-byte slot write buffer
   ev: Float64Array;
-  okKeys: Map<number, { hr: number; n: number }>; // recently acked, for fast + exact retry
+  okKeys: Map<number, { hr: number; n: number }>; // hot window of acked results
   okPres: Map<number, boolean>;
-  okOrder: { hk: number; hi: number }[]; // eviction order for the overlay
   metaBuf: Buffer;
   metaDV: DataView;
 }
@@ -145,7 +145,7 @@ function fnv52(s: string): number {
   return v === 0 ? 1 : v;
 }
 
-function respond(res: ServerResponse, code: number, body: unknown): void {
+function respond(res: Resp, code: number, body: unknown): void {
   try {
     res.writeHead(code, { 'content-type': 'application/json' });
     res.end(JSON.stringify(body));
@@ -257,6 +257,8 @@ function idxSetPres(st: Store, hi: number, n: number, present: boolean): void {
 
 // ---------- replay marker (meta page) ----------
 
+const META_MAGIC = 0x4eed1234;
+
 function fnv(buf: Buffer, len: number): number {
   let h = 0x811c9dc5;
   for (let i = 0; i < len; i++) {
@@ -299,26 +301,15 @@ function writeMeta(st: Store): void {
   }
 }
 
-// ---------- overlay of recently acked results ----------
+// ---------- overlay of recently acked results (bounded hot window) ----------
 
 function overlayPut(st: Store, hk: number, hr: number, n: number, hi: number, present: boolean): void {
+  if (st.okKeys.size >= 16384) {
+    st.okKeys.clear();
+    st.okPres.clear();
+  }
   st.okKeys.set(hk, { hr, n });
   st.okPres.set(hi, present);
-  st.okOrder.push({ hk, hi });
-  if (st.okOrder.length > 16384) {
-    // amortized O(1) trim of the oldest half
-    const evicted = st.okOrder.slice(0, 8192);
-    st.okOrder = st.okOrder.slice(8192);
-    const keep = new Set<number>();
-    for (const e of st.okOrder) {
-      keep.add(e.hk);
-      keep.add(e.hi);
-    }
-    for (const e of evicted) {
-      if (!keep.has(e.hk)) st.okKeys.delete(e.hk);
-      if (!keep.has(e.hi)) st.okPres.delete(e.hi);
-    }
-  }
 }
 
 // ---------- log ----------
@@ -449,6 +440,7 @@ function openStore(dataDir: string): Store {
     pending: [],
     drainScheduled: false,
     waiters: [],
+    conns: new Set(),
     page,
     pageView: new Float64Array(page.buffer, page.byteOffset, PAGE / 8),
     pgLoaded: -1,
@@ -456,7 +448,6 @@ function openStore(dataDir: string): Store {
     ev: new Float64Array(ebuf.buffer, ebuf.byteOffset, ENTRY / 8),
     okKeys: new Map(),
     okPres: new Map(),
-    okOrder: [],
     metaBuf,
     metaDV: new DataView(metaBuf.buffer, metaBuf.byteOffset, PAGE),
   };
@@ -676,11 +667,11 @@ function drain(st: Store): void {
 
 // ---------- read path ----------
 
-// Stream the answer record by record so a page of 1000 large changes never
-// becomes one huge string in memory.
-function respondSince(st: Store, res: ServerResponse, n: number, limit: number): void {
+// Stream the answer record by record (chunked transfer) so a page of 1000
+// large changes never becomes one huge string in memory.
+function respondSince(st: Store, res: Resp, n: number, limit: number): void {
   try {
-    res.writeHead(200, { 'content-type': 'application/json' });
+    res.writeHead(200, { 'content-type': 'application/json', 'transfer-encoding': 'chunked' });
     res.write('{"changes":[');
     const end = Math.min(st.last, n + limit);
     for (let i = n + 1; i <= end; i++) {
@@ -719,19 +710,40 @@ function removeWaiter(st: Store, w: Waiter): void {
 
 const UINT = /^\d+$/;
 
-function handleSince(st: Store, res: ServerResponse, u: URL): void {
-  const nS = u.searchParams.get('n');
+// Read one query parameter out of a raw query string.
+function qsGet(q: string, name: string): string | null {
+  let i = 0;
+  while (i <= q.length) {
+    const amp = q.indexOf('&', i);
+    const seg = amp < 0 ? q.slice(i) : q.slice(i, amp);
+    const eq = seg.indexOf('=');
+    if (eq >= 0 && seg.slice(0, eq) === name) {
+      const v = seg.slice(eq + 1);
+      try {
+        return decodeURIComponent(v);
+      } catch {
+        return v;
+      }
+    }
+    if (amp < 0) break;
+    i = amp + 1;
+  }
+  return null;
+}
+
+function handleSince(st: Store, res: Resp, q: string): void {
+  const nS = qsGet(q, 'n');
   if (nS === null || !UINT.test(nS)) return respond(res, 400, { error: 'n is required and must be a non-negative integer' });
   const n = Number(nS);
   let limit = 100;
-  const limS = u.searchParams.get('limit');
+  const limS = qsGet(q, 'limit');
   if (limS !== null) {
     if (!UINT.test(limS)) return respond(res, 400, { error: 'bad limit' });
     limit = Number(limS);
     if (limit < 1 || limit > 1000) return respond(res, 400, { error: 'limit out of range' });
   }
   let waitMs = 0;
-  const wS = u.searchParams.get('wait_ms');
+  const wS = qsGet(q, 'wait_ms');
   if (wS !== null) {
     if (!UINT.test(wS)) return respond(res, 400, { error: 'bad wait_ms' });
     waitMs = Number(wS);
@@ -760,57 +772,19 @@ function handleSince(st: Store, res: ServerResponse, u: URL): void {
   st.waiters.push(w);
 }
 
-function readBody(req: IncomingMessage): Promise<Buffer | 'big' | 'err'> {
-  return new Promise((resolve) => {
-    const chunks: Buffer[] = [];
-    let size = 0;
-    let done = false;
-    req.on('data', (c: Buffer) => {
-      if (done) return;
-      size += c.length;
-      if (size > MAX_BODY) {
-        done = true;
-        resolve('big');
-        return;
-      }
-      chunks.push(c);
-    });
-    req.on('end', () => {
-      if (!done) {
-        done = true;
-        resolve(Buffer.concat(chunks));
-      }
-    });
-    req.on('error', () => {
-      if (!done) {
-        done = true;
-        resolve('err');
-      }
-    });
-  });
-}
-
-async function handle(st: Store, req: IncomingMessage, res: ServerResponse): Promise<void> {
+function handle(st: Store, method: string, target: string, body: Buffer, res: Resp): void {
   try {
-    let u: URL;
-    try {
-      u = new URL(req.url ?? '/', 'http://127.0.0.1');
-    } catch {
-      return respond(res, 400, { error: 'bad url' });
-    }
-    const p = u.pathname;
-    const method = req.method ?? 'GET';
+    const q = target.indexOf('?');
+    const p = q < 0 ? target : target.slice(0, q);
     if (p !== '/put' && p !== '/remove' && p !== '/since') {
       return respond(res, 404, { error: 'not found' });
     }
     if (method !== (p === '/since' ? 'GET' : 'POST')) {
       return respond(res, 405, { error: 'method not allowed' });
     }
-    if (p === '/since') return handleSince(st, res, u);
+    if (p === '/since') return handleSince(st, res, q < 0 ? '' : target.slice(q + 1));
 
-    const body = await readBody(req);
-    if (body === 'big') return respond(res, 413, { error: 'request body too large' });
-    if (body === 'err') return respond(res, 400, { error: 'unreadable body' });
+    if (body.length > MAX_BODY) return respond(res, 413, { error: 'request body too large' });
     let j: any;
     try {
       j = JSON.parse(body.toString('utf8'));
@@ -849,7 +823,7 @@ async function handle(st: Store, req: IncomingMessage, res: ServerResponse): Pro
         ':' +
         key +
         '\n' +
-        (data === undefined ? '\u0000-' : '\u0000' + data.length + ':' + data)
+        (data === undefined ? ' -' : ' ' + data.length + ':' + data)
     );
     st.pending.push({
       op: p === '/put' ? 'put' : 'remove',
@@ -865,6 +839,239 @@ async function handle(st: Store, req: IncomingMessage, res: ServerResponse): Pro
     scheduleDrain(st);
   } catch {
     respond(res, 500, { error: 'internal error' });
+  }
+}
+
+// ---------- minimal HTTP/1.1 over raw sockets ----------
+// node:http costs hundreds of bytes of GC churn per request; at a million
+// changes that ratchets RSS up toward the limit. This parses just what the
+// three routes need, and never allocates per request beyond the request.
+
+const STATUS: Record<number, string> = {
+  200: 'OK',
+  400: 'Bad Request',
+  404: 'Not Found',
+  405: 'Method Not Allowed',
+  409: 'Conflict',
+  410: 'Gone',
+  413: 'Payload Too Large',
+  500: 'Internal Server Error',
+  501: 'Not Implemented',
+  507: 'Insufficient Storage',
+};
+
+class Resp {
+  private status = 200;
+  private chunked = false;
+  private parts: string[] = [];
+  private closeFns: (() => void)[] | null = null;
+  private ended = false;
+  readonly conn: Conn;
+
+  constructor(conn: Conn) {
+    this.conn = conn;
+  }
+
+  writeHead(code: number, headers?: { [k: string]: string }): void {
+    this.status = code;
+    if (headers !== undefined && headers['transfer-encoding'] === 'chunked') this.chunked = true;
+  }
+
+  write(s: string): void {
+    if (this.chunked) {
+      if (s.length > 0) this.conn.writeRaw(Buffer.byteLength(s).toString(16) + '\r\n' + s + '\r\n');
+      return;
+    }
+    if (s.length > 0) this.parts.push(s);
+  }
+
+  end(body?: string): void {
+    if (this.ended) return;
+    this.ended = true;
+    if (body !== undefined && body !== null) this.parts.push(body);
+    const status = this.status;
+    let msg = 'HTTP/1.1 ' + status + ' ' + (STATUS[status] ?? 'OK') + '\r\ncontent-type: application/json\r\n';
+    if (this.chunked) {
+      this.conn.writeRaw(msg + 'transfer-encoding: chunked\r\nconnection: keep-alive\r\n\r\n0\r\n\r\n');
+    } else {
+      const payload = this.parts.join('');
+      this.parts = [];
+      this.conn.writeRaw(
+        msg +
+          'content-length: ' +
+          Buffer.byteLength(payload) +
+          '\r\nconnection: ' +
+          (this.conn.keepAlive ? 'keep-alive' : 'close') +
+          '\r\n\r\n' +
+          payload
+      );
+    }
+    this.conn.afterResponse(this);
+  }
+
+  on(ev: string, fn: () => void): void {
+    if (ev !== 'close') return;
+    if (this.conn.destroyed) {
+      try {
+        fn();
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    if (this.closeFns === null) this.closeFns = [];
+    this.closeFns.push(fn);
+  }
+
+  notifyClose(): void {
+    if (this.closeFns !== null) {
+      for (const f of this.closeFns) {
+        try {
+          f();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+}
+
+class Conn {
+  private buf = Buffer.alloc(0);
+  private live = new Set<Resp>();
+  private closing = false;
+  private cleaned = false;
+  destroyed = false;
+  keepAlive = true;
+  readonly sock: Socket;
+
+  constructor(st: Store, sock: Socket) {
+    this.st = st;
+    this.sock = sock;
+    st.conns.add(this);
+    sock.setNoDelay(true);
+    sock.on('data', (d: Buffer) => {
+      try {
+        this.feed(d);
+      } catch {
+        this.cleanup();
+        try {
+          sock.destroy();
+        } catch {
+          /* ignore */
+        }
+      }
+    });
+    sock.on('error', () => this.cleanup());
+    sock.on('close', () => this.cleanup());
+  }
+
+  private st: Store;
+
+  writeRaw(s: string): void {
+    if (this.destroyed) return;
+    try {
+      this.sock.write(s);
+    } catch {
+      /* socket gone */
+    }
+  }
+
+  afterResponse(r: Resp): void {
+    this.live.delete(r);
+    if (this.closing && this.live.size === 0) {
+      try {
+        this.sock.end();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  private feed(d: Buffer): void {
+    if (this.destroyed || this.closing) return;
+    this.buf = this.buf.length > 0 ? Buffer.concat([this.buf, d]) : d;
+    for (;;) {
+      const i = this.buf.indexOf('\r\n\r\n');
+      if (i < 0) {
+        if (this.buf.length > MAX_HEAD) this.reject(400);
+        return; // need the full header
+      }
+      const head = this.buf.subarray(0, i).toString('latin1');
+      const lines = head.split('\r\n');
+      const rl = lines[0].split(' ');
+      if (rl.length < 3 || rl[2].slice(0, 5) !== 'HTTP/') {
+        this.reject(400);
+        return;
+      }
+      const method = rl[0];
+      const target = rl[1];
+      const v11 = rl[2] === 'HTTP/1.1';
+      let cl = 0;
+      let expect = '';
+      let connHdr = '';
+      for (let li = 1; li < lines.length; li++) {
+        const ln = lines[li];
+        const c = ln.indexOf(':');
+        if (c < 0) continue;
+        const k = ln.slice(0, c).trim().toLowerCase();
+        const v = ln.slice(c + 1).trim().toLowerCase();
+        if (k === 'content-length') cl = parseInt(v, 10) || 0;
+        else if (k === 'expect') expect = v;
+        else if (k === 'connection') connHdr = v;
+      }
+      this.keepAlive = connHdr === 'close' ? false : connHdr === 'keep-alive' || v11;
+      if (cl > MAX_BODY) {
+        const r = new Resp(this);
+        this.live.add(r);
+        respond(r, 413, { error: 'request body too large' });
+        this.keepAlive = false;
+        this.closing = true;
+        this.buf = Buffer.alloc(0);
+        return;
+      }
+      const need = i + 4 + cl;
+      if (this.buf.length < need) {
+        if (expect.indexOf('100-continue') >= 0) this.writeRaw('HTTP/1.1 100 Continue\r\n\r\n');
+        return; // wait for the full body
+      }
+      const body = this.buf.subarray(i + 4, need);
+      this.buf = this.buf.subarray(need);
+      const r = new Resp(this);
+      this.live.add(r);
+      if (!this.keepAlive) this.closing = true;
+      handle(this.st, method, target, body, r);
+      if (this.closing && this.live.size === 0) {
+        try {
+          this.sock.end();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+
+  private reject(code: number): void {
+    const r = new Resp(this);
+    this.keepAlive = false;
+    respond(r, code, { error: 'bad request' });
+    this.closing = true;
+    if (this.live.size === 0) {
+      try {
+        this.sock.end();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  private cleanup(): void {
+    if (this.cleaned) return;
+    this.cleaned = true;
+    this.destroyed = true;
+    this.st.conns.delete(this);
+    for (const r of this.live) r.notifyClose();
+    this.live.clear();
   }
 }
 
@@ -886,8 +1093,16 @@ export function start(opts: { dataDir: string; port?: number; host?: string }): 
   }
   const st = openStore(opts.dataDir);
   const host = opts.host ?? '127.0.0.1';
-  const server = http.createServer((req, res) => {
-    void handle(st, req, res);
+  const server = net.createServer((sock) => {
+    try {
+      new Conn(st, sock);
+    } catch {
+      try {
+        sock.destroy();
+      } catch {
+        /* ignore */
+      }
+    }
   });
   return new Promise<Started>((resolve, reject) => {
     server.once('error', (err) => {
@@ -911,7 +1126,14 @@ export function start(opts: { dataDir: string; port?: number; host?: string }): 
         close: async () => {
           for (const w of st.waiters) clearTimeout(w.timer);
           st.waiters = [];
-          server.closeAllConnections?.();
+          for (const c of st.conns) {
+            try {
+              c.sock.destroy();
+            } catch {
+              /* ignore */
+            }
+          }
+          st.conns.clear();
           await new Promise<void>((r) => server.close(() => r()));
           try {
             fs.closeSync(st.fd);
