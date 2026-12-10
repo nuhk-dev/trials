@@ -19,8 +19,9 @@ export function firstSenderReport(b: Buffer): RtcpSenderReport | null {
       const msw = b.readUInt32BE(off + 8);
       const lsw = b.readUInt32BE(off + 12);
       const rtpTs = b.readUInt32BE(off + 16);
-      // NTP epoch 1900 -> Unix epoch 1970: 2208988800 seconds.
-      const ntpMs = Math.floor((msw - 2208988800) * 1000 + lsw / 4294967.296);
+      // NTP epoch 1900 -> Unix epoch 1970: 2208988800 seconds. Both terms are
+      // integers in float64-exact range; the fraction floors independently.
+      const ntpMs = (msw - 2208988800) * 1000 + Math.floor((lsw * 1000) / 4294967296);
       return { ssrc, ntpMs, rtpTs };
     }
     off += total;

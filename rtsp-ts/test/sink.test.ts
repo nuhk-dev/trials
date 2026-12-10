@@ -15,9 +15,9 @@ function keyFrame(): { pts: number; nals: Buffer[]; isKey: boolean } {
 
 test('H, then C, then F on the first frame; a non-key first frame is dropped', async () => {
   const rec: Recorder = await startRecorder();
+  const sink = new SinkClient('cam9', '127.0.0.1', rec.port);
+  sink.open();
   try {
-    const sink = new SinkClient('cam9', '127.0.0.1', rec.port);
-    sink.open();
     sink.setEpoch(12345);
     sink.provideConfig(spsA, pps);
     sink.pushFrame({ pts: 100, nals: [nalSingle(1, 9, 10)], isKey: false }); // dropped: not a keyframe
@@ -44,17 +44,17 @@ test('H, then C, then F on the first frame; a non-key first frame is dropped', a
     }
     const f2 = decode(rec.conns[0].msgs[3]);
     if (f2.type === 'F') assert.equal(f2.key, false);
-    sink.end();
   } finally {
+    sink.end();
     await rec.close();
   }
 });
 
 test('a config change sends C before the next frame', async () => {
   const rec = await startRecorder();
+  const sink = new SinkClient('c', '127.0.0.1', rec.port);
+  sink.open();
   try {
-    const sink = new SinkClient('c', '127.0.0.1', rec.port);
-    sink.open();
     sink.setEpoch(1);
     sink.provideConfig(spsA, pps);
     sink.pushFrame(keyFrame());
@@ -65,17 +65,17 @@ test('a config change sends C before the next frame', async () => {
     const c2 = decode(rec.conns[0].msgs[3]);
     assert.equal(c2.type, 'C');
     if (c2.type === 'C') assert.deepEqual(c2.pps, pps2);
-    sink.end();
   } finally {
+    sink.end();
     await rec.close();
   }
 });
 
 test('a size change closes the connection and restarts with H on a new one', async () => {
   const rec = await startRecorder();
+  const sink = new SinkClient('c', '127.0.0.1', rec.port);
+  sink.open();
   try {
-    const sink = new SinkClient('c', '127.0.0.1', rec.port);
-    sink.open();
     sink.setEpoch(7);
     sink.provideConfig(spsA, pps);
     sink.pushFrame(keyFrame());
@@ -93,8 +93,8 @@ test('a size change closes the connection and restarts with H on a new one', asy
     }
     assert.equal(rec.conns[1].msgs[1].type, 'C');
     assert.equal(rec.conns[1].msgs[2].type, 'F');
-    sink.end();
   } finally {
+    sink.end();
     await rec.close();
   }
 });
@@ -129,9 +129,9 @@ test('overflow drops frames until a keyframe that fits', async () => {
 
 test('end closes the recorder connection quickly after flushing', async () => {
   const rec = await startRecorder();
+  const sink = new SinkClient('c', '127.0.0.1', rec.port);
+  sink.open();
   try {
-    const sink = new SinkClient('c', '127.0.0.1', rec.port);
-    sink.open();
     sink.setEpoch(1);
     sink.provideConfig(spsA, pps);
     sink.pushFrame(keyFrame());
@@ -141,6 +141,7 @@ test('end closes the recorder connection quickly after flushing', async () => {
     await waitFor(() => rec.conns[0].closed, 1100, 'close');
     assert.ok(Date.now() - t0 <= 1100);
   } finally {
+    sink.end();
     await rec.close();
   }
 });

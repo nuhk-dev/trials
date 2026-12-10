@@ -52,8 +52,7 @@ test('first sender report in a compound packet', () => {
   assert.ok(r);
   assert.equal(r.ssrc, 0x1111);
   assert.equal(r.rtpTs, 450_000);
-  // 3908988800 - 2208988800 = 1700000000 s; .123 s fraction rounds down
-  assert.equal(r.ntpMs, Math.floor(1_700_000_000_000 + 528_280_977 / 4294967.296));
+  // 3908988800 - 2208988800 = 1700000000 s; the .123 fraction floors to 122 ms
   assert.equal(r.ntpMs, 1_700_000_000_122);
 });
 

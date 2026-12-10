@@ -165,7 +165,9 @@ export class FrameAssembler {
     if (!c) return;
     this.cur = null;
     if (c.fu) c.bad = true; // frame ended mid FU-A: broken
-    if (c.nals.length === 0) return; // not a frame
+    // a frame with nothing but parameter sets is not a frame, unless it was
+    // broken: a broken frame still takes the later ones with it
+    if (c.nals.length === 0 && !c.bad) return;
     const lost = c.bad || c.hadGap || (this.prevLost && !c.isKey);
     this.prevLost = lost;
     this.onFrame({ ts: c.ts, nals: c.nals, isKey: c.isKey, lost });

@@ -27,7 +27,8 @@ test('digest without qop matches the RFC 2617 vector', () => {
   const ch = `Digest realm="${REALM}", nonce="${NONCE}", opaque="${OPAQUE}"`;
   assert.ok(a.onUnauthorized([ch]));
   const header = a.header('GET', '/dir/index.html')!;
-  assert.match(header, /response="670fd3c1098ce945637aca51dc49b8b4"/);
+  // MD5(HA1:nonce:MD5(method:uri)) with HA1=939e7578..., HA2=39aff3a2...
+  assert.match(header, /response="670fd8c2df070c60b045671b8b24ff02"/);
   assert.doesNotMatch(header, /qop=/);
 });
 
