@@ -64,8 +64,12 @@ OP_CONT, OP_TEXT, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG = 0x0, 0x1, 0x2, 0x8, 0x
 class RawWS:
     """Minimal RFC 6455 client over a raw socket."""
 
-    def __init__(self, port: int, path: str = "/ws", handshake: bool = True) -> None:
-        self.sock = socket.create_connection(("127.0.0.1", port), 5)
+    def __init__(self, port: int, path: str = "/ws", handshake: bool = True,
+                 rcvbuf: int | None = None) -> None:
+        self.sock = socket.socket()
+        if rcvbuf is not None:
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+        self.sock.connect(("127.0.0.1", port))
         self.sock.settimeout(10)
         self.handshake_ok = False
         self.resp_status = 0
@@ -441,7 +445,9 @@ def test_unknown_key_1008(port: int) -> None:
 
 def test_slow_client_closed_1013_others_fine(port: int) -> None:
     t = "slow.test"
-    slow = RawWS(port)
+    N = 6500
+    # tiny receive buffer so the unread client really creates TCP backpressure
+    slow = RawWS(port, rcvbuf=4096)
     fast = RawWS(port)
     try:
         hello(slow)
@@ -461,7 +467,7 @@ def test_slow_client_closed_1013_others_fine(port: int) -> None:
                     m = fast.recv_json(timeout=10)
                     if isinstance(m, dict) and m.get("topic") == t:
                         got_fast.append(m["n"])
-                        if len(got_fast) >= 1100:
+                        if len(got_fast) >= N:
                             return
             except Exception:
                 pass
@@ -469,14 +475,15 @@ def test_slow_client_closed_1013_others_fine(port: int) -> None:
         th = threading.Thread(target=reader, daemon=True)
         th.start()
         dropped_before = stats(port)["dropped"]
-        for i in range(1100):
+        # 6.5 MB total: exceeds kernel socket buffers, so real backpressure builds
+        for i in range(N):
             publish(port, t, "x" * 1024)
-        deadline = time.monotonic() + 3.0
-        while len(got_fast) < 1100 and time.monotonic() < deadline:
+        deadline = time.monotonic() + 5.0
+        while len(got_fast) < N and time.monotonic() < deadline:
             time.sleep(0.05)
         done.set()
         th.join(timeout=2)
-        assert got_fast == list(range(1, 1101)), "fast client missed messages"
+        assert got_fast == list(range(1, N + 1)), "fast client missed messages"
         # the unread slow connection now drains and reveals its close code
         assert slow.wait_close(5) == 1013
         after = stats(port)

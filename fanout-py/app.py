@@ -136,7 +136,9 @@ def enqueue(cl: Client, frame: bytes, data_chars: int = 0) -> None:
     cl.pending_msgs += 1
     cl.pending_bytes += data_chars
     cl.has_data.set()
-    if cl.pending_msgs > SLOW_PENDING_MSGS or cl.pending_bytes > SLOW_PENDING_BYTES:
+    tr = cl.writer.transport
+    buffered = tr.get_write_buffer_size() if tr is not None else 0
+    if cl.pending_msgs > SLOW_PENDING_MSGS or cl.pending_bytes + buffered > SLOW_PENDING_BYTES:
         asyncio.get_running_loop().create_task(close_client(cl, 1013, slow=True))
 
 
