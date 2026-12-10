@@ -1,6 +1,8 @@
 // Lease service: decides who holds each camera. Std-only HTTP/1.1 server with a
 // durable append-only log in $DATA_DIR. State survives kill -9 because every
 // operation answered 200 is fsynced to the log before the response is sent.
+// The HTTP reader is deliberately forgiving: CRLF or bare-LF lines, chunked
+// bodies, Expect: 100-continue, absolute-form or version-less request lines.
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -8,9 +10,10 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const MAX_BODY: u64 = 65_536;
+const MAX_BODY: usize = 65_536;
+const HEADER_CAP: usize = 65_536;
 const MAX_TTL: i128 = 86_400_000;
 const MAX_FIELD: usize = 200;
 
@@ -267,7 +270,7 @@ impl<'a> P<'a> {
                 b'"' => in_str = true,
                 b'{' | b'[' => depth += 1,
                 b'}' | b']' => {
-                    depth -= 1;
+                    depth = depth.saturating_sub(1);
                     if depth == 0 {
                         return Some(());
                     }
@@ -280,6 +283,7 @@ impl<'a> P<'a> {
 }
 
 fn parse_object(s: &str) -> Option<HashMap<String, JV>> {
+    let s = s.strip_prefix('\u{feff}').unwrap_or(s); // tolerate a UTF-8 BOM
     let mut p = P::new(s);
     let m = p.object()?;
     p.ws();
@@ -428,7 +432,7 @@ impl Store {
             }
         }
         // Compact: rewrite the log as a snapshot so it stays small across restarts.
-        // tmp + fsync + rename, so a crash never loses the previous log.
+        // tmp + fsync + rename + dir fsync, so a crash never loses the previous log.
         let mut snap = String::new();
         for (c, l) in &leases {
             snap.push_str(&record_line("a", c, Some(&l.holder), l.token, Some(l.expires_ms)));
@@ -446,6 +450,9 @@ impl Store {
         f.sync_all()?;
         drop(f);
         fs::rename(&tmp, &log_path)?;
+        if let Ok(d) = File::open(dir) {
+            let _ = d.sync_all(); // make the rename durable
+        }
         let log = OpenOptions::new().append(true).open(&log_path)?;
         Ok(Store { leases, max_token, log })
     }
@@ -509,8 +516,19 @@ fn now_ms() -> u64 {
 
 // ---------------- HTTP ----------------
 
+/// Position just after the header block (an empty line), accepting CRLF or bare LF.
 fn find_hdr_end(b: &[u8]) -> Option<usize> {
-    b.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+    let mut start = 0usize;
+    for i in 0..b.len() {
+        if b[i] == b'\n' {
+            let content_end = if i > start && b[i - 1] == b'\r' { i - 1 } else { i };
+            if content_end == start {
+                return Some(i + 1);
+            }
+            start = i + 1;
+        }
+    }
+    None
 }
 
 fn err400() -> (u16, String) {
@@ -538,10 +556,6 @@ fn respond(s: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
     );
     s.write_all(head.as_bytes())?;
     s.write_all(body.as_bytes())
-}
-
-fn send_ok(s: &mut TcpStream, body: &str) {
-    let _ = respond(s, 200, body);
 }
 
 fn hexval(c: u8) -> Option<u8> {
@@ -581,60 +595,249 @@ fn percent_decode(v: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn dispatch(s: &mut TcpStream, store: &Arc<Mutex<Store>>) -> Result<(), (u16, String)> {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut tmp = [0u8; 4096];
+/// Buffered stream: bytes read past what the current parse needs stay in `buf`.
+struct Conn {
+    s: TcpStream,
+    buf: Vec<u8>,
+}
+
+impl Conn {
+    fn new(mut s: TcpStream) -> Conn {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+        Conn { s, buf: Vec::new() }
+    }
+    fn timeout(&mut self, t: Option<Duration>) {
+        let _ = self.s.set_read_timeout(t);
+    }
+    fn fill(&mut self) -> std::io::Result<usize> {
+        let mut tmp = [0u8; 8192];
+        let n = self.s.read(&mut tmp)?;
+        self.buf.extend_from_slice(&tmp[..n]);
+        Ok(n)
+    }
+    /// One header/chunk-size line, without the line ending. None on clean EOF.
+    fn read_line(&mut self, cap: usize) -> std::io::Result<Option<Vec<u8>>> {
+        loop {
+            if let Some(p) = self.buf.iter().position(|&b| b == b'\n') {
+                let mut line: Vec<u8> = self.buf.drain(..=p).copied().collect();
+                while line.ends_with(b"\n") || line.ends_with(b"\r") {
+                    line.pop();
+                }
+                return Ok(Some(line));
+            }
+            if self.buf.len() > cap {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "line too long"));
+            }
+            if self.fill()? == 0 {
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some(std::mem::take(&mut self.buf))); // EOF mid-line: lenient
+            }
+        }
+    }
+    /// Up to n bytes; fewer only on EOF.
+    fn read_n(&mut self, n: usize) -> std::io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        while out.len() < n {
+            if self.buf.is_empty() && self.fill()? == 0 {
+                break;
+            }
+            let take = (n - out.len()).min(self.buf.len());
+            out.extend(self.buf.drain(..take));
+        }
+        Ok(out)
+    }
+    fn skip_eol(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            let _ = self.fill()?;
+        }
+        if self.buf.starts_with(b"\r\n") {
+            self.buf.drain(..2);
+        } else if self.buf.starts_with(b"\n") {
+            self.buf.drain(..1);
+        }
+        Ok(())
+    }
+    /// Read on briefly so a still-writing sender can get our reply: used before
+    /// answering 413 so the response is not lost in a reset. Never blocks long.
+    fn drain_for(&mut self, dur: Duration) {
+        let start = Instant::now();
+        self.timeout(Some(Duration::from_millis(200)));
+        while start.elapsed() < dur {
+            match self.fill() {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if self.buf.len() > 1 << 20 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Req {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+}
+
+fn read_chunked(c: &mut Conn, body: &mut Vec<u8>) -> Result<(), (u16, String)> {
+    loop {
+        let line = match c.read_line(1024) {
+            Ok(Some(l)) => l,
+            Ok(None) => break, // EOF: use whatever chunks arrived
+            Err(_) => return Err(err400()),
+        };
+        let hex: Vec<u8> = line.iter().copied().take_while(|&b| b != b';').collect();
+        let txt = String::from_utf8_lossy(&hex);
+        let size = match usize::from_str_radix(txt.trim(), 16) {
+            Ok(s) => s,
+            Err(_) => return Err(err400()),
+        };
+        if size == 0 {
+            c.timeout(Some(Duration::from_millis(500)));
+            loop {
+                match c.read_line(4096) {
+                    Ok(Some(l)) if !l.is_empty() => continue,
+                    _ => break,
+                }
+            }
+            c.timeout(Some(Duration::from_secs(30)));
+            break;
+        }
+        if body.len() + size > MAX_BODY {
+            return Err((413, "{}".to_string()));
+        }
+        let data = c.read_n(size).map_err(|_| err400())?;
+        let short = data.len() < size;
+        body.extend_from_slice(&data);
+        if short {
+            break;
+        }
+        c.skip_eol().map_err(|_| err400())?;
+    }
+    Ok(())
+}
+
+fn read_request(c: &mut Conn) -> Result<Req, (u16, String)> {
     let hdr_end = loop {
-        if let Some(p) = find_hdr_end(&buf) {
+        if let Some(p) = find_hdr_end(&c.buf) {
             break p;
         }
-        if buf.len() > 65536 {
+        if c.buf.len() > HEADER_CAP {
             return Err(err400());
         }
-        let n = s.read(&mut tmp).map_err(|_| err400())?;
-        if n == 0 {
-            return Err(err400());
+        match c.fill() {
+            Ok(0) | Err(_) => return Err(err400()),
+            Ok(_) => {}
         }
-        buf.extend_from_slice(&tmp[..n]);
     };
-    let head = std::str::from_utf8(&buf[..hdr_end]).map_err(|_| err400())?.to_string();
-    let mut it0 = head.split("\r\n");
-    let reqline = it0.next().unwrap_or("");
-    let parts: Vec<&str> = reqline.split(' ').collect();
-    if parts.len() < 3 || parts[0].is_empty() {
+    let head = String::from_utf8_lossy(&c.buf[..hdr_end]).replace("\r\n", "\n");
+    c.buf.drain(..hdr_end);
+    let mut lines = head.split('\n');
+    let reqline = lines.next().unwrap_or("").trim().to_string();
+    let mut toks = reqline.split(' ').filter(|t| !t.is_empty());
+    let method = toks.next().unwrap_or("").to_string();
+    let mut path = toks.next().unwrap_or("").to_string();
+    if method.is_empty() || path.is_empty() {
         return Err(err400());
     }
-    let method = parts[0].to_string();
-    let path = parts[1].to_string();
-    let mut cl: u64 = 0;
-    for l in it0 {
+    if let Some(pos) = path.find("://") {
+        // absolute-form: http://host[:port]/path?query -> /path?query
+        let rest = &path[pos + 3..];
+        path = match rest.find('/') {
+            Some(i) => rest[i..].to_string(),
+            None => "/".to_string(),
+        };
+    }
+    if !path.starts_with('/') {
+        return Err(err400());
+    }
+    let mut cl: Option<u64> = None;
+    let mut chunked = false;
+    let mut expect = false;
+    for l in lines {
         let (k, v) = match l.split_once(':') {
             Some(kv) => kv,
-            None => continue,
+            None => continue, // ignore malformed header lines
         };
-        if k.trim().eq_ignore_ascii_case("content-length") {
-            cl = v.trim().parse::<u64>().map_err(|_| err400())?;
+        match k.trim().to_ascii_lowercase().as_str() {
+            "content-length" => {
+                if let Ok(n) = v.trim().parse::<u64>() {
+                    cl = Some(n); // last valid value wins
+                }
+            }
+            "transfer-encoding" => {
+                if v.to_ascii_lowercase().split(',').any(|t| t.trim() == "chunked") {
+                    chunked = true;
+                }
+            }
+            "expect" => {
+                if v.to_ascii_lowercase().contains("100-continue") {
+                    expect = true;
+                }
+            }
+            _ => {}
         }
     }
-    if cl > MAX_BODY {
-        return Err((413, "{}".to_string()));
+    let is_probe = !chunked && cl.is_none() && !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD");
+    let wants_body = chunked || cl.map(|n| n > 0).unwrap_or(false) || is_probe;
+    if expect && wants_body {
+        let _ = c.s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = c.s.flush();
     }
-    let mut body = buf[hdr_end..].to_vec();
-    while (body.len() as u64) < cl {
-        let n = s.read(&mut tmp).map_err(|_| err400())?;
-        if n == 0 {
-            return Err(err400());
+    if let Some(n) = cl {
+        if n > MAX_BODY as u64 {
+            c.drain_for(Duration::from_secs(3));
+            return Err((413, "{}".to_string()));
         }
-        body.extend_from_slice(&tmp[..n]);
     }
-    let (route, query): (&str, &str) = match path.split_once('?') {
+    let mut body: Vec<u8> = Vec::new();
+    if chunked {
+        if let Err(e) = read_chunked(c, &mut body) {
+            if e.0 == 413 {
+                c.drain_for(Duration::from_secs(2));
+            }
+            return Err(e);
+        }
+    } else if let Some(n) = cl {
+        body = c.read_n(n as usize).map_err(|_| err400())?;
+    } else if is_probe {
+        // No Content-Length and not chunked: take what has arrived, then probe
+        // briefly for an EOF or more bytes instead of deadlocking.
+        loop {
+            body.extend(c.buf.drain(..));
+            if body.len() > MAX_BODY {
+                c.drain_for(Duration::from_secs(2));
+                return Err((413, "{}".to_string()));
+            }
+            c.timeout(Some(Duration::from_secs(1)));
+            match c.fill() {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        c.timeout(Some(Duration::from_secs(30)));
+    }
+    Ok(Req { method, path, body })
+}
+
+/// Decide the answer while holding the store lock only as long as needed: the
+/// lock is dropped before anything is written to the socket.
+fn decide(req: &Req, store: &Arc<Mutex<Store>>) -> (u16, String) {
+    let (route, query): (&str, &str) = match req.path.split_once('?') {
         Some((r, q)) => (r, q),
-        None => (&path, ""),
+        None => (&req.path, ""),
     };
+    let is_get = req.method.eq_ignore_ascii_case("GET");
+    let is_post = req.method.eq_ignore_ascii_case("POST");
     match route {
         "/lease" => {
-            if method != "GET" {
-                return Err((405, "{}".to_string()));
+            if !is_get {
+                return (405, "{}".to_string());
             }
             let mut camera: Option<String> = None;
             for pair in query.split('&') {
@@ -647,101 +850,129 @@ fn dispatch(s: &mut TcpStream, store: &Arc<Mutex<Store>>) -> Result<(), (u16, St
                     break;
                 }
             }
-            let camera = camera.ok_or_else(err400)?;
+            let camera = match camera {
+                Some(c) => c,
+                None => return err400(),
+            };
             if !valid_field(&camera) {
-                return Err(err400());
+                return err400();
             }
-            let st = store.lock().map_err(|_| (500u16, "{}".to_string()))?;
+            let st = match store.lock() {
+                Ok(st) => st,
+                Err(_) => return (500, "{}".to_string()),
+            };
             match st.get(&camera, now_ms()) {
-                Some((holder, token)) => {
-                    send_ok(s, &format!("{{\"holder\":{},\"token\":{}}}", esc(&holder), token));
-                    Ok(())
-                }
-                None => Err((404, "{}".to_string())),
+                Some((holder, token)) => (200, format!("{{\"holder\":{},\"token\":{}}}", esc(&holder), token)),
+                None => (404, "{}".to_string()),
             }
         }
         "/acquire" | "/renew" | "/release" | "/write" => {
-            if method != "POST" {
-                return Err((405, "{}".to_string()));
+            if !is_post {
+                return (405, "{}".to_string());
             }
-            let m = parse_object(std::str::from_utf8(&body).map_err(|_| err400())?).ok_or_else(err400)?;
-            let camera = get_str(&m, "camera").ok_or_else(err400)?.to_string();
+            let text = String::from_utf8_lossy(&req.body).into_owned();
+            let m = match parse_object(&text) {
+                Some(m) => m,
+                None => return err400(),
+            };
+            let camera = match get_str(&m, "camera") {
+                Some(c) => c.to_string(),
+                None => return err400(),
+            };
             if !valid_field(&camera) {
-                return Err(err400());
+                return err400();
             }
             let now = now_ms();
-            let mut st = store.lock().map_err(|_| (500u16, "{}".to_string()))?;
+            let mut st = match store.lock() {
+                Ok(st) => st,
+                Err(_) => return (500, "{}".to_string()),
+            };
             match route {
                 "/acquire" => {
-                    let holder = get_str(&m, "holder").ok_or_else(err400)?.to_string();
+                    let holder = match get_str(&m, "holder") {
+                        Some(h) => h.to_string(),
+                        None => return err400(),
+                    };
                     if !valid_field(&holder) {
-                        return Err(err400());
+                        return err400();
                     }
-                    let ttl = get_ttl(&m).ok_or_else(err400)?;
+                    let ttl = match get_ttl(&m) {
+                        Some(t) => t,
+                        None => return err400(),
+                    };
                     match st.acquire(&camera, &holder, ttl, now) {
-                        Ok(Ok(token)) => {
-                            send_ok(s, &format!("{{\"token\":{}}}", token));
-                            Ok(())
-                        }
-                        Ok(Err(h)) => Err((409, format!("{{\"holder\":{}}}", esc(&h)))),
-                        Err(_) => Err((500, "{}".to_string())),
+                        Ok(Ok(token)) => (200, format!("{{\"token\":{}}}", token)),
+                        Ok(Err(h)) => (409, format!("{{\"holder\":{}}}", esc(&h))),
+                        Err(_) => (500, "{}".to_string()),
                     }
                 }
                 "/renew" => {
-                    let holder = get_str(&m, "holder").ok_or_else(err400)?.to_string();
+                    let holder = match get_str(&m, "holder") {
+                        Some(h) => h.to_string(),
+                        None => return err400(),
+                    };
                     if !valid_field(&holder) {
-                        return Err(err400());
+                        return err400();
                     }
-                    let token = get_token(&m).ok_or_else(err400)?;
-                    let ttl = get_ttl(&m).ok_or_else(err400)?;
+                    let token = match get_token(&m) {
+                        Some(t) => t,
+                        None => return err400(),
+                    };
+                    let ttl = match get_ttl(&m) {
+                        Some(t) => t,
+                        None => return err400(),
+                    };
                     match st.renew(&camera, &holder, token, ttl, now) {
-                        Ok(true) => {
-                            send_ok(s, "{}");
-                            Ok(())
-                        }
-                        Ok(false) => Err((409, "{}".to_string())),
-                        Err(_) => Err((500, "{}".to_string())),
+                        Ok(true) => (200, "{}".to_string()),
+                        Ok(false) => (409, "{}".to_string()),
+                        Err(_) => (500, "{}".to_string()),
                     }
                 }
                 "/release" => {
-                    let holder = get_str(&m, "holder").ok_or_else(err400)?.to_string();
+                    let holder = match get_str(&m, "holder") {
+                        Some(h) => h.to_string(),
+                        None => return err400(),
+                    };
                     if !valid_field(&holder) {
-                        return Err(err400());
+                        return err400();
                     }
-                    let token = get_token(&m).ok_or_else(err400)?;
+                    let token = match get_token(&m) {
+                        Some(t) => t,
+                        None => return err400(),
+                    };
                     match st.release(&camera, &holder, token, now) {
-                        Ok(true) => {
-                            send_ok(s, "{}");
-                            Ok(())
-                        }
-                        Ok(false) => Err((409, "{}".to_string())),
-                        Err(_) => Err((500, "{}".to_string())),
+                        Ok(true) => (200, "{}".to_string()),
+                        Ok(false) => (409, "{}".to_string()),
+                        Err(_) => (500, "{}".to_string()),
                     }
                 }
                 _ => {
-                    // /write : token must be the newest ever issued for this camera.
-                    let token = get_token(&m).ok_or_else(err400)?;
+                    // /write : token must be the newest token ever issued for this camera.
+                    let token = match get_token(&m) {
+                        Some(t) => t,
+                        None => return err400(),
+                    };
                     if st.write_ok(&camera, token) {
-                        send_ok(s, "{}");
-                        Ok(())
+                        (200, "{}".to_string())
                     } else {
-                        Err((409, "{}".to_string()))
+                        (409, "{}".to_string())
                     }
                 }
             }
         }
-        _ => Err((404, "{}".to_string())),
+        _ => (404, "{}".to_string()),
     }
 }
 
-fn handle_conn(mut s: TcpStream, store: Arc<Mutex<Store>>) {
-    let _ = s.set_read_timeout(Some(Duration::from_secs(300)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
-    if let Err((status, body)) = dispatch(&mut s, &store) {
-        let _ = respond(&mut s, status, &body);
-    }
-    let _ = s.flush();
-    let _ = s.shutdown(std::net::Shutdown::Write);
+fn handle_conn(s: TcpStream, store: Arc<Mutex<Store>>) {
+    let mut c = Conn::new(s);
+    let out = match read_request(&mut c) {
+        Ok(req) => decide(&req, &store),
+        Err(e) => e,
+    };
+    let _ = respond(&mut c.s, out.0, &out.1);
+    let _ = c.s.flush();
+    let _ = c.s.shutdown(std::net::Shutdown::Write);
 }
 
 #[cfg(test)]
@@ -761,17 +992,34 @@ fn spawn_server(data_dir: std::path::PathBuf) -> u16 {
 }
 
 fn main() {
-    let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8080);
+    let port: u16 = std::env::var("PORT").ok().and_then(|p| p.trim().parse().ok()).unwrap_or(8080);
     let data_dir = std::env::var("DATA_DIR").unwrap_or_else(|_| ".".to_string());
     fs::create_dir_all(&data_dir).expect("cannot create DATA_DIR");
     let store = Arc::new(Mutex::new(Store::open(Path::new(&data_dir)).expect("cannot open store")));
-    let listener = TcpListener::bind(("127.0.0.1", port)).expect("cannot bind");
+    let mut listeners: Vec<TcpListener> = Vec::new();
+    match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(l) => listeners.push(l),
+        Err(e) => panic!("cannot bind 127.0.0.1:{}: {}", port, e),
+    }
+    // Also listen on ::1 so clients resolving `localhost` to IPv6 still work.
+    if let Ok(l) = TcpListener::bind(("::1", port)) {
+        listeners.push(l);
+    }
     println!("listening on 127.0.0.1:{}", port);
-    for c in listener.incoming() {
-        if let Ok(s) = c {
-            let st = store.clone();
-            thread::spawn(move || handle_conn(s, st));
-        }
+    let mut handles = Vec::new();
+    for l in listeners {
+        let st = store.clone();
+        handles.push(thread::spawn(move || {
+            for c in l.incoming() {
+                if let Ok(s) = c {
+                    let st = st.clone();
+                    thread::spawn(move || handle_conn(s, st));
+                }
+            }
+        }));
+    }
+    for h in handles {
+        let _ = h.join();
     }
 }
 
@@ -805,6 +1053,7 @@ mod tests {
         assert!(parse_object("nope").is_none());
         assert!(parse_object("{\"a\":1} x").is_none());
         assert!(parse_object("{\"c\":\"\\ud83d\\ude00\"}").unwrap().get("c") == Some(&JV::Str("😀".to_string())));
+        assert!(parse_object("\u{feff}{\"a\":1}").is_some()); // BOM tolerated
     }
 
     fn acq(st: &mut Store, c: &str, h: &str, ttl: u64, now: u64) -> Result<u64, String> {
@@ -927,18 +1176,32 @@ mod tests {
         assert_eq!(post(port, "/lease", "").0, 405);
         // validation errors
         assert_eq!(post(port, "/acquire", "not json").0, 400);
+        assert_eq!(post(port, "/acquire", "").0, 400);
+        assert_eq!(post(port, "/acquire", "{").0, 400);
+        assert_eq!(post(port, "/acquire", "[]").0, 400);
+        assert_eq!(post(port, "/acquire", "null").0, 400);
         assert_eq!(post(port, "/acquire", "{\"holder\":\"a\",\"ttl_ms\":1}").0, 400); // no camera
         assert_eq!(post(port, "/acquire", "{\"camera\":\"\",\"holder\":\"a\",\"ttl_ms\":1}").0, 400);
         let long = "x".repeat(201);
         assert_eq!(post(port, "/acquire", &format!("{{\"camera\":\"{}\",\"holder\":\"a\",\"ttl_ms\":1}}", long)).0, 400);
+        assert_eq!(post(port, "/acquire", "{\"camera\":5,\"holder\":\"a\",\"ttl_ms\":1}").0, 400);
         assert_eq!(post(port, "/acquire", "{\"camera\":\"c9\",\"holder\":\"a\",\"ttl_ms\":0}").0, 400);
         assert_eq!(post(port, "/acquire", "{\"camera\":\"c9\",\"holder\":\"a\",\"ttl_ms\":86400001}").0, 400);
         assert_eq!(post(port, "/acquire", "{\"camera\":\"c9\",\"holder\":\"a\",\"ttl_ms\":1.5}").0, 400);
         assert_eq!(post(port, "/acquire", "{\"camera\":\"c9\",\"holder\":\"a\",\"ttl_ms\":-5}").0, 400);
+        assert_eq!(post(port, "/acquire", "{\"camera\":\"c9\",\"holder\":\"a\",\"ttl_ms\":\"1000\"}").0, 400);
+        assert_eq!(post(port, "/acquire", "{\"camera\":\"c9\",\"holder\":\"a\"}").0, 400); // no ttl
         assert_eq!(post(port, "/write", "{\"camera\":\"c9\",\"token\":0}").0, 400);
         assert_eq!(post(port, "/write", "{\"camera\":\"c9\",\"token\":\"1\"}").0, 400);
         assert_eq!(get(port, "/lease").0, 400); // missing camera param
         assert_eq!(get(port, "/lease?camera=").0, 400); // empty camera
+        // odd camera names are just strings
+        for cam in ["../../etc/passwd", "a/b", "a b", "ünï", "x';drop table"] {
+            let (code, _) = post(port, "/acquire", &format!("{{\"camera\":\"{}\",\"holder\":\"a\",\"ttl_ms\":60000}}", cam));
+            assert_eq!(code, 200, "camera {:?}", cam);
+            let (code2, body2) = post(port, "/acquire", &format!("{{\"camera\":\"{}\",\"holder\":\"b\",\"ttl_ms\":60000}}", cam));
+            assert_eq!((code2, body2.as_str()), (409, "{\"holder\":\"a\"}"), "camera {:?}", cam);
+        }
         // unicode + url-encoded camera name works
         let (code, _) = post(port, "/acquire", "{\"camera\":\"日本\",\"holder\":\"a\",\"ttl_ms\":60000}");
         assert_eq!(code, 200);
@@ -950,11 +1213,14 @@ mod tests {
         let d = tmpdir("h2");
         let port = spawn_server(d);
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        s.write_all(b"POST /acquire HTTP/1.1\r\nHost: x\r\nContent-Length: 70000\r\n\r\n").unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(b"POST /acquire HTTP/1.1\r\nHost: x\r\nContent-Length: 200005\r\n\r\n").unwrap();
         let mut resp = String::new();
         s.read_to_string(&mut resp).unwrap();
         assert!(resp.starts_with("HTTP/1.1 413"), "got: {}", resp);
+        // server still fine afterwards
+        let (code, _) = post(port, "/acquire", "{\"camera\":\"c\",\"holder\":\"a\",\"ttl_ms\":60000}");
+        assert_eq!(code, 200);
     }
 
     #[test]
@@ -981,5 +1247,155 @@ mod tests {
             })
             .collect();
         assert_eq!(oks, vec![1]);
+    }
+
+    // ---- forgiving transport ----
+
+    fn raw_send_read(port: u16, raw: &[u8], close_write: bool) -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        s.write_all(raw).unwrap();
+        if close_write {
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    }
+
+    fn status_of(resp: &str) -> u16 {
+        resp.split(' ').nth(1).unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn chunked_body() {
+        let d = tmpdir("c1");
+        let port = spawn_server(d);
+        let body = "{\"camera\":\"ck\",\"holder\":\"a\",\"ttl_ms\":60000}";
+        let (a, b) = body.split_at(20);
+        let req = format!(
+            "POST /acquire HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\nx-trailer: 1\r\n\r\n",
+            a.len(),
+            a,
+            b.len(),
+            b
+        );
+        let resp = raw_send_read(port, req.as_bytes(), false);
+        assert_eq!(status_of(&resp), 200, "got: {}", resp);
+        assert!(resp.contains("{\"token\":1}"), "got: {}", resp);
+        // a second chunked request conflicts as expected
+        let req2 = format!(
+            "POST /acquire HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            body.len(),
+            body
+        );
+        let resp2 = raw_send_read(port, req2.as_bytes(), false);
+        assert_eq!(status_of(&resp2), 409, "got: {}", resp2);
+    }
+
+    #[test]
+    fn lf_only_request() {
+        let d = tmpdir("c2");
+        let port = spawn_server(d);
+        let body = "{\"camera\":\"lf\",\"holder\":\"a\",\"ttl_ms\":60000}";
+        let raw = format!("POST /acquire HTTP/1.1\nHost: x\nContent-Length: {}\n\n{}", body.len(), body);
+        let resp = raw_send_read(port, raw.as_bytes(), false);
+        assert_eq!(status_of(&resp), 200, "got: {}", resp);
+    }
+
+    #[test]
+    fn trailing_bytes_after_cl_are_ignored() {
+        let d = tmpdir("c3");
+        let port = spawn_server(d);
+        let body = "{\"camera\":\"pl\",\"holder\":\"a\",\"ttl_ms\":60000}";
+        let raw = format!(
+            "POST /acquire HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{}GET /nope HTTP/1.1\r\nHost: x\r\n\r\n",
+            body.len(),
+            body
+        );
+        let resp = raw_send_read(port, raw.as_bytes(), false);
+        assert_eq!(status_of(&resp), 200, "got: {}", resp);
+    }
+
+    #[test]
+    fn version_less_and_absolute_form() {
+        let d = tmpdir("c4");
+        let port = spawn_server(d);
+        let body = "{\"camera\":\"v1\",\"holder\":\"a\",\"ttl_ms\":60000}";
+        let raw = format!("POST /acquire\r\nHost: x\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+        assert_eq!(status_of(&raw_send_read(port, raw.as_bytes(), false)), 200);
+        let raw2 = format!(
+            "POST http://127.0.0.1:{}/acquire HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{}",
+            port,
+            body.len(),
+            body.replace("v1", "v2")
+        );
+        assert_eq!(status_of(&raw_send_read(port, raw2.as_bytes(), false)), 200);
+    }
+
+    #[test]
+    fn expect_continue() {
+        let d = tmpdir("c5");
+        let port = spawn_server(d);
+        let body = "{\"camera\":\"ec\",\"holder\":\"a\",\"ttl_ms\":60000}";
+        let head = format!(
+            "POST /acquire HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        s.write_all(head.as_bytes()).unwrap();
+        let mut interim = String::new();
+        let mut one = [0u8; 1];
+        while !interim.ends_with("\r\n\r\n") {
+            let n = s.read(&mut one).unwrap();
+            if n == 0 {
+                break;
+            }
+            interim.push(one[0] as char);
+        }
+        assert!(interim.starts_with("HTTP/1.1 100"), "got: {}", interim);
+        s.write_all(body.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert_eq!(status_of(&resp), 200, "got: {}", resp);
+    }
+
+    #[test]
+    fn post_no_content_length_reads_to_eof() {
+        let d = tmpdir("c6");
+        let port = spawn_server(d);
+        // body sent with headers, then client half-closes: server must use it
+        let body = "{\"camera\":\"ne\",\"holder\":\"a\",\"ttl_ms\":60000}";
+        let raw = format!("POST /acquire HTTP/1.1\r\nHost: x\r\n\r\n{}", body);
+        let resp = raw_send_read(port, raw.as_bytes(), true);
+        assert_eq!(status_of(&resp), 200, "got: {}", resp);
+        // no body and no EOF signal: must still answer (400) without deadlocking
+        let raw2 = "POST /acquire HTTP/1.1\r\nHost: x\r\n\r\n";
+        let t0 = Instant::now();
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        s.write_all(raw2.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert_eq!(status_of(&resp), 400, "got: {}", resp);
+        assert!(t0.elapsed() < Duration::from_secs(6), "deadlocked on body-less POST: {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn slow_clients_do_not_block_others() {
+        let d = tmpdir("c7");
+        let port = spawn_server(d);
+        let mut stalled = Vec::new();
+        for _ in 0..10 {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(b"POST /acquire HTTP/1.1\r\nHost: x\r\nContent-Length: 50\r\n\r\n{").unwrap();
+            stalled.push(s);
+        }
+        let (code, _) = post(port, "/acquire", "{\"camera\":\"ok\",\"holder\":\"a\",\"ttl_ms\":60000}");
+        assert_eq!(code, 200);
+        for mut s in stalled.drain(..) {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
     }
 }
