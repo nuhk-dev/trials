@@ -77,10 +77,8 @@ impl Accum {
                 out.extend(self.finish(c));
             }
             // an FU-A that spanned the timestamp boundary is broken
-            if let Some((fts, _)) = self.fua.as_ref() {
-                if *fts != ts {
-                    self.fua = None;
-                }
+            if matches!(self.fua.as_ref(), Some((fts, _)) if *fts != ts) {
+                self.fua = None;
             }
         }
         if self.cur.is_none() {
@@ -92,88 +90,94 @@ impl Accum {
                 lost,
             });
         }
-        let cur = self.cur.as_mut().unwrap();
-        self.depayload(payload, ts, cur);
+        self.depayload(payload, ts);
         if marker {
-            cur.complete = true;
-            let c = self.cur.take().unwrap();
-            out.extend(self.finish(c));
+            if let Some(mut c) = self.cur.take() {
+                c.complete = true;
+                out.extend(self.finish(c));
+            }
         }
         out
     }
 
-    fn depayload(&mut self, payload: &[u8], ts: u32, cur: &mut CurFrame) {
-        if payload.is_empty() {
-            cur.lost = true;
-            return;
-        }
-        let t = payload[0] & 0x1F;
-        match t {
-            1..=23 => cur.nals.push(payload.to_vec()),
-            24 => {
-                // STAP-A: [2-byte len][NAL] ...
-                let mut i = 1usize;
-                while i + 2 <= payload.len() {
-                    let l = u16::from_be_bytes([payload[i], payload[i + 1]]) as usize;
-                    i += 2;
-                    if i + l > payload.len() || l == 0 {
-                        cur.lost = true;
-                        return;
+    fn depayload(&mut self, payload: &[u8], ts: u32) {
+        let cur = match self.cur.as_mut() {
+            Some(c) => c,
+            None => return,
+        };
+        // Take the FU-A partial out so `cur` and `fua` do not borrow at once.
+        let mut fua = self.fua.take();
+        if !payload.is_empty() {
+            let t = payload[0] & 0x1F;
+            match t {
+                1..=23 => cur.nals.push(payload.to_vec()),
+                24 => {
+                    // STAP-A: [2-byte len][NAL] ...
+                    let mut i = 1usize;
+                    let mut ok = true;
+                    while ok && i + 2 <= payload.len() {
+                        let l = u16::from_be_bytes([payload[i], payload[i + 1]]) as usize;
+                        i += 2;
+                        if l == 0 || i + l > payload.len() {
+                            ok = false;
+                            break;
+                        }
+                        let nal = &payload[i..i + l];
+                        i += l;
+                        let nt = nal[0] & 0x1F;
+                        if (1..=23).contains(&nt) {
+                            cur.nals.push(nal.to_vec());
+                        } else {
+                            ok = false;
+                        }
                     }
-                    let nal = &payload[i..i + l];
-                    i += l;
-                    let nt = nal[0] & 0x1F;
-                    if (1..=23).contains(&nt) {
-                        cur.nals.push(nal.to_vec());
+                    if !ok || i != payload.len() {
+                        cur.lost = true;
+                    }
+                }
+                28 => {
+                    // FU-A
+                    if payload.len() < 2 {
+                        cur.lost = true;
                     } else {
-                        cur.lost = true;
-                        return;
-                    }
-                }
-                if i != payload.len() {
-                    cur.lost = true;
-                }
-            }
-            28 => {
-                // FU-A
-                if payload.len() < 2 {
-                    cur.lost = true;
-                    return;
-                }
-                let fu = payload[1];
-                let start = fu & 0x80 != 0;
-                let end = fu & 0x40 != 0;
-                let nal_type = fu & 0x1F;
-                if start {
-                    if self.fua.is_some() {
-                        cur.lost = true;
-                        return;
-                    }
-                    let mut v = Vec::with_capacity(payload.len());
-                    v.push((payload[0] & 0xE0) | nal_type);
-                    v.extend_from_slice(&payload[2..]);
-                    self.fua = Some((ts, v));
-                } else {
-                    match self.fua.as_mut() {
-                        Some((fts, v)) if *fts == ts => v.extend_from_slice(&payload[2..]),
-                        _ => {
-                            cur.lost = true;
-                            return;
+                        let fu = payload[1];
+                        let start = fu & 0x80 != 0;
+                        let end = fu & 0x40 != 0;
+                        let nal_type = fu & 0x1F;
+                        if start {
+                            if fua.is_some() {
+                                cur.lost = true;
+                            } else {
+                                let mut v = Vec::with_capacity(payload.len());
+                                v.push((payload[0] & 0xE0) | nal_type);
+                                v.extend_from_slice(&payload[2..]);
+                                fua = Some((ts, v));
+                            }
+                        } else {
+                            match fua.as_mut() {
+                                Some((fts, v)) if *fts == ts => {
+                                    v.extend_from_slice(&payload[2..])
+                                }
+                                _ => cur.lost = true,
+                            }
+                        }
+                        if end {
+                            if let Some((_, v)) = fua.take() {
+                                cur.nals.push(v);
+                            }
                         }
                     }
                 }
-                if end {
-                    if let Some((_, v)) = self.fua.take() {
-                        cur.nals.push(v);
-                    }
+                _ => {
+                    // Any other payload type loses the frame it is in.
+                    cur.lost = true;
+                    fua = None;
                 }
             }
-            _ => {
-                // Any other payload type loses the frame it is in.
-                cur.lost = true;
-                self.fua = None;
-            }
+        } else {
+            cur.lost = true;
         }
+        self.fua = fua;
     }
 
     fn finish(&mut self, c: CurFrame) -> Vec<Frame> {

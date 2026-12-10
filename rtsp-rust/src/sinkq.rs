@@ -101,7 +101,7 @@ fn framed(t: u8, body: &[u8]) -> Vec<u8> {
 }
 
 /// `H` body: JSON header. Sent once per recorder connection, first.
-pub fn h_msg(camera: &str, epoch: i64, width: u32, height: u32) -> Vec<u8> {
+pub fn h_msg(camera: &str, epoch: i64, width: u32, height: u32) -> Out {
     let json = format!(
         "{{\"camera\":\"{}\",\"epoch\":{},\"width\":{},\"height\":{}}}",
         camera, epoch, width, height

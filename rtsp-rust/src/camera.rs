@@ -12,8 +12,8 @@ use std::io;
 use std::pin::Pin;
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
-use tokio::io::Interest;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
@@ -138,6 +138,49 @@ impl Rconn {
     }
 }
 
+/// Write everything queued for the camera (cancel-safe: offsets are tracked).
+async fn write_outbox(
+    w: &mut OwnedWriteHalf,
+    outbox: &mut VecDeque<(Vec<u8>, usize)>,
+) -> io::Result<()> {
+    while let Some((b, off)) = outbox.front_mut() {
+        match w.write(&b[*off..]).await {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(n) => {
+                *off += n;
+                if *off >= b.len() {
+                    outbox.pop_front();
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Write everything queued for the recorder (cancel-safe).
+async fn drain_pending(w: &mut Option<OwnedWriteHalf>, sq: &mut SinkQueue) -> io::Result<()> {
+    let SinkQueue { q, total } = sq;
+    let w = match w.as_mut() {
+        Some(w) => w,
+        None => return Err(io::Error::new(io::ErrorKind::NotConnected, "no recorder")),
+    };
+    while let Some(o) = q.front_mut() {
+        match w.write(&o.bytes[o.off..]).await {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(n) => {
+                o.off += n;
+                *total -= n;
+                if o.off >= o.bytes.len() {
+                    q.pop_front();
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Connect to a `host:port` recorder address.
 async fn connect_addr(s: String) -> io::Result<TcpStream> {
     let (h, p) = s
@@ -156,47 +199,8 @@ async fn connect_addr(s: String) -> io::Result<TcpStream> {
     Err(last)
 }
 
-fn drain_outbox(s: &TcpStream, outbox: &mut VecDeque<(Vec<u8>, usize)>) -> Result<(), io::Error> {
-    while let Some((b, off)) = outbox.front_mut() {
-        match s.try_io(Interest::WRITABLE, |sock| sock.try_write(&b[*off..])) {
-            Ok(n) => {
-                *off += n;
-                if *off >= b.len() {
-                    outbox.pop_front();
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-fn drain_sink(c: &TcpStream, sq: &mut SinkQueue) -> Result<(), io::Error> {
-    while let Some(o) = sq.q.front_mut() {
-        let rem = o.bytes.len() - o.off;
-        if rem == 0 {
-            sq.q.pop_front();
-            continue;
-        }
-        match c.try_io(Interest::WRITABLE, |sock| sock.try_write(&o.bytes[o.off..])) {
-            Ok(n) => {
-                o.off += n;
-                sq.total -= n;
-                if o.off >= o.bytes.len() {
-                    sq.q.pop_front();
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn send_keepalive(
-    s: &TcpStream,
     auth: &mut Option<Auth>,
     challenge: &Option<Challenge>,
     cseq: &mut u32,
@@ -221,7 +225,6 @@ fn send_keepalive(
     }
     outbox.push_back((rtsp::request("GET_PARAMETER", aggregate, &hs), 0));
     *pending = Some(*cseq);
-    let _ = drain_outbox(s, outbox);
 }
 
 pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
@@ -269,7 +272,7 @@ pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
     };
     let media_url = sdp::resolve_url(&base, media.control.as_deref());
     let aggregate = match sess_ctrl {
-        Some(c) => sdp::resolve_url(&base, Some(c)),
+        Some(c) => sdp::resolve_url(&base, Some(c.as_str())),
         None => cam.url.clone(),
     };
     let mut cfg = Config::default();
@@ -314,12 +317,13 @@ pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
 
     // ---- streaming ----
     let Rconn {
-        mut s,
+        s,
         mut fr,
         mut cseq,
         mut auth,
         mut challenge,
     } = rc;
+    let (mut rd, mut wr) = s.into_split();
     let mut acc = Accum::new(cfg);
     let mut ssrc: Option<u32> = None;
     let mut sr_seen = false;
@@ -328,7 +332,9 @@ pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
     let mut h_bytes: Option<Vec<u8>> = None;
     let mut h_queued = false;
     let mut sq = SinkQueue::default();
-    let mut sink_conn: Option<TcpStream> = None;
+    let mut sink_wr: Option<OwnedWriteHalf> = None;
+    let mut sink_dirty = false; // queue has bytes for the recorder
+    let mut outbox_dirty = false; // queue has bytes for the camera
     let mut connecting: Option<Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send>>> =
         Some(Box::pin(connect_addr(sink_addr.to_string())));
     let mut sink_retry_at: Option<Instant> = None;
@@ -341,30 +347,24 @@ pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
     let mut outbox: VecDeque<(Vec<u8>, usize)> = VecDeque::new();
     let mut pending_ka: Option<u32> = None;
     let mut ka_retried = false;
-    let ka_dur = Duration::from_secs(ka_timeout.unwrap_or(60) / 3)
-        .max(Duration::from_millis(100));
+    let ka_dur =
+        Duration::from_secs(ka_timeout.unwrap_or(60) / 3).max(Duration::from_millis(100));
     let mut last_ka = Instant::now();
     let mut last_rtp = Instant::now();
     let mut end = false;
     let mut size_change = false;
     let mut session_dims: Option<(u32, u32)> = None;
+    let mut tmp = [0u8; 65536];
 
     while !end {
         tokio::select! {
             biased;
 
-            r = s.readable() => {
-                if r.is_err() {
-                    end = true;
-                } else {
-                    let mut tmp = [0u8; 65536];
-                    while !end {
-                        match s.try_io(Interest::READABLE, |sock| sock.try_read(&mut tmp)) {
-                            Ok(0) => { end = true; break; }
-                            Ok(n) => fr.feed(&tmp[..n]),
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(_) => { end = true; break; }
-                        }
+            r = rd.read(&mut tmp) => {
+                match r {
+                    Ok(0) | Err(_) => end = true,
+                    Ok(n) => {
+                        fr.feed(&tmp[..n]);
                         while !end {
                             let ev = match fr.next_event() {
                                 Ok(Some(ev)) => ev,
@@ -454,15 +454,8 @@ pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
                                                             c_queued_gen = None;
                                                         }
                                                     }
-                                                    if let Some(c) = &sink_conn {
-                                                        if drain_sink(c, &mut sq).is_err() {
-                                                            sink_conn = None;
-                                                            sq.clear();
-                                                            need_key = true;
-                                                            h_queued = false;
-                                                            c_queued_gen = None;
-                                                            sink_retry_at = Some(Instant::now() + Duration::from_secs(1));
-                                                        }
+                                                    if sq.total > 0 {
+                                                        sink_dirty = true;
                                                     }
                                                 }
                                             }
@@ -473,7 +466,7 @@ pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
                                     if !m.is_response() {
                                         // a request from the camera: answer it
                                         outbox.push_back((rtsp::reply(m.cseq(), 501, "Not Implemented"), 0));
-                                        let _ = drain_outbox(&s, &mut outbox);
+                                        outbox_dirty = true;
                                     } else if pending_ka.is_some() && pending_ka == m.cseq() {
                                         pending_ka = None;
                                         let st = m.status().unwrap_or(0);
@@ -488,7 +481,8 @@ pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
                                                             if challenge.is_none() || ch.stale {
                                                                 challenge = Some(ch);
                                                                 ka_retried = true;
-                                                                send_keepalive(&s, &mut auth, &challenge, &mut cseq, &sid, &aggregate, &mut outbox, &mut pending_ka);
+                                                                send_keepalive(&mut auth, &challenge, &mut cseq, &sid, &aggregate, &mut outbox, &mut pending_ka);
+                                                                outbox_dirty = true;
                                                                 handled = true;
                                                             }
                                                         }
@@ -507,15 +501,19 @@ pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
                 }
             }
 
-            _ = s.writable(), if !outbox.is_empty() => {
-                if drain_outbox(&s, &mut outbox).is_err() {
+            r = write_outbox(&mut wr, &mut outbox), if outbox_dirty => {
+                if outbox.is_empty() {
+                    outbox_dirty = false;
+                }
+                if r.is_err() {
                     end = true;
                 }
             }
 
             _ = tokio::time::sleep_until(last_ka + ka_dur) => {
                 last_ka = Instant::now();
-                send_keepalive(&s, &mut auth, &challenge, &mut cseq, &sid, &aggregate, &mut outbox, &mut pending_ka);
+                send_keepalive(&mut auth, &challenge, &mut cseq, &sid, &aggregate, &mut outbox, &mut pending_ka);
+                outbox_dirty = true;
             }
 
             _ = tokio::time::sleep_until(last_rtp + Duration::from_secs(5)) => {
@@ -532,9 +530,11 @@ pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
                 match r {
                     Some(st) => {
                         let _ = st.set_nodelay(true);
-                        sink_conn = Some(st);
+                        let (_, w) = st.into_split();
+                        sink_wr = Some(w);
                         // a new recorder connection starts again with H, C and a keyframe
                         sq.clear();
+                        sink_dirty = false;
                         need_key = true;
                         h_queued = false;
                         c_queued_gen = None;
@@ -546,22 +546,22 @@ pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
             }
 
             _ = tokio::time::sleep_until(sink_retry_at.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600))),
-                if sink_retry_at.is_some() && sink_conn.is_none() => {
+                if sink_retry_at.is_some() => {
                 sink_retry_at = None;
                 connecting = Some(Box::pin(connect_addr(sink_addr.to_string())));
             }
 
-            r = async {
-                match &sink_conn {
-                    Some(c) => Some(c.writable().await),
-                    None => std::future::pending::<Option<io::Result<()>>>().await,
-                }
-            }, if sink_conn.is_some() && !sq.q.is_empty() => {
-                let _ = r;
-                if let Some(c) = &sink_conn {
-                    if drain_sink(c, &mut sq).is_err() {
-                        sink_conn = None;
+            r = drain_pending(&mut sink_wr, &mut sq), if sink_dirty => {
+                match r {
+                    Ok(()) => {
+                        if sq.q.is_empty() {
+                            sink_dirty = false;
+                        }
+                    }
+                    Err(_) => {
+                        sink_wr = None;
                         sq.clear();
+                        sink_dirty = false;
                         need_key = true;
                         h_queued = false;
                         c_queued_gen = None;
@@ -573,20 +573,20 @@ pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
     }
 
     // Session over: flush what is queued to the recorder, then close (within 1 s).
-    if let Some(c) = &sink_conn {
+    if sink_wr.is_some() {
         let deadline = Instant::now() + Duration::from_millis(900);
         while !sq.q.is_empty() {
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
-            let _ = tokio::time::timeout(deadline - now, c.writable()).await;
-            if drain_sink(c, &mut sq).is_err() {
-                break;
+            match tokio::time::timeout(deadline - now, drain_pending(&mut sink_wr, &mut sq)).await {
+                Ok(Ok(())) => {}
+                _ => break,
             }
         }
     }
-    drop(sink_conn);
+    drop(sink_wr);
 
     Outcome {
         passed_frame,

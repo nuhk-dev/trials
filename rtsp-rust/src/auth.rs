@@ -74,7 +74,7 @@ pub fn parse_challenges(header: &str) -> Vec<Challenge> {
             continue;
         }
         out.push(Challenge {
-            scheme,
+            scheme: scheme.clone(),
             realm,
             nonce,
             opaque,
