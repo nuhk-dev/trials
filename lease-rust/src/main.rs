@@ -188,6 +188,9 @@ impl<'a> P<'a> {
         Some(v)
     }
     fn value(&mut self) -> Option<JV> {
+        // JSON allows whitespace before a value: `{"ttl_ms": 5000}` (the usual
+        // output of most JSON encoders) must parse.
+        self.ws();
         match self.peek()? {
             b'"' => self.string().map(JV::Str),
             b'{' | b'[' => {
@@ -561,8 +564,11 @@ fn respond(s: &mut TcpStream, status: u16, body: &str, keep: bool) -> std::io::R
         body.len(),
         if keep { "keep-alive" } else { "close" }
     );
-    s.write_all(head.as_bytes())?;
-    s.write_all(body.as_bytes())?;
+    // One write for head and body: two small writes would hit Nagle's
+    // algorithm plus the client's delayed ACK (~40 ms per response).
+    let mut out = head.into_bytes();
+    out.extend_from_slice(body.as_bytes());
+    s.write_all(&out)?;
     s.flush()
 }
 
@@ -784,6 +790,14 @@ fn serve_one(c: &mut Conn, store: &Arc<Mutex<Store>>) -> Result<bool, (Option<u1
 
 // Pure routing: turns a parsed request into a status and JSON body.
 fn dispatch(store: &Arc<Mutex<Store>>, method: &str, target: &str, body: &[u8]) -> (u16, String) {
+    // Absolute-form target (`http://host:port/path?q`): keep only path + query.
+    let target = match target.find("://") {
+        Some(i) if !target.starts_with('/') => match target[i + 3..].find('/') {
+            Some(j) => &target[i + 3 + j..],
+            None => "/",
+        },
+        _ => target,
+    };
     let (route_path, query) = match target.split_once('?') {
         Some((r, q)) => (r, q),
         None => (target, ""),
@@ -941,6 +955,8 @@ fn handle_conn(mut s: TcpStream, store: Arc<Mutex<Store>>) {
     // and it never holds the store lock while waiting.
     let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = s.set_nodelay(true);
+    let mut drain = false;
     {
         let mut c = Conn { s: &mut s, buf: Vec::new() };
         loop {
@@ -949,6 +965,7 @@ fn handle_conn(mut s: TcpStream, store: Arc<Mutex<Store>>) {
                 Ok(false) => break,
                 Err((Some(status), body)) => {
                     let _ = respond(c.s, status, &body, false);
+                    drain = true;
                     break;
                 }
                 Err((None, _)) => break, // unreadable request: drop it quietly
@@ -956,6 +973,22 @@ fn handle_conn(mut s: TcpStream, store: Arc<Mutex<Store>>) {
         }
     }
     let _ = s.shutdown(std::net::Shutdown::Write);
+    if drain {
+        // We answered early (e.g. 413) while the client may still be sending
+        // its body. Closing with unread data makes the kernel send RST, which
+        // can destroy the answer before the client reads it; so read and
+        // discard for a short while first.
+        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut tmp = [0u8; 16384];
+        let mut total: usize = 0;
+        while std::time::Instant::now() < deadline && total < 16 * 1024 * 1024 {
+            match s.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => total += n,
+            }
+        }
+    }
 }
 
 fn accept_loop(listener: TcpListener, store: Arc<Mutex<Store>>) {
@@ -1024,6 +1057,11 @@ mod tests {
         assert_eq!(m.get("x"), Some(&JV::Discard));
         assert_eq!(m.get("f"), Some(&JV::Float));
         assert_eq!(m.get("t"), Some(&JV::Bool));
+        // whitespace around values, as Python's json.dumps and others emit
+        let m = parse_object("{\"camera\": \"c\", \"holder\" : \"h\",\n \"ttl_ms\":\t5000 , \"x\": [1, 2] }").unwrap();
+        assert_eq!(get_str(&m, "camera"), Some("c"));
+        assert_eq!(get_str(&m, "holder"), Some("h"));
+        assert_eq!(get_ttl(&m), Some(5000));
         assert!(parse_object("{}").unwrap().is_empty());
         assert!(parse_object("").is_none());
         assert!(parse_object("nope").is_none());
