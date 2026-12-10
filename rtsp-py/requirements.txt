@@ -1,0 +1,4 @@
+# No runtime dependencies: the stdlib (asyncio, hashlib, struct, json) covers
+# RTSP, RTP/RTCP, Digest auth and the sink protocol; no well-known library
+# offers the exact per-frame loss accounting this contract needs.
+# (pytest is installed by the harness; nothing here pins the network.)
