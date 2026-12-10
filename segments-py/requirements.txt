@@ -1,0 +1,2 @@
+# no third-party dependencies: the standard library covers sockets, JSON and
+# the fragmented-MP4 box writing this service needs (see NOTES.md).
