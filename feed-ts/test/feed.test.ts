@@ -518,32 +518,43 @@ test('memory stays small on a long feed; kill -9 restart over it is fast', { tim
     assert.equal((await jget(base, '/since?n=0')).json.last, last + 1);
     assert.ok(childRssKB(child.pid) * 1024 < 170 * 1024 * 1024, 'child RSS after restart');
 
-    // Control experiment: a fresh child with a heap cap via NODE_OPTIONS.
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill('SIGKILL');
-      await once(child, 'exit').catch(() => undefined);
-    }
-    const r3 = await runChild(app, dir, { NODE_OPTIONS: '--max-old-space-size=96' });
-    child = r3.child;
-    base = r3.base;
-    console.log(`control child boot: ${r3.out().replace(/\n/g, ' | ')}`);
-    const rssBefore = childRssKB(child.pid);
-    let done3 = 0;
-    const N3 = 40000;
-    const w3 = Array.from({ length: 48 }, async () => {
-      while (done3 < N3) {
-        const i = done3++;
-        const r = await jpost(base, '/put', { id: `c-${i}`, data: payload, key: `ck-${i}` });
-        if (r.status !== 200) throw new Error(`cput ${i} failed: ${r.status}`);
-      }
+    // ---- memory floor probes (diagnostic) ----
+    const probe2 = net.createServer();
+    probe2.listen(0, '127.0.0.1');
+    await once(probe2, 'listening');
+    const p2 = (probe2.address() as any).port as number;
+    probe2.close();
+    await once(probe2, 'close');
+    const cFloor = spawn('bash', ['-c', `exec node -e "setInterval(function(){},9e9)"`], {
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
-    const t3 = Date.now();
-    await Promise.all(w3);
-    console.log(
-      `control (env heap cap): ${N3} puts in ${Date.now() - t3}ms; child RSS ${rssBefore} KB -> ${Math.round(
-        childRssKB(child.pid) / 1024
-      )} MB`
-    );
+    const cHttp = spawn('bash', [
+      '-c',
+      `exec node -e "require('node:http').createServer(function(q,s){q.resume();s.writeHead(200,{'content-type':'application/json'});s.end(JSON.stringify({n:1}))}).listen(${p2},'127.0.0.1',function(){console.log('listening on 127.0.0.1:${p2}')})"`,
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    try {
+      await sleep(2000);
+      console.log(`floor bare-node RSS ${Math.round(childRssKB(cFloor.pid) / 1024)} MB`);
+      console.log(`floor bare-http RSS ${Math.round(childRssKB(cHttp.pid) / 1024)} MB`);
+      let done4 = 0;
+      const N4 = 40000;
+      await Promise.all(
+        Array.from({ length: 48 }, async () => {
+          while (done4 < N4) {
+            done4++;
+            await fetch(`http://127.0.0.1:${p2}/put`, {
+              method: 'POST',
+              body: '{"x":1}',
+              signal: AbortSignal.timeout(15000),
+            }).then((r) => r.body?.cancel());
+          }
+        })
+      );
+      console.log(`bare-http after ${N4} puts RSS ${Math.round(childRssKB(cHttp.pid) / 1024)} MB`);
+    } finally {
+      cFloor.kill('SIGKILL');
+      cHttp.kill('SIGKILL');
+    }
   } finally {
     if (child && child.exitCode === null && child.signalCode === null) {
       child.kill('SIGKILL');
