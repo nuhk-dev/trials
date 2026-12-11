@@ -27,7 +27,7 @@ const SEG_RE = /^(\d{13})-(\d{1,5})\.mp4$/;
 const CLOCK_RE = /^-?\d+$/;
 const BODY_LIMIT = 1_000_000;
 const CAP_MS = 600_000; // rule 4: never trust time past newest end + 10 min
-const STATUS_TTL = 2500; // /status data is kept at most this old (rule: <= 3 s)
+const STATUS_TTL = 1500; // /status data is kept at most this old (rule: <= 3 s)
 const TICK_MS = 150; // "short is put right" starts within half a second
 const STAT_WORKERS = 64; // concurrent lstat calls during a scan
 
@@ -226,8 +226,11 @@ type SegStore = {
   camIdx: Map<string, number>;
 };
 
+// Start at 64k slots (~1.8 MB of external memory, freed with the store):
+// large typed-array buffers live outside the JS heap, so 60k segments never
+// become old-space objects (rule 8). Growth still doubles if ever exceeded.
 function newStore(): SegStore {
-  const cap = 4096;
+  const cap = 65536;
   return {
     n: 0,
     cam: new Int32Array(cap),
@@ -286,9 +289,13 @@ export async function scanSegments(): Promise<SegStore> {
   for (const c of cams) {
     if (!c.isDirectory() || !CAM_RE.test(c.name)) continue; // skips symlinked cameras
     const dir = path.join(VIDEO_DIR, c.name);
-    let names: string[];
+    // Stream the listing with opendir instead of collecting 10k names into
+    // an array: a name string dies within its own lstat await, so nothing
+    // from a 60k-file scan survives long enough to be promoted to the old
+    // space (rule 8). next() is taken under a mutex, one worker at a time.
+    let it: fs.Dir;
     try {
-      names = await fs.promises.readdir(dir); // plain strings, not Dirent objects
+      it = await fs.promises.opendir(dir);
     } catch {
       continue;
     }
@@ -299,14 +306,27 @@ export async function scanSegments(): Promise<SegStore> {
       st.cams.push(c.name);
     }
     const camI = ci;
+    let lock: Promise<void> = Promise.resolve();
+    const take = async (): Promise<string | null> => {
+      const prev = lock;
+      let release!: () => void;
+      lock = new Promise<void>((r) => (release = r));
+      await prev;
+      try {
+        const e = await it.next();
+        return e.done ? null : e.value.name;
+      } catch {
+        return null;
+      } finally {
+        release();
+      }
+    };
     // bounded pool of concurrent lstat calls; every temporary (name string,
     // Stats, promise) dies while still young, so scans do not feed the old space
-    let k = 0;
     const worker = async (): Promise<void> => {
       for (;;) {
-        const j = k++;
-        if (j >= names.length) return;
-        const name = names[j];
+        const name = await take();
+        if (name === null) return;
         const ps = parseSegmentName(name);
         if (!ps) continue;
         let stat: fs.Stats;
@@ -322,6 +342,11 @@ export async function scanSegments(): Promise<SegStore> {
     const ws: Promise<void>[] = [];
     for (let w = 0; w < STAT_WORKERS; w++) ws.push(worker());
     await Promise.all(ws);
+    try {
+      await it.close();
+    } catch {
+      /* already closed or broken: nothing to do */
+    }
   }
   return st;
 }
@@ -517,7 +542,6 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     } catch {
       return send(res, 507, {}); // rule 7: not stored, nothing changed
     }
-    void tick(); // a new reserve may already be short: react at once
     return send(res, 200, {});
   }
 
@@ -619,7 +643,8 @@ function main(): void {
   server.listen(PORT, "127.0.0.1", () => {
     const addr = server.address() as AddressInfo;
     console.log(JSON.stringify({ listening: addr.port }));
-    void tick(); // do not wait for the first tick after the state load
+    // no tick() here: the first scan must stay lazy so a /status right
+    // after start never sees a scan cached before the video appeared
   });
   setInterval(() => {
     void tick();
