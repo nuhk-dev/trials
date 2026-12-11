@@ -44,7 +44,8 @@ type jwksCache struct {
 	keys        map[string]*keySlot
 	lastGood    time.Time // wall time of last successful fetch
 	gen         uint64    // bumped when any fetch attempt completes
-	lastAttempt time.Time // wall time of last fetch start
+	lastUnknown time.Time // start of the last fetch triggered by an unknown kid
+	wantUnknown bool      // an unknown kid is waiting for a fetch
 	nextAt      time.Time // when the fetch loop should fetch again
 	wake        chan struct{}
 	stop        chan struct{}
@@ -66,7 +67,11 @@ func newCache(url string) *jwksCache {
 
 func (c *jwksCache) close() { close(c.stop) }
 
-// run is the single fetch loop: one fetch at a time, at least a second apart.
+// run is the single fetch loop: one fetch at a time. Scheduled refreshes run on
+// their own 5s/1s-retry clock; only unknown-kid fetches share the one-per-second
+// budget, so a scheduled fetch that just revealed a removed key never makes the
+// follow-up fetch wait an extra second (a key no longer in the set must be
+// refused within 6s, and refreshes are at most 5s apart).
 func (c *jwksCache) run() {
 	for {
 		c.mu.Lock()
@@ -82,19 +87,11 @@ func (c *jwksCache) run() {
 			}
 			continue
 		}
-		if !c.lastAttempt.IsZero() && now.Sub(c.lastAttempt) < minFetchSpacing {
-			d := minFetchSpacing - now.Sub(c.lastAttempt)
-			c.mu.Unlock()
-			select {
-			case <-time.After(d):
-			case <-c.wake:
-			case <-c.stop:
-				return
-			}
-			continue
-		}
 		start := now
-		c.lastAttempt = start
+		if c.wantUnknown {
+			c.lastUnknown = start
+			c.wantUnknown = false
+		}
 		c.mu.Unlock()
 
 		ok := c.fetchOnce()
@@ -166,12 +163,13 @@ func (c *jwksCache) requestFetch() uint64 {
 	defer c.mu.Unlock()
 	gen := c.gen
 	now := time.Now()
-	if c.lastAttempt.IsZero() || now.Sub(c.lastAttempt) >= minFetchSpacing {
+	c.wantUnknown = true
+	if c.lastUnknown.IsZero() || now.Sub(c.lastUnknown) >= minFetchSpacing {
 		if c.nextAt.After(now) {
 			c.nextAt = now
 		}
 	} else {
-		earliest := c.lastAttempt.Add(minFetchSpacing)
+		earliest := c.lastUnknown.Add(minFetchSpacing)
 		if earliest.Before(c.nextAt) {
 			c.nextAt = earliest
 		}

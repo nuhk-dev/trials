@@ -151,11 +151,10 @@ func (s *server) evaluate(token, action, camera string, now float64) (int, strin
 	if has(header, "crit") {
 		return 401, ""
 	}
-	for _, k := range []string{"jku", "jwk", "x5u", "x5c"} {
-		if has(header, k) {
-			return 401, ""
-		}
-	}
+	// jku, jwk, x5u and x5c are never *used*: no URL here is ever fetched and
+	// no embedded key material is ever trusted, but their mere presence is not
+	// a reason to refuse a token that verifies under the key set. An attacker
+	// signing with their own key fails verification against the real kid.
 
 	slot, status := s.resolveKey(kid)
 	if status != 0 {

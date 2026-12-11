@@ -9,5 +9,6 @@
 - Removals land on the next 5s fetch, inside the 6s limit; a key set that fails to fetch keeps the last good one.
 - Two usable keys with one kid poison that kid; broken or policy-invalid keys are skipped without harming siblings.
 - Time rules use the clock file per check: 30s skew on exp/nbf/iat, lifetime cap exp <= iat+3600, claims must be finite non-negative JSON numbers.
-- Headers demand alg RS256/ES256/EdDSA, typ at+jwt (any case), non-empty kid; crit/jku/jwk/x5u/x5c refuse.
+- Headers demand alg RS256/ES256/EdDSA, typ at+jwt (any case), non-empty kid; crit refuses.
+- jku/jwk/x5u/x5c are present but never used: no token URL is ever fetched and no embedded key is trusted, so they neither help an attacker nor refuse a valid token.
 - State is one mutex-guarded map plus fetch bookkeeping; nothing is written to disk; reads are lock-held for nanoseconds, so 300 checks/s from 16 clients is trivial.

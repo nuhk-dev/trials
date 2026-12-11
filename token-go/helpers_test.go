@@ -172,6 +172,7 @@ type keyServer struct {
 	body  []byte
 	code  int
 	delay time.Duration
+	paths []string // every requested path, in order, for foreignPaths
 	hits  atomic.Int64
 }
 
@@ -179,6 +180,7 @@ func (ks *keyServer) handler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ks.hits.Add(1)
 		ks.mu.Lock()
+		ks.paths = append(ks.paths, r.URL.Path)
 		d, code, body := ks.delay, ks.code, ks.body
 		ks.mu.Unlock()
 		if d > 0 {
@@ -217,11 +219,25 @@ func (ks *keyServer) setDelay(d time.Duration) {
 	ks.delay = d
 }
 
+// foreignPaths lists requests for any path other than the key set path.
+func (ks *keyServer) foreignPaths() []string {
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	var out []string
+	for _, p := range ks.paths {
+		if p != "/" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // ---- environment ----
 
 type testEnv struct {
 	h     *server
 	ks    *keyServer
+	ksURL string
 	clock string
 	cache *jwksCache
 }
@@ -233,7 +249,7 @@ func setup(t *testing.T) *testEnv {
 	ksSrv := httptest.NewServer(ks.handler())
 	t.Cleanup(ksSrv.Close)
 	clock := filepath.Join(t.TempDir(), "clock")
-	e := &testEnv{ks: ks, clock: clock}
+	e := &testEnv{ks: ks, ksURL: ksSrv.URL, clock: clock}
 	e.setClock(time.Now().Unix())
 	cache := newCache(ksSrv.URL)
 	go cache.run()

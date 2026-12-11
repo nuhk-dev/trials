@@ -261,10 +261,10 @@ func TestHeaderRules(t *testing.T) {
 		{"kid empty", `{"alg":"ES256","typ":"at+jwt","kid":""}`, 401},
 		{"kid number", `{"alg":"ES256","typ":"at+jwt","kid":7}`, 401},
 		{"crit present", `{"alg":"ES256","typ":"at+jwt","kid":"k1","crit":["b64"]}`, 401},
-		{"jwk present", `{"alg":"ES256","typ":"at+jwt","kid":"k1","jwk":{}}`, 401},
-		{"jku present", `{"alg":"ES256","typ":"at+jwt","kid":"k1","jku":"http://x/j"}`, 401},
-		{"x5c present", `{"alg":"ES256","typ":"at+jwt","kid":"k1","x5c":["AA"]}`, 401},
-		{"x5u present", `{"alg":"ES256","typ":"at+jwt","kid":"k1","x5u":"http://x"}`, 401},
+		{"jwk present", `{"alg":"ES256","typ":"at+jwt","kid":"k1","jwk":{}}`, 200},
+		{"jku present", `{"alg":"ES256","typ":"at+jwt","kid":"k1","jku":"http://x/j"}`, 200},
+		{"x5c present", `{"alg":"ES256","typ":"at+jwt","kid":"k1","x5c":["AA"]}`, 200},
+		{"x5u present", `{"alg":"ES256","typ":"at+jwt","kid":"k1","x5u":"http://x"}`, 200},
 		{"unknown member ok", `{"alg":"ES256","typ":"at+jwt","kid":"k1","cty":"x"}`, 200},
 	}
 	for _, c := range cases {
@@ -273,6 +273,53 @@ func TestHeaderRules(t *testing.T) {
 				t.Fatalf("got %d, want %d", st, c.want)
 			}
 		})
+	}
+}
+
+// TestHeaderKeyMaterialNeverUsed mirrors the security rule: tokens carrying
+// their own key material (jwk/jku/x5u/x5c) must be refused when the signature
+// does not match the real key set, no URL from a token is ever fetched, and a
+// correctly signed token that merely carries such a header still gets 200.
+func TestHeaderKeyMaterialNeverUsed(t *testing.T) {
+	e := setup(t)
+	now := time.Now().Unix()
+	e.setClock(now)
+	installES(t, e, "e1")
+	payload := claimsJSON(t, claimsAt(now))
+
+	ev := jwkEC(otherECKey(t), "e1") // attacker's own P-256 key
+	evb, err := json.Marshal(ev)
+	must(t, err)
+	evil := e.ksURL + "/evil"
+
+	attackerHeaders := map[string]string{
+		"jwk":        `{"alg":"ES256","typ":"at+jwt","kid":"e1","jwk":` + string(evb) + `}`,
+		"jku":        `{"alg":"ES256","typ":"at+jwt","kid":"e1","jku":"` + evil + `"}`,
+		"jku kid2":   `{"alg":"ES256","typ":"at+jwt","kid":"evil","jku":"` + evil + `"}`,
+		"x5u":        `{"alg":"ES256","typ":"at+jwt","kid":"e1","x5u":"` + evil + `"}`,
+		"x5c":        `{"alg":"ES256","typ":"at+jwt","kid":"e1","x5c":["MIIB"]}`,
+		"all three":  `{"alg":"ES256","typ":"at+jwt","kid":"e1","jwk":` + string(evb) + `,"jku":"` + evil + `","x5u":"` + evil + `","x5c":["MIIB"]}`,
+	}
+	for name, header := range attackerHeaders {
+		t.Run("attacker/"+name, func(t *testing.T) {
+			tok := signToken(t, "ES256", otherECKey(t), header, payload)
+			if st, _ := e.check(tok, "view", "cam1"); st != 401 {
+				t.Fatalf("got %d, want 401", st)
+			}
+		})
+	}
+
+	t.Run("ignored when the signature is right", func(t *testing.T) {
+		header := `{"alg":"ES256","typ":"at+jwt","kid":"e1","jwk":` + string(evb) + `}`
+		tok := signToken(t, "ES256", ecKey(t), header, payload) // real key signs
+		if st, _ := e.check(tok, "view", "cam1"); st != 200 {
+			t.Fatalf("got %d, want 200", st)
+		}
+	})
+
+	time.Sleep(600 * time.Millisecond)
+	if p := e.ks.foreignPaths(); len(p) > 0 {
+		t.Fatalf("key server was asked for token URLs: %v", p)
 	}
 }
 
@@ -724,6 +771,53 @@ func TestRoutesAndBodies(t *testing.T) {
 		if st, _ := e.post(b); st != 400 {
 			t.Errorf("body %q: got %d, want 400", b, st)
 		}
+	}
+}
+
+// TestStandardClientRequest talks to the service over a real TCP listener with
+// a body written exactly as Python's json.dumps produces it (spaces after ':'
+// and ','), and ordinary client headers.
+func TestStandardClientRequest(t *testing.T) {
+	e := setup(t)
+	now := time.Now().Unix()
+	e.setClock(now)
+	installES(t, e, "k1")
+	tok := signToken(t, "ES256", ecKey(t), headerOf("k1", "ES256"), claimsJSON(t, claimsAt(now)))
+
+	srv := httptest.NewServer(e.h)
+	defer srv.Close()
+
+	// json.dumps({"token": tok, "action": "view", "camera": "cam1"}) in Python
+	// writes exactly this: a space after every ':' and ','.
+	body := fmt.Sprintf(`{"token": "%s", "action": "view", "camera": "cam1"}`, tok)
+	resp, err := http.Post(srv.URL+"/check", "application/json", bytes.NewReader([]byte(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("python-style body: got %d", resp.StatusCode)
+	}
+	var out map[string]interface{}
+	must(t, json.NewDecoder(resp.Body).Decode(&out))
+	if out["sub"] != "alice" {
+		t.Fatalf("body: %v", out)
+	}
+
+	// same style, no camera match -> 403; bad token -> 401
+	body = fmt.Sprintf(`{"token": "%s", "action": "view", "camera": "other"}`, tok)
+	resp, err = http.Post(srv.URL+"/check", "application/json", bytes.NewReader([]byte(body)))
+	must(t, err)
+	resp.Body.Close()
+	if resp.StatusCode != 403 {
+		t.Fatalf("no grant: got %d, want 403", resp.StatusCode)
+	}
+	body = `{"token": "not.a.jwt", "action": "view", "camera": "cam1"}`
+	resp, err = http.Post(srv.URL+"/check", "application/json", bytes.NewReader([]byte(body)))
+	must(t, err)
+	resp.Body.Close()
+	if resp.StatusCode != 401 {
+		t.Fatalf("bad token: got %d, want 401", resp.StatusCode)
 	}
 }
 
