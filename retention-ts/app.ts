@@ -9,12 +9,6 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import v8 from "node:v8";
-
-// Backstop for rule 8: the live segment set lives in typed arrays (external
-// memory) and scans allocate only young garbage, so old space stays flat;
-// this ceiling keeps any surprise from turning into an RSS blow-up.
-v8.setFlagsFromString("--max-old-space-size=96");
 
 const PORT = Number(process.env.PORT ?? 8080);
 const VIDEO_DIR = process.env.VIDEO_DIR ?? ".";
@@ -222,24 +216,71 @@ type SegStore = {
   start: Float64Array;
   end: Float64Array;
   size: Float64Array;
-  cams: string[];
-  camIdx: Map<string, number>;
+  keys: Float64Array; // (cam, start, end) triples, sorted; empty until built
 };
 
-// Start at 64k slots (~1.8 MB of external memory, freed with the store):
-// large typed-array buffers live outside the JS heap, so 60k segments never
-// become old-space objects (rule 8). Growth still doubles if ever exceeded.
+// Camera ids are global, so (cam, start, end) identifies a segment across
+// two scans without ever storing the file name.
+const gcamIdx = new Map<string, number>();
+const gcamNames: string[] = [];
+function gcamId(name: string): number {
+  let id = gcamIdx.get(name);
+  if (id === undefined) {
+    id = gcamNames.length;
+    gcamIdx.set(name, id);
+    gcamNames.push(name);
+  }
+  return id;
+}
+
+// Adaptive start capacity: steady directories never grow their arrays, and
+// small ones do not allocate megabytes. Large typed-array buffers live in
+// external memory, so 60k segments never become old-space objects (rule 8).
+let lastScanN = 0;
 function newStore(): SegStore {
-  const cap = 65536;
+  const cap = Math.min(65536, Math.max(4096, lastScanN + (lastScanN >> 2) + 64));
   return {
     n: 0,
     cam: new Int32Array(cap),
     start: new Float64Array(cap),
     end: new Float64Array(cap),
     size: new Float64Array(cap),
-    cams: [],
-    camIdx: new Map(),
+    keys: EMPTY_KEYS,
   };
+}
+
+const EMPTY_KEYS = new Float64Array(0);
+
+// Build the sorted (cam, start, end) keys of a finished scan.
+function buildKeys(st: SegStore): void {
+  const n = st.n;
+  const idx = new Int32Array(n);
+  for (let i = 0; i < n; i++) idx[i] = i;
+  idx.sort((a, b) => st.cam[a] - st.cam[b] || st.start[a] - st.start[b] || st.end[a] - st.end[b]);
+  const keys = new Float64Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    const j = idx[i];
+    keys[i * 3] = st.cam[j];
+    keys[i * 3 + 1] = st.start[j];
+    keys[i * 3 + 2] = st.end[j];
+  }
+  st.keys = keys;
+}
+
+function inKeys(keys: Float64Array, cam: number, start: number, end: number): boolean {
+  let lo = 0;
+  let hi = keys.length / 3 - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const b = mid * 3;
+    const c = keys[b] - cam;
+    const s = keys[b + 1] - start;
+    const e = keys[b + 2] - end;
+    if (c === 0 && s === 0 && e === 0) return true;
+    if (c > 0 || (c === 0 && (s > 0 || (s === 0 && e > 0)))) hi = mid - 1;
+    else lo = mid + 1;
+  }
+  return false;
 }
 
 function pushSeg(st: SegStore, camIdx: number, start: number, end: number, size: number): void {
@@ -275,7 +316,7 @@ function segFileName(st: SegStore, i: number): string {
 }
 
 function segPathOf(st: SegStore, i: number): string {
-  return path.join(VIDEO_DIR, st.cams[st.cam[i]], segFileName(st, i));
+  return path.join(VIDEO_DIR, gcamNames[st.cam[i]], segFileName(st, i));
 }
 
 export async function scanSegments(): Promise<SegStore> {
@@ -293,19 +334,14 @@ export async function scanSegments(): Promise<SegStore> {
     // an array: a name string dies within its own lstat await, so nothing
     // from a 60k-file scan survives long enough to be promoted to the old
     // space (rule 8). next() is taken under a mutex, one worker at a time.
-    let it: fs.Dir;
+    let dh: fs.Dir;
     try {
-      it = await fs.promises.opendir(dir);
+      dh = await fs.promises.opendir(dir);
     } catch {
       continue;
     }
-    let ci = st.camIdx.get(c.name);
-    if (ci === undefined) {
-      ci = st.cams.length;
-      st.camIdx.set(c.name, ci);
-      st.cams.push(c.name);
-    }
-    const camI = ci;
+    const it: AsyncIterator<fs.Dirent> = dh[Symbol.asyncIterator]();
+    const camI = gcamId(c.name);
     let lock: Promise<void> = Promise.resolve();
     const take = async (): Promise<string | null> => {
       const prev = lock;
@@ -343,25 +379,32 @@ export async function scanSegments(): Promise<SegStore> {
     for (let w = 0; w < STAT_WORKERS; w++) ws.push(worker());
     await Promise.all(ws);
     try {
-      await it.close();
+      await dh.close();
     } catch {
       /* already closed or broken: nothing to do */
     }
   }
+  buildKeys(st);
+  lastScanN = st.n;
   return st;
 }
 
 let cache: { segs: SegStore; at: number } | null = null;
+// keys of the scan just before the current one; a segment that is not in it
+// was seen for the first time this scan and is never age-deleted yet
+let prevKeys: Float64Array = EMPTY_KEYS;
 async function getSegs(maxAgeMs: number): Promise<SegStore> {
   if (!cache || Date.now() - cache.at > maxAgeMs) {
-    cache = { segs: await scanSegments(), at: Date.now() };
+    const segs = await scanSegments();
+    if (cache) prevKeys = cache.segs.keys;
+    cache = { segs, at: Date.now() };
   }
   return cache.segs;
 }
 
 function isHeld(st: SegStore, i: number): boolean {
   if (data.holds.length === 0) return false;
-  const cam = st.cams[st.cam[i]];
+  const cam = gcamNames[st.cam[i]];
   const s = st.start[i];
   const e = st.end[i];
   for (const h of data.holds) {
@@ -398,27 +441,32 @@ function deleteSeg(st: SegStore, i: number): boolean {
 const yieldNow = (): Promise<void> => new Promise((r) => setImmediate(r));
 
 // Rule 3: age. clock === null (unreadable) means: delete nothing for age.
+// A segment is only age-deleted once a scan before the current one saw it
+// too: a hold answered milliseconds after the file appeared is recorded well
+// before the second scan, so rule 1 cannot be raced by a fast age pass.
 async function agePass(clock: number): Promise<void> {
   const p = data.policy;
   if (!p) return;
   const st = await getSegs(STATUS_TTL);
   if (st.n === 0) return;
   const t = effectiveTime(clock, st);
-  const maxMs = st.cams.map((c) => camRange(p, c).max * 1000);
+  const maxMs = gcamNames.map((c) => camRange(p, c).max * 1000);
+  const prev = prevKeys;
   let tried = 0;
   for (let i = 0; i < st.n; i++) {
     if (t - st.end[i] <= maxMs[st.cam[i]]) continue;
+    if (!inKeys(prev, st.cam[i], st.start[i], st.end[i])) continue; // new since last scan
     if (isHeld(st, i)) continue;
     if ((++tried & 63) === 0) await yieldNow(); // stay responsive to requests
     deleteSeg(st, i);
   }
 }
 
-// Rule 2: space. Decide from one scan and delete in one bulk pass, so the
-// reserve is met within tens of ms of being noticed. statfs free can lag
-// unlinks by tens of ms; the estimate statfs + (freed - statfs gain) stops
-// the pass exactly at the reserve whether the counter lags or not, and the
-// fresh statfs at each checkpoint is the authority for when to stop.
+// Rule 2: space. Decide from one scan and delete in one bulk pass, oldest
+// first, min-eligible group first. The stop condition uses only the bytes
+// freed since this round's baseline statfs, so it is exact whether the free
+// counter lags the unlinks (common on ext4/XFS) or not: freed enough means
+// actual free is at the reserve.
 async function spacePass(clock: number | null): Promise<void> {
   const p = data.policy;
   if (!p) return;
@@ -426,24 +474,21 @@ async function spacePass(clock: number | null): Promise<void> {
   for (;;) {
     const base = freeBytes();
     if (base >= p.reserve) return;
+    const need = p.reserve - base;
     cache = null; // fresh list: old entries of deleted files would stop progress
     const st = await getSegs(0);
     const t = clock === null ? null : effectiveTime(clock, st);
-    const minMs = st.cams.map((c) => camRange(p, c).min * 1000);
+    const minMs = gcamNames.map((c) => camRange(p, c).min * 1000);
     const pastMin = (i: number): boolean => t !== null && t - st.end[i] > minMs[st.cam[i]];
     const pool: number[] = [];
     for (let i = 0; i < st.n; i++) if (!isHeld(st, i)) pool.push(i);
     // rule 4, clock unreadable: every segment counts as inside its min
     pool.sort((a, b) => st.start[a] - st.start[b] || st.end[a] - st.end[b]);
-    const order = pool.concat();
     // first the min-eligible group (oldest first), then the rest (oldest first)
+    const order: number[] = [];
     const rest: number[] = [];
-    let head = 0;
-    for (const i of pool) {
-      if (pastMin(i)) order[head++] = i;
-      else rest.push(i);
-    }
-    for (let j = 0; j < rest.length; j++) order[head++] = rest[j];
+    for (const i of pool) (pastMin(i) ? order : rest).push(i);
+    for (const i of rest) order.push(i);
 
     let freed = 0;
     let deleted = 0;
@@ -452,16 +497,10 @@ async function spacePass(clock: number | null): Promise<void> {
       if (!deleteSeg(st, i)) continue;
       deleted++;
       freed += st.size[i];
-      if ((deleted & 31) === 0) {
-        await yieldNow();
-        const now = freeBytes();
-        if (now >= p.reserve) return; // authoritative
-        if (now + Math.max(0, freed - (now - base)) >= p.reserve) return; // lag-corrected
-      }
+      if (base + freed >= p.reserve) return; // enough freed: stop at the reserve
+      if ((deleted & 31) === 0) await yieldNow(); // stay responsive to requests
     }
-    const fin = freeBytes();
-    if (fin >= p.reserve) return;
-    if (fin + Math.max(0, freed - (fin - base)) >= p.reserve) return;
+    if (freeBytes() >= p.reserve) return; // freed elsewhere (other processes)
     if (deleted === 0) {
       // nothing deletable was found; give up so held-only disks do not spin
       // (next tick retries, and new video will be seen then)
