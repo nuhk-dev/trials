@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { startServer, httpReq, rawRequest, clientFrame, delay, Ws } from './lib.ts';
+
+process.env.FANOUT_DEBUG = '1'; // TEMP DEBUG
 import type { Server } from './lib.ts';
 
 async function expectCode(s: Server, make: (w: Ws) => void, code: number, label: string): Promise<void> {
@@ -70,9 +72,9 @@ test('protocol: ping echo, close echo, fragmentation with control frames', async
     w.sendFrame(0x09, 'hi');
     await expectPong(w, 'hi');
 
-    // fragmented message accepted
-    w.sendFrame(0x01, Buffer.from('{"sub":"fr"'), { fin: false });
-    w.sendFrame(0x00, Buffer.from('ag"}'));
+    // fragmented message accepted (the two pieces join to one JSON object)
+    w.sendFrame(0x01, Buffer.from('{"sub":"fra'), { fin: false });
+    w.sendFrame(0x00, Buffer.from('g"}'));
     let ack: unknown;
     try {
       ack = await w.nextJson(3000);

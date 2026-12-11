@@ -1,0 +1,13 @@
+== dependencies: npm install --ignore-scripts --no-audit --no-fund
+
+added 3 packages in 1s
+== your tests: npm run build && npm test
+
+> fanout-ts@1.0.0 build
+> tsc --noEmit
+
+app.ts(492,71): error TS2339: Property '_getActiveHandles' does not exist on type 'Process'.
+== the build the scorer uses: true
+== start check: run it as the scorer does, with PORT and DATA_DIR set; it must listen within 10 s
+starts: listening on 127.0.0.1:21784
+== exit 1

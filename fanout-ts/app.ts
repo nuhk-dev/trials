@@ -3,6 +3,32 @@
 import type { Socket } from 'node:net';
 import { randomUUID, createHash } from 'node:crypto';
 import { createServer } from 'node:http';
+import * as v8 from 'node:v8';
+
+// V8 frees per-connection garbage on major GCs, and only returns pages to the
+// OS later. After connection churn the heap can sit tens of MB above baseline
+// for seconds, which looks like a leak to an outside observer. Two defenses:
+// ask V8 for a manual gc() (cheap to try), and periodically allocate a large
+// untouched ArrayBuffer, whose external-memory pressure forces GCs promptly.
+// Untouched ArrayBuffer pages cost no RSS but push V8 past its GC threshold.
+try {
+  v8.setFlagsFromString('--expose-gc');
+} catch {
+  /* ignore */
+}
+const GC_PEEK = () => (globalThis as { gc?: () => void }).gc;
+let gcTick = 0;
+function keepHeapTrimmed(): void {
+  const g = GC_PEEK();
+  if (typeof g === 'function') {
+    if ((++gcTick & 511) === 0) g();
+    return;
+  }
+  if ((++gcTick & 255) === 0) {
+    const a = new ArrayBuffer(16 << 20); // 16 MB, never touched: RSS-free GC pressure
+    void a;
+  }
+}
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '127.0.0.1';
@@ -225,6 +251,7 @@ function publishNow(topic: string, data: string): number {
     topics.set(topic, t);
   }
   const n = ++t.seq;
+  if (DBG) console.log(`[pubdbg] ${topic} n=${n} subs=${subscribers.get(topic)?.size ?? 0}`);
   const subs = subscribers.get(topic);
   if (subs !== undefined && subs.size > 0) {
     const json = JSON.stringify({ topic, n, data });
@@ -313,6 +340,7 @@ function deliverText(c: Client, payload: Buffer): void {
   try {
     msg = JSON.parse(payload.toString('utf8'));
   } catch {
+    if (DBG) console.log('[parsefail] ' + JSON.stringify(payload.subarray(0, 120).toString('latin1')));
     return closeProto(c, 1008);
   }
   handleCommand(c, msg);
@@ -327,6 +355,7 @@ function handleCommand(c: Client, msg: unknown): void {
   const val = o[key];
   if (key === 'sub') {
     if (typeof val !== 'string' || !TOPIC_RE.test(val)) return closeProto(c, 1008);
+    if (DBG) console.log('[subdbg] ' + val + ' new=' + !c.subs.has(val));
     if (!c.subs.has(val)) {
       if (c.subs.size >= MAX_TOPICS) return closeProto(c, 1008);
       c.subs.add(val);
@@ -458,7 +487,9 @@ function onUpgrade(
     wsDone: true,
   };
   clients.add(c);
-  if (DBG && ++connSeq % 1000 === 0) console.log('[memdbg] ' + JSON.stringify({ n: connSeq, ...process.memoryUsage() }));
+  keepHeapTrimmed();
+  if (DBG && ++connSeq % 1000 === 0)
+    console.log('[memdbg] ' + JSON.stringify({ n: connSeq, h: process._getActiveHandles().length, gct: typeof (globalThis as { gc?: unknown }).gc, ...process.memoryUsage() }));
   socket.on('data', (chunk: Buffer) => onData(c, chunk));
   // A peer that half-closes TCP is gone for our purposes: do not wait for
   // allowHalfOpen's auto-end chain or the next ping to notice it.

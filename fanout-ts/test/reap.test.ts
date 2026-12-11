@@ -118,11 +118,18 @@ test('dead_clients_leave_no_memory', { timeout: 240000 }, async () => {
     await batch(6000);
     await delay(300);
     const rss2 = rssBytes(pid);
+    await delay(3000); // let V8's memory reducer / idle major GC give pages back
+    const rss3 = rssBytes(pid);
     const grewMb = (rss2 - rss1) / (1024 * 1024);
     console.log(
       `[mem] rss after 6000=${(rss1 / 1048576).toFixed(1)}MB after 12000=${(rss2 / 1048576).toFixed(1)}MB grew=${grewMb.toFixed(1)}MB`
     );
-    assert.ok(grewMb < 25, `memory grew ${grewMb.toFixed(1)} MB over 6000 clients (hidden test allows < 40 MB over 15000)`);
+    for (const line of s.log.split('\n')) if (line.includes('memdbg')) console.log(line.trim());
+    const memdbg = (s.log.match(/\[memdbg\].*$/gm) || []).slice(-14).join('\n  ');
+    assert.ok(
+      grewMb < 25,
+      `memory grew ${grewMb.toFixed(1)} MB over 6000 clients; idle-after-3s grew ${((rss3 - rss1) / 1048576).toFixed(1)} MB (hidden test allows < 40 MB over 15000)\n  ${memdbg}`
+    );
   } finally {
     s.kill();
   }
@@ -198,6 +205,7 @@ function pyDumps(o: Record<string, unknown>): string {
 }
 
 test('text_arrives_unchanged', { timeout: 60000 }, async () => {
+  process.env.FANOUT_DEBUG = '1';
   const s = await startServer();
   try {
     const w = await Ws.connect(s.port);
@@ -224,17 +232,18 @@ test('text_arrives_unchanged', { timeout: 60000 }, async () => {
       'e'.repeat(16384),
       '👻'.repeat(8000), // 8000 chars, 32000 UTF-8 bytes: the limit is in chars
     ];
+    let expectedN = 0;
     for (let i = 0; i < datas.length; i++) {
       const data = datas[i];
       for (const body of [pyDumps({ topic: 'texts', data }), JSON.stringify({ topic: 'texts', data })]) {
         const r = await httpReq(s.port, 'POST', '/publish', body);
         assert.equal(r.status, 200, `refused body len=${body.length} head=${body.slice(0, 40)} -> ${r.text}`);
         const payload = await nextText();
-        const n = i + 1;
+        const n = ++expectedN;
         const want = Buffer.from(JSON.stringify({ topic: 'texts', n, data }), 'utf8');
         assert.ok(
           want.equals(payload),
-          `delivery mismatch at n=${n}: got ${payload.length} bytes head=${JSON.stringify(payload.subarray(0, 60).toString('utf8'))} want head=${JSON.stringify(want.subarray(0, 60).toString('utf8'))}`
+          `delivery mismatch at n=${n}: got ${payload.length} bytes head=${JSON.stringify(payload.subarray(0, 60).toString('utf8'))} want head=${JSON.stringify(want.subarray(0, 60).toString('utf8'))} | log: ${s.log.slice(-1500)}`
         );
       }
     }

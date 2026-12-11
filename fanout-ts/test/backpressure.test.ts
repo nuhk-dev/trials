@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { startServer, httpReq, slowConnect, silentConnect, Ws } from './lib.ts';
 
+process.env.FANOUT_DEBUG = '1'; // TEMP DEBUG
+
 test('slow client: closed within 2 s, code 1013 or broken, counted in dropped', async () => {
   const s = await startServer();
   try {
@@ -13,7 +15,9 @@ test('slow client: closed within 2 s, code 1013 or broken, counted in dropped', 
     const big = 'x'.repeat(16384);
     let dropped = 0;
     let exceededAt = 0;
-    for (let i = 1; i <= 1000; i++) {
+    // Publish well past the 1 MiB queue limit even if the kernel's TCP buffers
+    // on this machine are large: 4000 x 16 KB = 64 MB of offered load.
+    for (let i = 1; i <= 4000; i++) {
       const r = await httpReq(s.port, 'POST', '/publish', { topic: 'heavy', data: big });
       assert.equal(r.status, 200, 'publish failed: ' + r.status);
       const st = (await httpReq(s.port, 'GET', '/stats')).json;
