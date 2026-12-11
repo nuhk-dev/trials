@@ -12,16 +12,25 @@ test("age: old segment deleted, held one kept, status counts", async () => {
   try {
     const now = Date.now();
     app.setClock(now);
-    await req(app, "PUT", "/policy", { reserve: 0, cameras: { "*": { min: 0, max: 30 } } });
-    // both ended way past max(30 s); only `held` overlaps the hold
+    // max huge at first so the status check cannot race the age pass
+    await req(app, "PUT", "/policy", { reserve: 0, cameras: { "*": { min: 0, max: 86_400 } } });
+    // both would end way past max(30 s); only `held` overlaps the hold
     const old = makeSeg(app.video, "cam1", now - 120_000, 60_000); // [now-120 s, now-60 s)
     const held = makeSeg(app.video, "cam1", now - 500_000, 60_000); // [now-500 s, now-440 s)
     const r = await req(app, "PUT", "/hold", { id: "keep", camera: "cam1", from: now - 501_000, to: now - 439_000 });
     assert.equal(r.code, 200);
-    const s = await req(app, "GET", "/status");
+    // status is allowed to be up to 3 s old, so poll until it lists both files
+    let s: { code: number; json: any } = { code: 0, json: {} };
+    for (let i = 0; i < 40; i++) {
+      s = await req(app, "GET", "/status");
+      if (s.json.segments === 2) break;
+      await new Promise((r2) => setTimeout(r2, 100));
+    }
     assert.equal(s.json.segments, 2);
     assert.equal(s.json.bytes, 128);
     assert.equal(s.json.held, 1);
+    // now max=0: both are past max, only the unheld one may go
+    await req(app, "PUT", "/policy", { reserve: 0, cameras: { "*": { min: 0, max: 0 } } });
     assert.equal(await waitUntil(() => !exists(old)), true, "old segment should be deleted within 3 s");
     await new Promise((r2) => setTimeout(r2, 1000)); // grace for a buggy over-delete
     assert.ok(exists(held), "held segment must never be deleted");

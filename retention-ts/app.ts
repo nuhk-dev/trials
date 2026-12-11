@@ -203,53 +203,135 @@ function freeBytes(): number {
   }
 }
 
-export async function scanSegments(): Promise<Segment[]> {
+type Scan = { segs: Segment[]; stamp: Array<[string, number]> };
+
+// Low-allocation on purpose (memory budget with 60k segments): readdir of
+// plain strings, one synchronous lstat at a time (each Stats dies at once),
+// and a yield every 4096 files to keep HTTP responsive. `stamp` records the
+// mtime of every directory before listing it: while those still match,
+// nothing appeared or vanished, so the listing may be kept without rescanning.
+async function scanSegments(): Promise<Scan> {
   const out: Segment[] = [];
-  let cams: fs.Dirent[];
+  const stamp: Array<[string, number]> = [];
+  let rootMt = -1;
   try {
-    cams = await fs.promises.readdir(VIDEO_DIR, { withFileTypes: true });
+    rootMt = fs.statSync(VIDEO_DIR).mtimeMs;
   } catch {
-    return out;
+    /* gone: -1 never matches, so every check asks for a rescan */
   }
-  for (const c of cams) {
-    if (!c.isDirectory() || !CAM_RE.test(c.name)) continue; // skips symlinked cameras
-    const cdir = path.join(VIDEO_DIR, c.name);
-    let files: fs.Dirent[];
+  stamp.push([VIDEO_DIR, rootMt]);
+  let cams: string[];
+  try {
+    cams = fs.readdirSync(VIDEO_DIR);
+  } catch {
+    return { segs: out, stamp };
+  }
+  let n = 0;
+  for (const cam of cams) {
+    if (!CAM_RE.test(cam)) continue;
+    const cdir = path.join(VIDEO_DIR, cam);
+    let cst: fs.Stats;
     try {
-      files = await fs.promises.readdir(cdir, { withFileTypes: true });
+      cst = fs.lstatSync(cdir);
     } catch {
       continue;
     }
-    const batch: Segment[] = [];
-    for (const f of files) {
-      if (!f.isFile()) continue; // skips links, dirs; nothing deeper is read
-      const ps = parseSegmentName(f.name);
-      if (!ps) continue;
-      batch.push({ cam: c.name, name: f.name, start: ps.start, end: ps.start + ps.length, size: 0 });
+    if (!cst.isDirectory()) continue; // symlinked camera dirs are not entered
+    stamp.push([cdir, cst.mtimeMs]);
+    let names: string[];
+    try {
+      names = fs.readdirSync(cdir);
+    } catch {
+      continue;
     }
-    for (let i = 0; i < batch.length; i += 256) {
-      const slice = batch.slice(i, i + 256);
-      const stats = await Promise.all(
-        slice.map((s) => fs.promises.lstat(path.join(VIDEO_DIR, s.cam, s.name)).catch(() => null))
-      );
-      for (let j = 0; j < slice.length; j++) {
-        const st = stats[j];
-        if (!st || !st.isFile()) continue;
-        const seg = slice[j] as Segment;
-        seg.size = st.size;
-        out.push(seg);
+    const prefix = cdir + path.sep;
+    for (const name of names) {
+      const ps = parseSegmentName(name);
+      if (!ps) continue;
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(prefix + name);
+      } catch {
+        continue; // vanished mid-scan
       }
+      if (!st.isFile()) continue; // links, dirs; nothing deeper is read
+      out.push({ cam, name, start: ps.start, end: ps.start + ps.length, size: st.size });
+      if (++n % 4096 === 0) await new Promise<void>((r) => setImmediate(r));
     }
   }
-  return out;
+  return { segs: out, stamp };
 }
 
-let cache: { segs: Segment[]; at: number } | null = null;
-async function getSegs(maxAgeMs: number): Promise<Segment[]> {
-  if (!cache || Date.now() - cache.at > maxAgeMs) {
-    cache = { segs: await scanSegments(), at: Date.now() };
+const MIN_SCAN_MS = 250; // never a full scan more often than this
+const HARD_MAX_MS = 15_000; // even an untouched tree is re-read this often
+const VERIFY_GAP_MS = 2_000;
+
+let cache: Scan | null = null;
+let cacheAt = 0;
+let lastScanAt = 0;
+let scanPromise: Promise<Scan> | null = null;
+let verifyDue = false; // self-deletions refreshed the cache; one deep check follows
+
+function cacheFresh(): boolean {
+  if (!cache) return false;
+  if (Date.now() - cacheAt > HARD_MAX_MS) return false;
+  for (const [dir, mt] of cache.stamp) {
+    let m: number;
+    try {
+      m = fs.statSync(dir).mtimeMs;
+    } catch {
+      return false; // directory gone: that is a change
+    }
+    if (m !== mt) return false; // something appeared or vanished
   }
-  return cache.segs;
+  return true;
+}
+
+async function getSegs(): Promise<Segment[]> {
+  const now = Date.now();
+  const verify = verifyDue && now - lastScanAt >= VERIFY_GAP_MS;
+  if (!verify) {
+    if (cache && now - lastScanAt < MIN_SCAN_MS) return cache.segs;
+    if (cacheFresh()) return cache!.segs;
+  }
+  if (scanPromise) return (await scanPromise).segs;
+  const run = scanSegments().then((s) => {
+    cache = s;
+    cacheAt = Date.now();
+    lastScanAt = Date.now();
+    verifyDue = false;
+    return s;
+  });
+  scanPromise = run;
+  try {
+    return (await run).segs;
+  } finally {
+    if (scanPromise === run) scanPromise = null;
+  }
+}
+
+// Remove files we just deleted from the cached listing instead of forcing a
+// full rescan: the delete changes the directory mtime, so refresh that stamp
+// too. Changes by other writers (or failed stats) make the cache look stale
+// again and the next getSegs rescans. One verify rescan is also scheduled to
+// catch adds that raced the delete loop.
+function pruneCache(deleted: Segment[]): void {
+  if (!cache || deleted.length === 0) return;
+  const gone = new Set<Segment>(deleted);
+  cache.segs = cache.segs.filter((s) => !gone.has(s));
+  const dirs = new Set<string>([VIDEO_DIR]);
+  for (const s of deleted) dirs.add(path.join(VIDEO_DIR, s.cam));
+  for (const entry of cache.stamp) {
+    if (!dirs.has(entry[0])) continue;
+    dirs.delete(entry[0]);
+    try {
+      entry[1] = fs.statSync(entry[0]).mtimeMs;
+    } catch {
+      entry[1] = -1;
+    }
+  }
+  lastScanAt = Date.now();
+  verifyDue = true;
 }
 
 function isHeld(s: Segment): boolean {
@@ -288,46 +370,81 @@ function deleteSeg(s: Segment): boolean {
 async function agePass(clock: number): Promise<void> {
   const p = data.policy;
   if (!p) return;
-  const segs = await getSegs(1500);
+  const segs = await getSegs();
   const t = effectiveTime(clock, segs);
+  let batch: Segment[] = [];
   for (const s of segs) {
     if (isHeld(s)) continue;
-    if (t - s.end > camRange(p, s.cam).max * 1000) deleteSeg(s);
+    if (t - s.end > camRange(p, s.cam).max * 1000 && deleteSeg(s)) {
+      batch.push(s);
+      if (batch.length >= 4096) {
+        pruneCache(batch);
+        batch = [];
+        await new Promise<void>((r) => setImmediate(r));
+      }
+    }
   }
+  if (batch.length > 0) pruneCache(batch);
 }
 
-// Rule 2: space. With an unreadable clock every segment counts as inside its
-// min (rule 4), so the first group is empty and the rest go oldest-first.
+// Rule 2: space. Only statfs says when the reserve is met again: bytes
+// reported in file sizes may not be blocks on disk (sparse files) and freed
+// blocks may reach the free counters late, so neither may stop a pass early.
+// With an unreadable clock every segment counts as inside its min (rule 4),
+// so the first group is empty and the rest go oldest-first.
 async function spacePass(clock: number | null): Promise<void> {
   const p = data.policy;
   if (!p) return;
+  const startFree = freeBytes();
+  if (startFree >= p.reserve) return;
+  const need = p.reserve - startFree;
+  let freed = 0;
+  let settled = false;
   for (;;) {
-    if (freeBytes() >= p.reserve) return;
-    cache = null; // fresh list each pass: entries of just-deleted files would stop progress
-    const segs = await getSegs(400);
-    const pool = segs.filter((s) => !isHeld(s));
+    const segs = await getSegs();
     const t = clock === null ? null : effectiveTime(clock, segs);
     const pastMin = (s: Segment): boolean =>
       t !== null && t - s.end > camRange(p, s.cam).min * 1000;
-    const byStart = (a: Segment, b: Segment): number => a.start - b.start || a.end - b.end;
-    const g1 = pool.filter(pastMin).sort(byStart);
-    const g2 = pool.filter((s) => !pastMin(s)).sort(byStart);
-    if (g1.length === 0 && g2.length === 0) return;
+    const pool = segs.filter((s) => !isHeld(s));
+    pool.sort((a, b) =>
+      pastMin(a) !== pastMin(b) ? (pastMin(a) ? -1 : 1) : a.start - b.start || a.end - b.end
+    );
     let deleted = 0;
-    let freed = 0;
-    for (const s of g1.concat(g2)) {
-      if (isHeld(s)) continue;
-      if (deleteSeg(s)) {
-        deleted++;
-        freed += s.size;
-        // statfs free can lag an unlink by tens of ms (XFS delayed logging);
-        // counting this pass's freed bytes stops the pass at the reserve
-        // instead of deleting everything before the counter catches up.
-        if (freeBytes() + freed >= p.reserve) return;
+    let batch: Segment[] = [];
+    for (const s of pool) {
+      if (freeBytes() >= p.reserve) break; // stop at the reserve, not past it
+      if (freed >= need && !settled) {
+        // enough bytes gone by their own sizes but statfs has not seen them:
+        // the free counter may lag the unlinks, so give it a short settle
+        // before deleting more than needed. If it stays low, those bytes
+        // were not real blocks and deleting has to continue with this file.
+        settled = true;
+        for (let w = 0; w < 6 && freeBytes() < p.reserve; w++) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        if (freeBytes() >= p.reserve) break;
       }
+      if (isHeld(s)) continue;
+      if (!deleteSeg(s)) continue; // rule 5: one bad file never stops the rest
+      deleted++;
+      freed += s.size;
+      batch.push(s);
+      if (batch.length >= 1024) {
+        pruneCache(batch);
+        batch = [];
+      }
+      if (deleted % 4096 === 0) await new Promise<void>((r) => setImmediate(r));
+    }
+    if (batch.length > 0) pruneCache(batch);
+    if (freeBytes() >= p.reserve) return; // rule 2: stop at the reserve
+    if (deleted === 0) return; // nothing deletable left; stop instead of spinning
+    // deleted something yet statfs still says short: the freed blocks are on
+    // their way; ride the delay out here instead of restarting on a later tick
+    for (let w = 0; w < 6 && freeBytes() < p.reserve; w++) {
+      await new Promise((r) => setTimeout(r, 50));
     }
     if (freeBytes() >= p.reserve) return;
-    if (deleted === 0) return; // nothing deletable left; stop instead of spinning
+    // loop: the writer may have added more since
   }
 }
 
@@ -341,7 +458,7 @@ async function tick(): Promise<void> {
       if (freeBytes() < data.policy.reserve) await spacePass(clock); // rule 2 first: fix space
       if (clock !== null) await agePass(clock); // rule 3
     }
-    await getSegs(1500).catch(() => [] as Segment[]); // keep /status fresh (<=3 s)
+    await getSegs().catch(() => [] as Segment[]); // keep /status fresh (<=3 s)
   } finally {
     busy = false;
   }
@@ -439,7 +556,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
 
   if (p === "/status") {
     if (m !== "GET") return send(res, 405, {});
-    const segs = await getSegs(1500);
+    const segs = await getSegs();
     const free = freeBytes();
     let bytes = 0;
     let held = 0;
@@ -505,7 +622,7 @@ function main(): void {
   });
   setInterval(() => {
     void tick();
-  }, 500);
+  }, 250);
 }
 
 if (isMain()) main();
