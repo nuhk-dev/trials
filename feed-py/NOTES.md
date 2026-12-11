@@ -1,15 +1,15 @@
 # How it stays correct
-- SQLite in $DATA_DIR, WAL, `synchronous=FULL`: COMMIT fsyncs before a `200`,
-  so a power cut only loses requests never answered. Disk full fails the
-  commit; the writer rolls back and reopens, `507` is returned and nothing
-  added, while readers (separate read transactions) and restarts still work.
-- All writes run in one `BEGIN IMMEDIATE` transaction under one writer lock,
-  with `n = MAX(n)+1`; aborts release `n`, so numbers are gap-free forever.
+- SQLite in $DATA_DIR, rollback journal (never WAL), `synchronous=FULL`: a
+  commit fsyncs the journal then the database before a `200`, so a power cut
+  only loses requests never answered. Writes run one `BEGIN IMMEDIATE`
+  transaction under one writer lock, `n = MAX(n)+1` inside it; a failed
+  commit rolls back, so numbers never skip, even after crashes or 507s.
+- Full disk: the journal or database cannot be written, so the commit fails;
+  the writer rolls back (unlinking the journal always works) and reopens,
+  `507` is returned and nothing added. Readers never write anything — no WAL
+  wal-index or shm file exists to fail them — so reads and a restart on the
+  still-full folder (opening is reads only, with a short retry) keep working;
+  writing resumes as soon as space returns, without a restart.
 - Idempotency: a `keys` table maps key -> (n, sha256 of request): same key +
-  same body returns the stored `n`, different body is `409`; all on disk, so
-  it survives restarts. A `present` table tracks existing ids; a `404`
-  remove records nothing, so a retried remove can still succeed later.
-- Only the highest `n` and a condition variable are in RAM; the log, indexes
-  and key map stay on disk, so memory is constant however large the feed.
-- Long-poll readers wait on a condition variable, not the database, so 150
-  waiters are just parked threads and never block the writer.
+  same body returns the stored `n`, different body is `409`; durable across
+  restarts. A `present` table tracks live ids; a `404` remove records nothing.

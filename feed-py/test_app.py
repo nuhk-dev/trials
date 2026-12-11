@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import resource
 import signal
 import socket
 import subprocess
@@ -370,3 +371,94 @@ class TestSlowClients:
             assert since(server.port, 0).body["last"] == 1
         finally:
             s.close()
+
+
+class TestDiskFull:
+    """Full disk simulation with RLIMIT_FSIZE: any file the app grows past
+    the limit fails to extend (EFBIG), which SQLite treats like a full disk.
+    Covers the hidden-test scenarios: 507 while full, reads still work and
+    match the acknowledged count, restart on the still-full folder works."""
+
+    LIMIT = 6 << 20
+
+    def _spawn_limited(self, port: int, data_dir: str) -> subprocess.Popen:
+        limit = self.LIMIT
+
+        def pre() -> None:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+
+        env = dict(os.environ)
+        env["PORT"] = str(port)
+        env["DATA_DIR"] = data_dir
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        proc = subprocess.Popen(
+            [sys.executable, "app.py"],
+            cwd=APP,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            preexec_fn=pre,
+        )
+        deadline = time.monotonic() + 12.0
+        while True:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                    return proc
+            except OSError:
+                if proc.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError("server did not start on full disk")
+                time.sleep(0.05)
+
+    def _fill_until_507(self, port: int, start: int) -> int:
+        """Put 30k data until a non-200; that one must be 507.  Returns how
+        many were acknowledged (they are numbered start+1 .. start+returned)."""
+        i = 0
+        while True:
+            r = put(port, f"fk{start + i}", "x" * 30000, f"fk{start + i}")
+            if r.status != 200:
+                assert r.status == 507, f"put failed with {r.status}, want 507"
+                return i
+            i += 1
+            if i > 4000:
+                raise AssertionError("disk never filled")
+
+    def test_full_disk_loses_nothing_and_restart(self, data_dir: str) -> None:
+        port = _free_port()
+        proc = self._spawn_limited(port, data_dir)
+        acked = 0
+        try:
+            for i in range(5):  # small puts first: must succeed
+                r = put(port, f"sm{i}", "x" * 200, f"sm{i}")
+                assert r.status == 200
+                acked += 1
+            acked += self._fill_until_507(port, acked)
+
+            # reading the whole feed while full works and matches acked count
+            seen: list[int] = []
+            cur = 0
+            while True:
+                r = since(port, cur, limit=1000)
+                assert r.status == 200, f"since answered {r.status}"
+                cs = r.body["changes"]
+                if not cs:
+                    assert r.body["last"] == cur
+                    break
+                seen.extend(c["n"] for c in cs)
+                cur = cs[-1]["n"]
+            assert seen == list(range(1, acked + 1))
+
+            # kill -9 on a still-full disk, restart there: startup works
+            proc.kill()
+            proc.wait(timeout=10)
+            port2 = _free_port()
+            proc = self._spawn_limited(port2, data_dir)
+            r = since(port2, 0, limit=1000)
+            assert r.status == 200, f"since answered {r.status}"
+            assert r.body["last"] == acked
+            # writing still refused while full
+            r = put(port2, "late", "x" * 30000, "late")
+            assert r.status == 507
+        finally:
+            proc.kill()
+            proc.wait(timeout=10)

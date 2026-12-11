@@ -1,9 +1,10 @@
 """Change feed service.
 
-One ordered list of changes (put/remove) persisted in SQLite (WAL,
-synchronous=FULL) inside $DATA_DIR.  All state lives on disk so memory stays
-constant no matter how long the feed grows; only the highest number and a
-condition variable are kept in RAM.
+One ordered list of changes (put/remove) persisted in SQLite (rollback
+journal, synchronous=FULL) inside $DATA_DIR.  All state lives on disk so
+memory stays constant no matter how long the feed grows; only the highest
+number and a condition variable are kept in RAM.  Readers are pure reads
+(no WAL wal-index), so they keep working when the disk is full.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ MAX_BODY = 1 << 20  # anything this big cannot be a valid request body
 MAX_LIMIT = 1000
 DEFAULT_LIMIT = 100
 MAX_WAIT_MS = 30000
+STARTUP_RETRY_S = 8.0
 
 OP_PUT = 0
 OP_REMOVE = 1
@@ -50,10 +52,22 @@ class Feed:
         self._db_path = db_path
         self._write_lock = threading.Lock()
         self._cond = threading.Condition(threading.Lock())
-        self._writer = self._open_writer()
         self._local = threading.local()
-        with self._write_lock:
-            self._last: int = self._max_n(self._writer)
+        self._writer: Optional[sqlite3.Connection] = None
+        # Startup must work on a full disk; open + first read retry briefly
+        # inside the 10 s start window in case anything transient fails.
+        deadline = time.monotonic() + STARTUP_RETRY_S
+        while True:
+            try:
+                self._writer = self._open_writer()
+                with self._write_lock:
+                    self._last: int = self._max_n(self._writer)
+                break
+            except Exception:
+                self._writer = None
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.2)
 
     # ---- connections -------------------------------------------------
 
@@ -66,7 +80,10 @@ class Feed:
             isolation_level=None,
             check_same_thread=False,
         )
-        conn.execute("PRAGMA journal_mode=WAL")
+        # Rollback journal, never WAL: a WAL needs a -shm wal-index that must
+        # be written (and can need extending), which fails on a full disk and
+        # would break pure readers.  In DELETE mode readers only ever read.
+        conn.execute("PRAGMA journal_mode=DELETE")
         conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("PRAGMA cache_size=-400")
         conn.execute("PRAGMA synchronous=FULL")
@@ -99,6 +116,16 @@ class Feed:
             self._local.conn = conn
         return conn
 
+    def _drop_reader(self) -> None:
+        """Discard this thread's reader connection after a failed read."""
+        conn: Optional[sqlite3.Connection] = getattr(self._local, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._local.conn = None
+
     @staticmethod
     def _max_n(conn: sqlite3.Connection) -> int:
         row = conn.execute("SELECT MAX(n) FROM changes").fetchone()
@@ -111,24 +138,26 @@ class Feed:
 
     # ---- writes ------------------------------------------------------
 
-    def _commit_writer(self) -> None:
+    def _commit_writer(self, w: sqlite3.Connection) -> None:
         """Finish the writer transaction; on any error reset the writer."""
         try:
-            self._writer.execute("COMMIT")
+            w.execute("COMMIT")
         except Exception:
             self._reset_writer()
             raise
 
     def _reset_writer(self) -> None:
         """Roll back and reopen the writer connection after a failure."""
-        try:
-            self._writer.execute("ROLLBACK")
-        except Exception:
-            pass
-        try:
-            self._writer.close()
-        except Exception:
-            pass
+        w = self._writer
+        if w is not None:
+            try:
+                w.execute("ROLLBACK")
+            except Exception:
+                pass
+            try:
+                w.close()
+            except Exception:
+                pass
         try:
             self._writer = self._open_writer()
             try:
@@ -136,7 +165,7 @@ class Feed:
             except Exception:
                 pass
         except Exception:
-            self._writer = None  # type: ignore[assignment]
+            self._writer = None
 
     def _write(self, op: int, req_id: str, key: str, data: str) -> Optional[int]:
         """One serialised write transaction.  Returns n, or None for 404."""
@@ -185,7 +214,7 @@ class Feed:
                         "INSERT INTO keys (key, n, reqhash) VALUES (?, ?, ?)",
                         (key, n, reqhash),
                     )
-                    self._commit_writer()
+                    self._commit_writer(w)
                 except (sqlite3.Error, OSError):
                     self._reset_writer()
                     raise DiskFullError()
@@ -227,11 +256,25 @@ class Feed:
                         self._cond.wait(remaining)
             else:  # n beyond the end of the feed
                 raise ValueError("n above last")
-        conn = self._reader()
-        rows = conn.execute(
-            "SELECT n, op, id, data FROM changes WHERE n > ? ORDER BY n LIMIT ?",
-            (n, limit),
-        ).fetchall()
+        rows: Optional[list[Any]] = None
+        last_exc: Optional[sqlite3.Error] = None
+        for _attempt in (0, 1):
+            try:
+                conn = self._reader()
+                rows = conn.execute(
+                    "SELECT n, op, id, data FROM changes WHERE n > ? ORDER BY n LIMIT ?",
+                    (n, limit),
+                ).fetchall()
+                break
+            except sqlite3.Error as exc:
+                # A read must work even on a full disk; a fresh connection
+                # retries journal recovery if a crashed commit left a journal.
+                last_exc = exc
+                self._drop_reader()
+                time.sleep(0.1)
+        if rows is None:
+            assert last_exc is not None
+            raise last_exc
         changes: list[dict[str, Any]] = []
         for rn, rop, rid, rdata in rows:
             item: dict[str, Any] = {
