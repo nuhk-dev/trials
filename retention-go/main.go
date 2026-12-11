@@ -19,6 +19,13 @@ func envOr(key, def string) string {
 }
 
 func main() {
+	serveEnv()
+}
+
+// serveEnv is the whole program: load state, start the sweep loop, listen.
+// Tests re-exec the test binary into this same path to get a real process
+// they can kill.
+func serveEnv() {
 	port := envOr("PORT", "8080")
 	s := NewServer(
 		envOr("VIDEO_DIR", "video"),

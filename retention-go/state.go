@@ -62,41 +62,60 @@ func decodeState(b []byte) ([]byte, error) {
 	return payload, nil
 }
 
-// writeState durably stores payload at path (temp file, fsync, rename,
-// fsync dir). On any error the previous file is untouched.
-func writeState(path string, payload []byte) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
+// dirSyncFn fsyncs a directory so a rename into it survives a power cut.
+// A variable so tests can make it fail; it must never be called with a
+// swallowed error, or a change can be answered before it is durable.
+var dirSyncFn = syncDir
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
+	serr := d.Sync()
+	cerr := d.Close()
+	if serr != nil {
+		return serr
+	}
+	return cerr
+}
+
+// writeState durably stores payload at path (temp file, fsync, rename,
+// fsync dir). It reports whether the target file was replaced along with
+// any error: if the file was replaced but the final directory sync failed,
+// the new content is in the file but its durability is unconfirmed, so
+// replaced is true and err is non-nil. A caller must then treat the store
+// as failed (507) yet keep its in-memory view equal to the file, so a
+// later write can never drop what this one put there.
+func writeState(path string, payload []byte) (replaced bool, err error) {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return false, err
+	}
 	name := tmp.Name()
-	committed := false
+	renamed := false
 	defer func() {
-		if !committed {
+		if !renamed {
 			os.Remove(name)
 		}
 	}()
 	if _, err := tmp.Write(encodeState(payload)); err != nil {
 		tmp.Close()
-		return err
+		return false, err
 	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
-		return err
+		return false, err
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		return false, err
 	}
 	if err := os.Rename(name, path); err != nil {
-		return err
+		return false, err
 	}
-	if d, err := os.Open(dir); err == nil {
-		d.Sync()
-		d.Close()
-	}
-	committed = true
-	return nil
+	renamed = true
+	return true, dirSyncFn(dir)
 }
 
 // readFileOrNil returns (nil, nil) when the file does not exist.

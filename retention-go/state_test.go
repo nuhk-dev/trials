@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -54,8 +56,8 @@ func TestStateDamaged(t *testing.T) {
 func TestWriteStateReadBack(t *testing.T) {
 	dir := t.TempDir()
 	p := dir + "/s.json"
-	if err := writeState(p, []byte("hello")); err != nil {
-		t.Fatal(err)
+	if replaced, err := writeState(p, []byte("hello")); err != nil || !replaced {
+		t.Fatalf("replaced=%v err=%v", replaced, err)
 	}
 	b, err := readFileOrNil(p)
 	if err != nil {
@@ -69,6 +71,35 @@ func TestWriteStateReadBack(t *testing.T) {
 	ents, _ := readDirNames(dir)
 	if len(ents) != 1 {
 		t.Fatalf("leftovers: %v", ents)
+	}
+}
+
+// TestDirSyncFailureNeverDropsAStoredHold covers the power-cut failure mode:
+// if a write replaced the file but the final directory fsync failed (state
+// disk yanked mid-request), the change is refused with 507 but memory must
+// stay equal to the file, so the next successful write cannot drop what the
+// failed one already put on disk.
+func TestDirSyncFailureNeverDropsAStoredHold(t *testing.T) {
+	e := newTestEnv(t)
+	if rec := do(e.s, "PUT", "/policy", `{"reserve":0,"cameras":{"*":{"min":0,"max":0}}}`); rec.Code != 200 {
+		t.Fatalf("policy -> %d", rec.Code)
+	}
+	old := dirSyncFn
+	dirSyncFn = func(string) error { return errors.New("device gone") }
+	if rec := do(e.s, "PUT", "/hold", `{"id":"h1","camera":"c1","from":0,"to":1}`); rec.Code != 507 {
+		t.Fatalf("hold during failed sync -> %d want 507", rec.Code)
+	}
+	dirSyncFn = old
+	// h1 was never answered 200, but it is on the file now; a later change
+	// must not rewrite the file without it.
+	if rec := do(e.s, "PUT", "/hold", `{"id":"h2","camera":"c1","from":0,"to":1}`); rec.Code != 200 {
+		t.Fatalf("h2 -> %d", rec.Code)
+	}
+	s2 := e.restart(t)
+	rec := do(s2, "GET", "/holds", "")
+	body := rec.Body.String()
+	if !strings.Contains(body, `"h1"`) || !strings.Contains(body, `"h2"`) {
+		t.Fatalf("holds after restart: %s", body)
 	}
 }
 

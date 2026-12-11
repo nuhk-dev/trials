@@ -114,19 +114,19 @@ func (s *Server) load() {
 	}
 }
 
-func (s *Server) savePolicy(p *Policy) error {
+func (s *Server) savePolicy(p *Policy) (bool, error) {
 	pf := policyFile{Reserve: p.Reserve, Cameras: make(map[string]camFile, len(p.Cameras))}
 	for k, v := range p.Cameras {
 		pf.Cameras[k] = camFile{Min: v.Min, Max: v.Max}
 	}
 	b, err := marshalJSON(pf)
 	if err != nil {
-		return err
+		return false, err
 	}
 	return writeState(s.policyPath, b)
 }
 
-func (s *Server) saveHolds(holds map[string]Hold) error {
+func (s *Server) saveHolds(holds map[string]Hold) (bool, error) {
 	list := make([]Hold, 0, len(holds))
 	for _, h := range holds {
 		list = append(list, h)
@@ -134,7 +134,7 @@ func (s *Server) saveHolds(holds map[string]Hold) error {
 	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
 	b, err := marshalJSON(list)
 	if err != nil {
-		return err
+		return false, err
 	}
 	return writeState(s.holdsPath, b)
 }
@@ -323,11 +323,16 @@ func (s *Server) handlePolicy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "state damaged"})
 		return
 	}
-	if err := s.savePolicy(pol); err != nil {
+	replaced, err := s.savePolicy(pol)
+	if replaced {
+		// The file holds pol even if the final sync failed; keep memory and
+		// file equal so a later write cannot drop a durably stored policy.
+		s.policy = pol
+	}
+	if err != nil {
 		writeJSON(w, http.StatusInsufficientStorage, map[string]string{"error": "cannot store"})
 		return
 	}
-	s.policy = pol
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
 
@@ -365,11 +370,16 @@ func (s *Server) handleHold(w http.ResponseWriter, r *http.Request) {
 		next[k] = v
 	}
 	next[h.ID] = h
-	if err := s.saveHolds(next); err != nil {
+	replaced, err := s.saveHolds(next)
+	if replaced {
+		// The file holds next even if the final sync failed; keep memory and
+		// file equal so a later write cannot drop a durably stored hold.
+		s.holds = next
+	}
+	if err != nil {
 		writeJSON(w, http.StatusInsufficientStorage, map[string]string{"error": "cannot store"})
 		return
 	}
-	s.holds = next
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
 
@@ -395,11 +405,14 @@ func (s *Server) handleHoldID(w http.ResponseWriter, r *http.Request) {
 			next[k] = v
 		}
 	}
-	if err := s.saveHolds(next); err != nil {
+	replaced, err := s.saveHolds(next)
+	if replaced {
+		s.holds = next
+	}
+	if err != nil {
 		writeJSON(w, http.StatusInsufficientStorage, map[string]string{"error": "cannot store"})
 		return
 	}
-	s.holds = next
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
 
