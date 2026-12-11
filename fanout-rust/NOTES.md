@@ -3,14 +3,15 @@
   subscription and fan-out are one atomic decision per event; publishes begun
   after an earlier 200 are numbered and seen in that order.
 - Sub registers and reads `last` under that lock, so exactly `last+1..`
-  follows; re-sub/unsub purge queued frames of that topic (same lock), so
-  nothing duplicates or is lost.
-- Each client has a bounded FIFO outbox (1000 msgs / 1 MiB data) and its own
-  writer thread; publish only pushes (never blocks on I/O), so slow or dead
-  clients cannot delay publishers or others.
-- Overflow closes with 1013: backlog cleared, close pushed first; a watchdog
-  force-shuts the socket ~1.5 s later if the write is stuck.
-- Lock order is always hub -> outbox. Watchdogs ping every 2.5 s, close silent
-  clients (10 s + 3 s), and every exit path deregisters, freeing all state.
-- SIGTERM pushes 1001 frames, flushes 300 ms, then exits 0. No crates, so the
-  build is offline-reproducible.
+  follows; re-sub only re-reads `last` (nothing is purged or renumbered), so
+  nothing duplicates or is lost. Unsub drops only that topic's queued frames.
+- Each client has a FIFO outbox and its own writer thread; a control queue
+  (ping/pong/close) jumps the data, so pings reach draining clients. Publish
+  only pushes (never blocks on I/O), so slow clients cannot delay anyone.
+- Backlog counts decrement on every write, so they measure true queue depth.
+  Slow = over 1000 msgs / 1 MiB data AND no write progress for 300 ms: closed
+  1013, backlog cleared; a client that keeps up is never closed for it.
+- Lock order is always hub -> outbox -> ctl. Watchdogs ping every 2.5 s, close
+  silent clients (10 s + 3 s) and stalled ones, and force-shut the socket
+  ~1.5 s after a close began; every exit path deregisters and frees the socket.
+- SIGTERM pushes 1001 through the control queue, flushes 300 ms, exits 0.

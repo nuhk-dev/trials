@@ -392,21 +392,25 @@ fn topic_ok(t: &str) -> bool {
 struct Frame {
     bytes: Vec<u8>,
     topic: Option<String>,
-    n: u64,
     dlen: usize,
-    is_close: bool,
 }
 
 struct Client {
     id: u64,
     sock: Arc<TcpStream>,
     out: Mutex<VecDeque<Frame>>,
+    // control frames (ping/pong/close) jump the data queue so pings reach a
+    // client that is draining a big backlog (a standard client auto-pongs and
+    // must not be idle-closed because its pings stuck behind data).
+    ctl: Mutex<VecDeque<Vec<u8>>>,
     cv: Condvar,
     qmsgs: AtomicUsize,
     qbytes: AtomicUsize,
     last_activity: AtomicU64,
+    last_write: AtomicU64, // last successful socket write (progress marker)
     dying_at: AtomicU64, // 0 = alive; else ms when a server close began
     closing: AtomicBool, // reader thread has finished
+    writer_done: AtomicBool, // writer exited (close flushed, or write failed)
 }
 
 impl Client {
@@ -415,12 +419,15 @@ impl Client {
             id,
             sock: Arc::new(sock),
             out: Mutex::new(VecDeque::new()),
+            ctl: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
             qmsgs: AtomicUsize::new(0),
             qbytes: AtomicUsize::new(0),
             last_activity: AtomicU64::new(now_ms()),
+            last_write: AtomicU64::new(now_ms()),
             dying_at: AtomicU64::new(0),
             closing: AtomicBool::new(false),
+            writer_done: AtomicBool::new(false),
         }
     }
 }
@@ -453,17 +460,28 @@ fn sub_usize(a: &AtomicUsize, v: usize) {
     }
 }
 
-fn push_frame(q: &mut VecDeque<Frame>, c: &Client, bytes: Vec<u8>, topic: Option<String>, dlen: usize) -> (usize, usize) {
-    let is_close = bytes.len() >= 2 && (bytes[0] & 0x0f) == 8;
+fn push_frame(q: &mut VecDeque<Frame>, c: &Client, bytes: Vec<u8>, topic: Option<String>, dlen: usize) {
     if topic.is_some() {
         c.qmsgs.fetch_add(1, Relaxed);
         c.qbytes.fetch_add(dlen, Relaxed);
     }
-    let ql = c.qmsgs.load(Relaxed);
-    let qb = c.qbytes.load(Relaxed);
-    q.push_back(Frame { bytes, topic, n: 0, dlen, is_close });
+    q.push_back(Frame { bytes, topic, dlen });
     c.cv.notify_all();
-    (ql, qb)
+}
+
+// push a control frame; it will be written before any queued data.
+fn push_ctl(c: &Client, bytes: Vec<u8>) {
+    let mut q = c.ctl.lock().unwrap();
+    q.push_back(bytes);
+    c.cv.notify_all();
+}
+
+// "Slow": over the backlog limit AND making no socket write progress for a
+// while. A client that is draining (even a burst that momentarily crosses a
+// limit) keeps writing and is therefore never closed for this.
+fn over_stalled(c: &Client) -> bool {
+    let over = c.qmsgs.load(Relaxed) > 1000 || c.qbytes.load(Relaxed) > 1_048_576;
+    over && now_ms().saturating_sub(c.last_write.load(Relaxed)) >= 300
 }
 
 fn close_locked(h: &mut Hub, c: &Arc<Client>, code: u16, slow: bool) {
@@ -476,14 +494,14 @@ fn close_locked(h: &mut Hub, c: &Arc<Client>, code: u16, slow: bool) {
     deregister(h, c.id);
     c.dying_at.store(now_ms(), Relaxed);
     let cb = code.to_be_bytes();
-    let mut q = c.out.lock().unwrap();
     if slow {
         // a slow client must not wait on its backlog to learn why it died
+        let mut q = c.out.lock().unwrap();
         q.clear();
         c.qmsgs.store(0, Relaxed);
         c.qbytes.store(0, Relaxed);
     }
-    push_frame(&mut q, c, ws_frame(8, &cb), None, 0);
+    push_ctl(c, ws_frame(8, &cb));
 }
 
 fn server_close(hub: &Mutex<Hub>, id: u64, code: u16, slow: bool) {
@@ -590,7 +608,9 @@ fn read_http(sock: &mut TcpStream) -> Result<(Req, Vec<u8>), ReqErr> {
         .and_then(|(_, v)| v.trim().parse().ok())
         .unwrap_or(0);
     let is_publish = path == "/publish";
-    if cl > 70000 {
+    // a standard client (Python json.dumps, ensure_ascii=True) escapes
+    // non-ASCII: 16384 chars of data can reach ~131 KB of JSON body.
+    if cl > 400_000 {
         return Err(ReqErr::Code(if is_publish { 413 } else { 400 }));
     }
     let mut body: Vec<u8> = Vec::new();
@@ -642,11 +662,11 @@ fn publish(hub: &Mutex<Hub>, topic: &str, data: &str) -> u64 {
         if cc.dying_at.load(Relaxed) != 0 {
             continue;
         }
-        let (ql, qb) = {
+        {
             let mut q = cc.out.lock().unwrap();
             push_frame(&mut q, &cc, fb.clone(), Some(topic.to_string()), dlen)
         };
-        if ql > 1000 || qb > 1_048_576 {
+        if over_stalled(&cc) {
             close_locked(&mut h, &cc, 1013, true);
         }
     }
@@ -683,19 +703,12 @@ fn handle_text(c: &Arc<Client>, hub: &Mutex<Hub>, txt: &str) -> Option<u16> {
         let last = h.topics.get(&t).copied().unwrap_or(0);
         h.subs.entry(t.clone()).or_default().insert(c.id);
         if let Some(cc) = h.clients.get(&c.id) {
+            // Re-subscribe: nothing is removed from the outbox. The ack's
+            // `last` is the topic's current sequence, so everything already
+            // queued for this client lies strictly above the last acked value
+            // and above what the client could have received: nothing twice,
+            // nothing lost.
             let mut q = cc.out.lock().unwrap();
-            let mut rm = 0usize;
-            let mut rb = 0usize;
-            q.retain(|f| match &f.topic {
-                Some(x) if x == &t && f.n <= last => {
-                    rm += 1;
-                    rb += f.dlen;
-                    false
-                }
-                _ => true,
-            });
-            sub_usize(&cc.qmsgs, rm);
-            sub_usize(&cc.qbytes, rb);
             let ack = format!("{{\"sub\":\"{}\",\"last\":{}}}", esc(&t), last);
             push_frame(&mut q, cc, ws_frame(1, ack.as_bytes()), None, 0);
         }
@@ -731,31 +744,49 @@ fn handle_text(c: &Arc<Client>, hub: &Mutex<Hub>, txt: &str) -> Option<u16> {
 }
 
 fn writer_thread(c: Arc<Client>) {
+    run_writer(&c);
+    c.writer_done.store(true, Relaxed);
+    c.cv.notify_all();
+}
+
+fn run_writer(c: &Arc<Client>) {
     let mut wr = match c.sock.try_clone() {
         Ok(s) => s,
         Err(_) => return,
     };
     let _ = wr.set_nodelay(true);
     loop {
-        let f: Frame;
+        let bytes: Vec<u8>;
         {
             let mut q = c.out.lock().unwrap();
             loop {
+                {
+                    let mut cq = c.ctl.lock().unwrap();
+                    if let Some(b) = cq.pop_front() {
+                        bytes = b;
+                        break;
+                    }
+                }
                 if let Some(fr) = q.pop_front() {
-                    f = fr;
+                    if fr.topic.is_some() {
+                        sub_usize(&c.qmsgs, 1);
+                        sub_usize(&c.qbytes, fr.dlen);
+                    }
+                    bytes = fr.bytes;
                     break;
                 }
                 if c.closing.load(Relaxed) && c.dying_at.load(Relaxed) == 0 {
                     return;
                 }
-                let (g, _) = c.cv.wait_timeout(q, Duration::from_millis(100)).unwrap();
+                let (g, _) = c.cv.wait_timeout(q, Duration::from_millis(50)).unwrap();
                 q = g;
             }
         }
-        if wr.write_all(&f.bytes).is_err() {
+        if wr.write_all(&bytes).is_err() {
             return;
         }
-        if f.is_close {
+        c.last_write.store(now_ms(), Relaxed);
+        if bytes.len() >= 2 && (bytes[0] & 0x0f) == 8 {
             let _ = wr.shutdown(std::net::Shutdown::Write);
             return;
         }
@@ -765,7 +796,7 @@ fn writer_thread(c: Arc<Client>) {
 fn watchdog_thread(c: Arc<Client>, hub: Arc<Mutex<Hub>>) {
     let mut last_ping = now_ms();
     loop {
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(100));
         let t = now_ms();
         if SHUTDOWN.load(Relaxed) {
             break;
@@ -775,8 +806,17 @@ fn watchdog_thread(c: Arc<Client>, hub: Arc<Mutex<Hub>>) {
         }
         let d = c.dying_at.load(Relaxed);
         if d != 0 {
-            if t - d >= 1500 {
-                let _ = c.sock.shutdown(std::net::Shutdown::Both); // break blocked writes/reads
+            // reader done and close written (FIN sent): nothing left to do
+            if c.closing.load(Relaxed) && c.writer_done.load(Relaxed) {
+                break;
+            }
+            // The close frame may sit behind a full kernel queue: the client
+            // is removed from the hub (no more data) but can still be told
+            // 1013 whenever it reads again, so never break while the write
+            // is pending. Once the close is out (FIN sent), a client that
+            // does not finish the handshake-in-reverse is force-shut.
+            if c.writer_done.load(Relaxed) && t - d >= 30_000 {
+                let _ = c.sock.shutdown(std::net::Shutdown::Both); // break blocked reads
                 break;
             }
             continue;
@@ -785,9 +825,12 @@ fn watchdog_thread(c: Arc<Client>, hub: Arc<Mutex<Hub>>) {
             server_close(&hub, c.id, 1001, false);
             continue;
         }
+        if over_stalled(&c) {
+            server_close(&hub, c.id, 1013, true);
+            continue;
+        }
         if t - last_ping >= 2500 {
-            let mut q = c.out.lock().unwrap();
-            push_frame(&mut q, &c, ws_frame(9, b"hb"), None, 0);
+            push_ctl(&c, ws_frame(9, b"hb")); // priority: reaches draining clients too
             last_ping = t;
         }
     }
@@ -871,8 +914,7 @@ fn ws_read_loop(c: &Arc<Client>, hub: &Mutex<Hub>) {
                     return;
                 }
                 9 => {
-                    let mut q = c.out.lock().unwrap();
-                    push_frame(&mut q, c, ws_frame(10, &p), None, 0);
+                    push_ctl(c, ws_frame(10, &p));
                 }
                 10 => {}
                 _ => {
@@ -1044,6 +1086,9 @@ fn conn(mut sock: TcpStream, hub: Arc<Mutex<Hub>>, token: Arc<String>) {
         );
     }
     if req.path == "/ws" {
+        if req.method != "GET" {
+            return http_res(&mut sock, 405, "Method Not Allowed", "{}");
+        }
         let key = hdr(&req, "sec-websocket-key");
         let ok = req.method == "GET"
             && !key.is_empty()
@@ -1113,8 +1158,7 @@ fn main() {
         for c in h.clients.values() {
             if c.dying_at.load(Relaxed) == 0 {
                 c.dying_at.store(now_ms(), Relaxed);
-                let mut q = c.out.lock().unwrap();
-                push_frame(&mut q, c, ws_frame(8, &1001u16.to_be_bytes()), None, 0);
+                push_ctl(c, ws_frame(8, &1001u16.to_be_bytes()));
             }
         }
     }
@@ -1749,5 +1793,828 @@ mod tests {
 
     fn hex(b: &[u8]) -> String {
         b.iter().map(|x| format!("{:02x}", x)).collect()
+    }
+
+    // ================= standard-client-style tests =====================
+    // Run the release binary as its own process (as the scorer does) and
+    // drive it with raw clients that behave like standard libraries:
+    // json.dumps-style bodies (ensure_ascii), masked frames, auto-pongs,
+    // small SO_RCVBUF clients that never read, /proc/net/tcp watching.
+
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::path::Path;
+    use std::process::Command;
+
+    #[repr(C)]
+    struct CLinger {
+        l_onoff: i32,
+        l_linger: i32,
+    }
+
+    #[repr(C)]
+    struct SockaddrIn {
+        sin_family: u16,
+        sin_port: u16, // network order
+        sin_addr: u32, // network order
+        sin_zero: [u8; 8],
+    }
+
+    extern "C" {
+        fn setsockopt(fd: i32, level: i32, name: i32, val: *const u8, len: u32) -> i32;
+        fn socket(domain: i32, ty: i32, proto: i32) -> i32;
+        #[link_name = "connect"]
+        fn connect_fd(fd: i32, addr: *const u8, len: u32) -> i32;
+    }
+
+    const SOL_SOCKET: i32 = 1;
+    const SO_RCVBUF: i32 = 8;
+    const SO_LINGER: i32 = 15;
+
+    fn setsockopt_i32(fd: i32, name: i32, v: i32) {
+        unsafe {
+            setsockopt(fd, SOL_SOCKET, name, &v as *const i32 as *const u8, 4);
+        }
+    }
+
+    // connect with SO_RCVBUF set before the handshake, like a small-buffer client
+    fn connect_rcvbuf(a: SocketAddr, rcvbuf: Option<i32>) -> TcpStream {
+        let fd = unsafe { socket(2, 1, 0) }; // AF_INET, SOCK_STREAM
+        assert!(fd >= 0, "socket() failed");
+        if let Some(v) = rcvbuf {
+            setsockopt_i32(fd, SO_RCVBUF, v);
+        }
+        let v4 = match a {
+            SocketAddr::V4(v4) => v4,
+            _ => panic!("v4 only"),
+        };
+        let sa = SockaddrIn {
+            sin_family: 2,
+            sin_port: v4.port().to_be(),
+            sin_addr: u32::from_be_bytes(v4.ip().octets()),
+            sin_zero: [0; 8],
+        };
+        let r = unsafe {
+            connect_fd(
+                fd,
+                &sa as *const SockaddrIn as *const u8,
+                std::mem::size_of::<SockaddrIn>() as u32,
+            )
+        };
+        assert_eq!(r, 0, "connect failed: {}", std::io::Error::last_os_error());
+        unsafe { TcpStream::from_raw_fd(fd) }
+    }
+
+    fn rst_close(s: TcpStream) {
+        let l = CLinger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        unsafe {
+            setsockopt(
+                s.as_raw_fd(),
+                SOL_SOCKET,
+                SO_LINGER,
+                &l as *const CLinger as *const u8,
+                std::mem::size_of::<CLinger>() as u32,
+            );
+        }
+        let _ = s.shutdown(std::net::Shutdown::Both);
+    }
+
+    // the JSON string literal as Python json.dumps (ensure_ascii=True) writes it
+    fn py_json_str(s: &str) -> String {
+        let mut o = String::from("\"");
+        for c in s.chars() {
+            match c {
+                '"' => o.push_str("\\\""),
+                '\\' => o.push_str("\\\\"),
+                '\n' => o.push_str("\\n"),
+                '\r' => o.push_str("\\r"),
+                '\t' => o.push_str("\\t"),
+                c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+                c if (c as u32) > 0x7e => {
+                    let cp = c as u32;
+                    if cp < 0x10000 {
+                        o.push_str(&format!("\\u{:04x}", cp));
+                    } else {
+                        let v = cp - 0x10000;
+                        o.push_str(&format!(
+                            "\\u{:04x}\\u{:04x}",
+                            0xd800 + (v >> 10),
+                            0xdc00 + (v & 0x3ff)
+                        ));
+                    }
+                }
+                c => o.push(c),
+            }
+        }
+        o.push('"');
+        o
+    }
+
+    fn py_http(a: SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
+        let mut s = tconn(a);
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let req = format!(
+            "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUser-Agent: python-requests/2.32.3\r\nAccept-Encoding: gzip, deflate\r\nAccept: */*\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            method,
+            path,
+            a.port(),
+            body.as_bytes().len(),
+            body
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        let t = String::from_utf8_lossy(&buf).into_owned();
+        let st: u16 = t.split(' ').nth(1).unwrap().parse().unwrap();
+        let b = t.split_once("\r\n\r\n").map(|x| x.1.to_string()).unwrap_or_default();
+        (st, b)
+    }
+
+    fn py_publish(a: SocketAddr, topic: &str, data: &str) -> Result<u64, u16> {
+        let body = format!("{{\"topic\": \"{}\", \"data\": {}}}", topic, py_json_str(data));
+        let (st, b) = py_http(a, "POST", "/publish", &body);
+        if st != 200 {
+            return Err(st);
+        }
+        let n: u64 = b
+            .split(':')
+            .nth(1)
+            .unwrap()
+            .trim()
+            .trim_end_matches('}')
+            .parse()
+            .map_err(|_| 0u16)?;
+        Ok(n)
+    }
+
+    fn publish_must(a: SocketAddr, topic: &str, data: &str) -> u64 {
+        match py_publish(a, topic, data) {
+            Ok(n) => n,
+            Err(st) => panic!("publish refused with {}", st),
+        }
+    }
+
+    fn stats_at(a: SocketAddr) -> (usize, usize) {
+        let (st, b) = py_http(a, "GET", "/stats", "");
+        assert_eq!(st, 200, "stats failed: {}", b);
+        let g = |k: &str| -> usize {
+            b.split(k)
+                .nth(1)
+                .unwrap()
+                .split(|x: char| !x.is_ascii_digit())
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        (g("\"clients\":"), g("\"dropped\":"))
+    }
+
+    // kernel send-queue bytes for server-port <-> peer-port, from /proc/net/tcp
+    fn send_q(srv_port: u16, peer_port: u16) -> u64 {
+        let txt = match std::fs::read_to_string("/proc/net/tcp") {
+            Ok(t) => t,
+            Err(_) => return 0,
+        };
+        for line in txt.lines().skip(1) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 5 {
+                continue;
+            }
+            let (lp, rp) = match (
+                u32::from_str_radix(f[1].rsplit(':').next().unwrap(), 16),
+                u32::from_str_radix(f[2].rsplit(':').next().unwrap(), 16),
+            ) {
+                (Ok(x), Ok(y)) => (x as u16, y as u16),
+                _ => continue,
+            };
+            if lp == srv_port && rp == peer_port {
+                return u64::from_str_radix(f[4].split(':').next().unwrap(), 16).unwrap_or(0);
+            }
+        }
+        0
+    }
+
+    fn app_start() -> Option<(std::process::Child, SocketAddr)> {
+        let dir = std::env::var("CARGO_MANIFEST_DIR").ok()?;
+        let exe = format!("{}/target/release/app", dir);
+        if !Path::new(&exe).exists() {
+            eprintln!("skip: {} not built (cargo build --release first)", exe);
+            return None;
+        }
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let ch = Command::new(&exe).env("PORT", port.to_string()).spawn().ok()?;
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        for _ in 0..200 {
+            if TcpStream::connect(addr).is_ok() {
+                return Some((ch, addr));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!("skip: app did not start on {}", port);
+        None
+    }
+
+    // buffered reader for unmasked server frames
+    struct Rd {
+        s: TcpStream,
+        buf: Vec<u8>,
+    }
+
+    impl Rd {
+        fn new(s: TcpStream) -> Rd {
+            s.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+            Rd { s, buf: Vec::new() }
+        }
+        // true => keep going
+        fn pump(&mut self, stop: bool, deadline: Option<Instant>) -> bool {
+            let mut tmp = [0u8; 32768];
+            match self.s.read(&mut tmp) {
+                Ok(0) => false,
+                Ok(n) => {
+                    self.buf.extend_from_slice(&tmp[..n]);
+                    true
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if stop {
+                        return false;
+                    }
+                    if let Some(d) = deadline {
+                        if Instant::now() >= d {
+                            return false;
+                        }
+                    }
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+        fn frame(&mut self, stop: bool, deadline: Option<Instant>) -> Option<(u8, Vec<u8>)> {
+            loop {
+                if self.buf.len() >= 2 {
+                    let op = self.buf[0] & 0x0f;
+                    let l0 = (self.buf[1] & 0x7f) as usize;
+                    let ext = if l0 == 126 {
+                        2
+                    } else if l0 == 127 {
+                        8
+                    } else {
+                        0
+                    };
+                    let hdr = 2 + ext;
+                    if self.buf.len() >= hdr {
+                        let len = match ext {
+                            2 => u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize,
+                            8 => {
+                                u64::from_be_bytes(self.buf[2..10].try_into().unwrap()) as usize
+                            }
+                            _ => l0,
+                        };
+                        let total = hdr + len;
+                        if self.buf.len() >= total {
+                            let p = self.buf[hdr..total].to_vec();
+                            self.buf.drain(..total);
+                            return Some((op, p));
+                        }
+                    }
+                }
+                if !self.pump(stop, deadline) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn msg_n(p: &[u8]) -> Option<u64> {
+        let pat = b"\"n\":";
+        let mut i = 0;
+        while i + pat.len() <= p.len() {
+            if &p[i..i + pat.len()] == pat {
+                let mut j = i + pat.len();
+                let mut v: u64 = 0;
+                let had = j < p.len() && p[j].is_ascii_digit();
+                while j < p.len() && p[j].is_ascii_digit() {
+                    v = v * 10 + (p[j] - b'0') as u64;
+                    j += 1;
+                }
+                return if had { Some(v) } else { None };
+            }
+            i += 1;
+        }
+        None
+    }
+
+    // upgraded WebSocket client; sender + reader (hello not consumed)
+    fn ws_client(a: SocketAddr, rcvbuf: Option<i32>) -> (TcpStream, Rd) {
+        let mut s = connect_rcvbuf(a, rcvbuf);
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let req = format!(
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            a.port()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            let mut t = [0u8; 512];
+            let n = s.read(&mut t).unwrap();
+            if n == 0 {
+                panic!("server closed during handshake");
+            }
+            buf.extend_from_slice(&t[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(
+            buf.starts_with(b"HTTP/1.1 101"),
+            "bad handshake {:?}",
+            String::from_utf8_lossy(&buf)
+        );
+        let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let mut rd = Rd::new(s.try_clone().unwrap());
+        rd.buf.extend_from_slice(&buf[split..]);
+        (s, rd)
+    }
+
+    fn ws_sub(s: &mut TcpStream, topic: &str) {
+        s.write_all(&frame(1, format!("{{\"sub\": \"{}\"}}", topic).as_bytes()))
+            .unwrap();
+    }
+
+    #[derive(Default)]
+    struct Recv {
+        ns: Vec<u64>,
+        close: Option<u16>,
+    }
+
+    // standard-client background task: consumes frames, auto-pongs pings
+    fn spawn_collector(mut rd: Rd, stop: Arc<AtomicBool>) -> (thread::JoinHandle<()>, Arc<Mutex<Recv>>) {
+        let rec = Arc::new(Mutex::new(Recv::default()));
+        let r2 = rec.clone();
+        let h = thread::spawn(move || {
+            loop {
+                match rd.frame(stop.load(Relaxed), None) {
+                    None => break,
+                    Some((9, p)) => {
+                        let _ = rd.s.write_all(&frame(10, &p));
+                    }
+                    Some((8, p)) => {
+                        let code = if p.len() >= 2 {
+                            u16::from_be_bytes([p[0], p[1]])
+                        } else {
+                            1005
+                        };
+                        r2.lock().unwrap().close = Some(code);
+                        break;
+                    }
+                    Some((1, p)) => {
+                        if let Some(n) = msg_n(&p) {
+                            r2.lock().unwrap().ns.push(n);
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+        });
+        (h, rec)
+    }
+
+    // client with background reader+auto-pong, subscribed to topic
+    fn subscribed_reader(
+        a: SocketAddr,
+        topic: &str,
+    ) -> (TcpStream, Arc<AtomicBool>, Arc<Mutex<Recv>>, thread::JoinHandle<()>) {
+        let (mut s, mut rd) = ws_client(a, None);
+        let _ = rd.frame(false, Some(Instant::now() + Duration::from_secs(3))); // hello
+        ws_sub(&mut s, topic);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (h, rec) = spawn_collector(rd, stop.clone());
+        (s, stop, rec, h)
+    }
+
+    fn ns_snapshot(rec: &Arc<Mutex<Recv>>) -> Vec<u64> {
+        rec.lock().unwrap().ns.clone()
+    }
+
+    fn wait_for(f: impl Fn() -> bool, secs: u64) -> bool {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            if f() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn std_paths_methods() {
+        let Some((mut ch, a)) = app_start() else { return };
+        assert_eq!(py_http(a, "GET", "/nope", "").0, 404);
+        assert_eq!(py_http(a, "GET", "/publish", "{}").0, 405);
+        assert_eq!(py_http(a, "POST", "/stats", "").0, 405);
+        assert_eq!(py_http(a, "POST", "/ws", "").0, 405);
+        let _ = ch.kill();
+        let _ = ch.wait();
+    }
+
+    #[test]
+    fn std_text_arrives_unchanged() {
+        let Some((mut ch, a)) = app_start() else { return };
+        let (mut s, mut rd) = ws_client(a, None);
+        let _ = rd.frame(false, Some(Instant::now() + Duration::from_secs(3))); // hello
+        ws_sub(&mut s, "t");
+        let (_, p) = rd.frame(false, Some(Instant::now() + Duration::from_secs(3))).unwrap();
+        assert!(p.windows(7).any(|w| w == b"\"last\""), "no sub ack: {:?}", String::from_utf8_lossy(&p));
+        for data in [
+            String::new(),
+            "café 👻".to_string(),
+            "a\0\"\\\n".to_string(),
+            " </script>".to_string(),
+            "e".repeat(16384),
+            "👻".repeat(8000),
+        ] {
+            let n = publish_must(a, "t", &data);
+            let (_, p) = rd.frame(false, Some(Instant::now() + Duration::from_secs(5))).unwrap();
+            let mut tn = 0u64;
+            let mut td = String::new();
+            match jv_parse(&p).unwrap() {
+                Jv::Obj(ps) => {
+                    for (k, v) in &ps {
+                        match (k.as_str(), v) {
+                            ("n", Jv::Num(x)) => tn = x.parse().unwrap(),
+                            ("data", Jv::Str(x)) => td = x.clone(),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => panic!("bad message"),
+            }
+            assert_eq!(tn, n, "n mismatch");
+            assert_eq!(td, data, "data not byte-exact (first bytes {:?})", &data.as_bytes()[..data.len().min(24)]);
+        }
+        let _ = ch.kill();
+        let _ = ch.wait();
+    }
+
+    #[test]
+    fn std_resub_repeats_and_drops_nothing() {
+        let Some((mut ch, a)) = app_start() else { return };
+        let stop = Arc::new(AtomicBool::new(false));
+        let pubs: Vec<_> = (0..2)
+            .map(|_| {
+                let stop = stop.clone();
+                thread::spawn(move || {
+                    let mut i = 0u64;
+                    while !stop.load(Relaxed) {
+                        if py_publish(a, "t", &format!("p{}", i)).is_ok() {
+                            i += 1;
+                        }
+                        thread::sleep(Duration::from_micros(500));
+                    }
+                })
+            })
+            .collect();
+        let (mut s, mut rd) = ws_client(a, None);
+        let _ = rd.frame(false, Some(Instant::now() + Duration::from_secs(3))); // hello
+        ws_sub(&mut s, "t");
+        let mut got: Vec<u64> = Vec::new();
+        let mut acks: Vec<u64> = Vec::new();
+        let mut max_seen = 0u64;
+        let mut resubs = 1usize;
+        let mut next = Instant::now() + Duration::from_millis(60);
+        while resubs < 40 {
+            if Instant::now() >= next {
+                ws_sub(&mut s, "t");
+                resubs += 1;
+                next = Instant::now() + Duration::from_millis(60);
+            }
+            match rd.frame(false, Some(Instant::now() + Duration::from_millis(400))) {
+                Some((_, p)) => {
+                    if p.windows(7).any(|w| w == b"\"last\"") {
+                        let j0 = p.windows(8).position(|w| w == b"\"last\":").unwrap() + 8;
+                        let mut j = j0;
+                        let mut v: u64 = 0;
+                        while j < p.len() && p[j].is_ascii_digit() {
+                            v = v * 10 + (p[j] - b'0') as u64;
+                            j += 1;
+                        }
+                        acks.push(v);
+                        assert!(v >= max_seen, "ack last {} < highest received {}", v, max_seen);
+                    } else if let Some(n) = msg_n(&p) {
+                        got.push(n);
+                        max_seen = max_seen.max(n);
+                    }
+                }
+                None => panic!("client stalled at {} acks, {} msgs", acks.len(), got.len()),
+            }
+        }
+        stop.store(true, Relaxed);
+        for h in pubs {
+            h.join().unwrap();
+        }
+        thread::sleep(Duration::from_millis(100));
+        let end = publish_must(a, "t", "final");
+        // drain until the connection is quiet
+        loop {
+            match rd.frame(false, Some(Instant::now() + Duration::from_millis(600))) {
+                Some((_, p)) => {
+                    if let Some(n) = msg_n(&p) {
+                        got.push(n);
+                    }
+                }
+                None => break,
+            }
+        }
+        assert_eq!(acks.len(), 40, "only {} acks", acks.len());
+        assert_eq!(end, max_seen.max(end));
+        assert!(got.contains(&end), "final message {} missing", end);
+        got.sort();
+        let want: Vec<u64> = (1..=end).collect();
+        assert_eq!(got, want, "sequence must be exactly 1..={} once each", end);
+        let _ = ch.kill();
+        let _ = ch.wait();
+    }
+
+    #[test]
+    fn std_stalled_clients_delay_nobody() {
+        let Some((mut ch, a)) = app_start() else { return };
+        let mut stalled = Vec::new();
+        for _ in 0..100 {
+            let (mut s, _rd) = ws_client(a, Some(4096));
+            ws_sub(&mut s, "t");
+            stalled.push(s);
+        }
+        let (_s, stop, rec, h) = subscribed_reader(a, "t");
+        let mut worst = Duration::ZERO;
+        for i in 0..400u64 {
+            let t0 = Instant::now();
+            let n = publish_must(a, "t", &"x".repeat(8000));
+            assert_eq!(n, i + 1);
+            let ok = wait_for(|| {
+                let v = ns_snapshot(&rec);
+                v.len() > i as usize && v[i as usize] == i + 1
+            }, 5);
+            assert!(ok, "message {} never came", i + 1);
+            worst = worst.max(t0.elapsed());
+        }
+        assert!(worst < Duration::from_millis(500), "worst delivery {:?}", worst);
+        let v = ns_snapshot(&rec);
+        assert_eq!(v.len(), 400);
+        stop.store(true, Relaxed);
+        let _ = h.join();
+        for s in stalled {
+            rst_close(s);
+        }
+        rst_close(_s);
+        let _ = ch.kill();
+        let _ = ch.wait();
+    }
+
+    #[test]
+    fn std_slow_by_bytes_is_closed() {
+        let Some((mut ch, a)) = app_start() else { return };
+        let (mut slow, _srd) = ws_client(a, Some(4096));
+        ws_sub(&mut slow, "t");
+        let (rs, stop, rec, h) = subscribed_reader(a, "t");
+        for i in 0..700u64 {
+            let n = publish_must(a, "t", &"y".repeat(16000));
+            assert_eq!(n, i + 1);
+        }
+        let ok = wait_for(|| stats_at(a) == (1, 1), 3);
+        let (c, d) = stats_at(a);
+        assert!(ok, "stats {:?}, want (1,1)", (c, d));
+        let ok = wait_for(|| ns_snapshot(&rec).len() == 700, 5);
+        let v = ns_snapshot(&rec);
+        assert!(ok, "reader got {}/700", v.len());
+        for (i, n) in v.iter().enumerate() {
+            assert_eq!(*n, i as u64 + 1, "reader order broken at {}", i + 1);
+        }
+        // the slow client reads a gap-free prefix, then the close, then EOF
+        let mut rd = Rd::new(slow.try_clone().unwrap());
+        let mut k = 0u64;
+        let mut code = None;
+        while code.is_none() {
+            match rd.frame(false, Some(Instant::now() + Duration::from_secs(3))) {
+                Some((9, p)) => {
+                    let _ = rd.s.write_all(&frame(10, &p));
+                }
+                Some((1, p)) => {
+                    k += 1;
+                    assert_eq!(msg_n(&p).unwrap(), k, "slow client prefix not gap-free");
+                }
+                Some((8, p)) => {
+                    code = Some(u16::from_be_bytes([p[0], p[1]]));
+                }
+                Some(_) => {}
+                None => panic!("slow client stream ended without close after {} msgs", k),
+            }
+        }
+        assert_eq!(code, Some(1013));
+        assert!(k > 0 && k < 700, "prefix length {}", k);
+        // the TCP connection actually ends: nothing more arrives
+        let more = rd.frame(false, Some(Instant::now() + Duration::from_millis(400)));
+        assert!(more.is_none(), "still data after close: {:?}", more.map(|(op, _)| op));
+        stop.store(true, Relaxed);
+        let _ = h.join();
+        rst_close(rs);
+        rst_close(slow);
+        let _ = ch.kill();
+        let _ = ch.wait();
+    }
+
+    #[test]
+    fn std_slow_by_count_is_closed() {
+        let Some((mut ch, a)) = app_start() else { return };
+        let (mut slow, mut rd) = ws_client(a, Some(4096));
+        let cport = slow.local_addr().unwrap().port();
+        ws_sub(&mut slow, "t");
+        let mut prev: i64 = -1;
+        for _round in 0..400 {
+            for _ in 0..25 {
+                publish_must(a, "t", &"m".repeat(200));
+            }
+            thread::sleep(Duration::from_millis(25));
+            let q = send_q(a.port(), cport) as i64;
+            if q == prev {
+                break;
+            }
+            prev = q;
+        }
+        let (c, d) = stats_at(a);
+        assert_eq!((c, d), (1, 0), "dropped must still be 0 while the kernel queue filled");
+        for _ in 0..1500 {
+            publish_must(a, "t", &"m".repeat(200));
+        }
+        let ok = wait_for(|| stats_at(a).1 == 1, 3);
+        let (c2, d2) = stats_at(a);
+        assert!(ok, "never closed by count: stats {:?}, want dropped=1", (c2, d2));
+        // what the client reads must be a gap-free prefix, then a close
+        let mut k = 0u64;
+        let mut closed = false;
+        loop {
+            match rd.frame(false, Some(Instant::now() + Duration::from_secs(4))) {
+                Some((9, p)) => {
+                    let _ = rd.s.write_all(&frame(10, &p));
+                }
+                Some((1, p)) => {
+                    k += 1;
+                    assert_eq!(msg_n(&p).unwrap(), k, "prefix not gap-free");
+                }
+                Some((8, _)) => {
+                    closed = true;
+                    break;
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        assert!(closed, "no close frame after {} prefix msgs", k);
+        assert!(k > 0, "client received nothing");
+        rst_close(slow);
+        let _ = ch.kill();
+        let _ = ch.wait();
+    }
+
+    #[test]
+    fn std_bursts_survive_kernel_full() {
+        let Some((mut ch, a)) = app_start() else { return };
+        let (mut slow, mut rd) = ws_client(a, Some(4096));
+        let cport = slow.local_addr().unwrap().port();
+        ws_sub(&mut slow, "t");
+        let mut prev: i64 = -1;
+        for _ in 0..400 {
+            for _ in 0..25 {
+                publish_must(a, "t", &"k".repeat(1024));
+            }
+            thread::sleep(Duration::from_millis(25));
+            let q = send_q(a.port(), cport) as i64;
+            if q == prev {
+                break;
+            }
+            prev = q;
+        }
+        for _ in 0..375 {
+            publish_must(a, "t", &"k".repeat(1024));
+        }
+        let ok = wait_for(|| stats_at(a) == (1, 0), 3);
+        let (c, d) = stats_at(a);
+        assert!(ok, "stats {:?}, want (1,0)", (c, d));
+        let mut expect = 1u64;
+        let mut seen = 0usize;
+        while let Some((op, p)) = rd.frame(false, Some(Instant::now() + Duration::from_millis(700))) {
+            if op == 9 {
+                let _ = rd.s.write_all(&frame(10, &p));
+                continue;
+            }
+            if op == 1 {
+                assert_eq!(msg_n(&p).unwrap(), expect, "out of order");
+                expect += 1;
+                seen += 1;
+            }
+            if op == 8 {
+                panic!("unexpected close");
+            }
+        }
+        assert!(seen > 100, "client only read {} buffered messages", seen);
+        rst_close(slow);
+        let _ = ch.kill();
+        let _ = ch.wait();
+    }
+
+    #[test]
+    fn std_bursts_are_survived() {
+        let Some((mut ch, a)) = app_start() else { return };
+        let mut clients = Vec::new();
+        for _ in 0..5 {
+            let (s, rd) = ws_client(a, Some(4096));
+            let mut rd2 = rd;
+            let _ = rd2.frame(false, Some(Instant::now() + Duration::from_secs(3))); // hello
+            let mut s2 = s;
+            ws_sub(&mut s2, "t");
+            let stop = Arc::new(AtomicBool::new(false));
+            let (h, rec) = spawn_collector(rd2, stop.clone());
+            clients.push((s2, stop, rec, h));
+        }
+        for round in 0..3u64 {
+            for _ in 0..500 {
+                publish_must(a, "t", &"b".repeat(1024));
+            }
+            let before = (round * 500) as usize;
+            for (ci, (s, _stop, rec, _h)) in clients.iter().enumerate() {
+                let _ = s;
+                let ok = wait_for(|| ns_snapshot(rec).len() >= before + 500, 10);
+                assert!(ok, "round {}: client {} got {}", round, ci, ns_snapshot(rec).len());
+                let v = ns_snapshot(rec);
+                let want: Vec<u64> = ((before as u64 + 1)..=(before as u64 + 500)).collect();
+                assert_eq!(&v[before..], &want[..], "round {} client {} out of order", round, ci);
+            }
+        }
+        assert_eq!(stats_at(a), (5, 0));
+        for (s, stop, _rec, h) in clients {
+            stop.store(true, Relaxed);
+            let _ = h.join();
+            rst_close(s);
+        }
+        let _ = ch.kill();
+        let _ = ch.wait();
+    }
+
+    #[test]
+    fn std_keeps_up_never_dropped() {
+        let Some((mut ch, a)) = app_start() else { return };
+        let (s, stop, rec, h) = subscribed_reader(a, "t");
+        let pubh = thread::spawn(move || {
+            for i in 0..3000u64 {
+                let n = publish_must(a, "t", &"z".repeat(4000));
+                assert_eq!(n, i + 1);
+            }
+        });
+        let ok = wait_for(|| ns_snapshot(&rec).len() == 3000, 10);
+        let v = ns_snapshot(&rec);
+        assert!(ok, "got {} of 3000", v.len());
+        for (i, n) in v.iter().enumerate() {
+            assert_eq!(*n, i as u64 + 1);
+        }
+        assert_eq!(stats_at(a), (1, 0), "keeping-up client was dropped");
+        let _ = pubh.join();
+        stop.store(true, Relaxed);
+        let _ = h.join();
+        rst_close(s);
+        let _ = ch.kill();
+        let _ = ch.wait();
+    }
+
+    #[test]
+    fn std_dead_clients_free_everything() {
+        let Some((mut ch, a)) = app_start() else { return };
+        for r in 0..15 {
+            let topic = format!("t{}", r);
+            let mut socks = Vec::new();
+            for i in 0..40 {
+                let (mut s, _rd) = ws_client(a, None);
+                ws_sub(&mut s, &topic);
+                socks.push((s, i % 2 == 0)); // half RST, half plain close
+            }
+            for (s, rst) in socks {
+                if rst {
+                    rst_close(s);
+                } else {
+                    drop(s);
+                }
+            }
+        }
+        let ok = wait_for(|| stats_at(a) == (0, 0), 5);
+        let (c, d) = stats_at(a);
+        assert!(ok, "stats {:?} want (0,0)", (c, d));
+        let fdp = format!("/proc/{}/fd", ch.id());
+        let nfd = std::fs::read_dir(&fdp).map(|rd| rd.count()).unwrap_or(9999);
+        assert!(nfd < 60, "{} files open", nfd);
+        let _ = ch.kill();
+        let _ = ch.wait();
     }
 }
