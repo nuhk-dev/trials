@@ -23,7 +23,7 @@ func newRealServer(t *testing.T) (*hub, string) {
 		t.Fatalf("listen: %v", err)
 	}
 	go srv.Serve(ln)
-	t.Cleanup(srv.Close)
+	t.Cleanup(func() { srv.Close() })
 	return h, "http://" + ln.Addr().String()
 }
 
