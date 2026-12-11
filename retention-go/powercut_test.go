@@ -150,7 +150,7 @@ func TestPowerCutKeepsAnsweredHolds(t *testing.T) {
 	mu.Lock()
 	n := len(answered)
 	mu.Unlock()
-	t.Logf("answered 200 before the cut: %d", n)
+	t.Logf("answered 200 before the kill: %d", n)
 
 	c2 := startChild(t, video, state, clock)
 	defer c2.kill(t)
