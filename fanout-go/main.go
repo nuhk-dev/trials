@@ -22,6 +22,23 @@ const (
 
 var topicRe = regexp.MustCompile(`^[a-z0-9.\-]{1,60}$`)
 
+// requestReadTimeout bounds rule 9: a connection that has not finished its
+// HTTP request within 10 s is closed, whether it stalls before sending any
+// byte, mid-header, or mid-body. ReadHeaderTimeout alone resets the deadline
+// once the headers are in, so a stalled body would hang the handler forever;
+// ReadTimeout covers the whole request including the body, and IdleTimeout
+// (not ReadTimeout) keeps governing keep-alive waits between requests.
+const requestReadTimeout = 10 * time.Second
+
+func newHTTPServer(h *hub) *http.Server {
+	return &http.Server{
+		Handler:           h.handler(),
+		ReadHeaderTimeout: requestReadTimeout,
+		ReadTimeout:       requestReadTimeout,
+		IdleTimeout:       120 * time.Second,
+	}
+}
+
 func main() {
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -32,11 +49,7 @@ func main() {
 		log.Fatalf("listen: %v", err)
 	}
 	h := newHub()
-	srv := &http.Server{
-		Handler:           h.handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
+	srv := newHTTPServer(h)
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("serve: %v", err)
@@ -94,6 +107,11 @@ func httpErr(w http.ResponseWriter, code int) {
 }
 
 func (h *hub) handlePublish(w http.ResponseWriter, r *http.Request) {
+	// Belt for rule 9 on top of Server.ReadTimeout: the body must not be
+	// able to stall this handler past the request window. Without this, a
+	// client that sends headers and then stops mid-body holds the
+	// connection open forever.
+	http.NewResponseController(w).SetReadDeadline(time.Now().Add(requestReadTimeout))
 	var req publishReq
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if err := dec.Decode(&req); err != nil {

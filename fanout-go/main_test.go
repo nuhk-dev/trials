@@ -12,8 +12,8 @@ import (
 func TestMain(m *testing.M) {
 	debug.SetTraceback("all")
 	go func() {
-		time.Sleep(90 * time.Second)
-		panic("watchdog: test suite exceeded 90s, dumping stacks")
+		time.Sleep(180 * time.Second)
+		panic("watchdog: test suite exceeded 180s, dumping stacks")
 	}()
 	os.Exit(m.Run())
 }

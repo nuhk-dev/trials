@@ -179,11 +179,19 @@ func (tc *testConn) readFrame() (bool, byte, []byte) {
 }
 
 // readMessage assembles text messages, answering pings and ignoring pongs.
+// The 10 s budget is absolute so ping replies cannot extend it forever.
 func (tc *testConn) readMessage() string {
 	tc.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
 	for {
-		fin, op, p := tc.readFrame()
+		if !time.Now().Before(deadline) {
+			tc.t.Fatalf("no message within 10s")
+		}
+		tc.conn.SetReadDeadline(deadline)
+		fin, op, p := tc.readFrameNoDeadline()
 		switch op {
+		case 0xFF:
+			tc.t.Fatalf("connection ended while waiting for a message")
 		case 0x9:
 			tc.writeRaw(buildFrame(true, 0xA, 0, true, -1, p, testKey))
 		case 0xA:
@@ -212,14 +220,19 @@ func (tc *testConn) readHello() string {
 }
 
 // readClose expects a close frame (skipping pings) and returns its code.
+// The 5 s budget is absolute: pings answered inside it cannot extend it.
 func (tc *testConn) readClose() int {
 	tc.t.Helper()
-	tc.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	deadline := time.Now().Add(5 * time.Second)
 	for {
-		_, op, p := tc.readFrameNoFatal()
+		if !time.Now().Before(deadline) {
+			tc.t.Fatalf("expected close, timed out")
+		}
+		tc.conn.SetReadDeadline(deadline)
+		_, op, p := tc.readFrameNoDeadline()
 		switch op {
 		case 0xFF:
-			tc.t.Fatalf("expected close, got EOF")
+			tc.t.Fatalf("expected close, got EOF/timeout")
 		case 0x9:
 			tc.writeRaw(buildFrame(true, 0xA, 0, true, -1, p, testKey))
 		case 0xA:
@@ -236,6 +249,12 @@ func (tc *testConn) readClose() int {
 
 func (tc *testConn) readFrameNoFatal() (bool, byte, []byte) {
 	tc.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	return tc.readFrameNoDeadline()
+}
+
+// readFrameNoDeadline reads one frame without touching the read deadline,
+// for callers that arm an absolute deadline across several frames.
+func (tc *testConn) readFrameNoDeadline() (bool, byte, []byte) {
 	var hdr [2]byte
 	if _, err := readFull(tc.br, hdr[:]); err != nil {
 		return false, 0xFF, nil
@@ -246,25 +265,36 @@ func (tc *testConn) readFrameNoFatal() (bool, byte, []byte) {
 	switch n {
 	case 126:
 		var e [2]byte
-		readFull(tc.br, e[:])
+		if _, err := readFull(tc.br, e[:]); err != nil {
+			return false, 0xFF, nil
+		}
 		n = int(binary.BigEndian.Uint16(e[:]))
 	case 127:
 		var e [8]byte
-		readFull(tc.br, e[:])
+		if _, err := readFull(tc.br, e[:]); err != nil {
+			return false, 0xFF, nil
+		}
 		n = int(binary.BigEndian.Uint64(e[:]))
 	}
 	p := make([]byte, n)
 	if n > 0 {
-		readFull(tc.br, p)
+		if _, err := readFull(tc.br, p); err != nil {
+			return false, 0xFF, nil
+		}
 	}
 	return fin, op, p
 }
 
 // readCloseOrEOF returns (code, true) on close, (-1, false) on abrupt EOF.
+// The 5 s budget is absolute.
 func (tc *testConn) readCloseOrEOF() (int, bool) {
-	tc.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	deadline := time.Now().Add(5 * time.Second)
 	for {
-		fin, op, p := tc.readFrameNoFatal()
+		if !time.Now().Before(deadline) {
+			return -1, false
+		}
+		tc.conn.SetReadDeadline(deadline)
+		fin, op, p := tc.readFrameNoDeadline()
 		switch {
 		case op == 0xFF:
 			return -1, false
@@ -296,11 +326,17 @@ func readFull(r *bufio.Reader, p []byte) (int, error) {
 
 var errNoData = errors.New("no data")
 
-// expectNoMessage asserts nothing arrives within d (ignoring pings).
+// expectNoMessage asserts nothing arrives within d (ignoring pings). The
+// deadline is absolute: answering a ping must not extend the window, or a
+// server that pings every 2 s would keep this looping forever.
 func (tc *testConn) expectNoMessage(d time.Duration) error {
-	tc.conn.SetReadDeadline(time.Now().Add(d))
+	deadline := time.Now().Add(d)
 	for {
-		fin, op, p := tc.readFrameNoFatal()
+		if !time.Now().Before(deadline) {
+			return nil
+		}
+		tc.conn.SetReadDeadline(deadline)
+		fin, op, p := tc.readFrameNoDeadline()
 		if op == 0xFF {
 			return nil // read error/timeout: nothing came
 		}
