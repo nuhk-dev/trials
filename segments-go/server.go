@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"log"
 	"net"
+	"os"
 	"path/filepath"
 	"sync"
 	"time"
@@ -54,6 +55,13 @@ func (s *server) handle(nc net.Conn, ready <-chan struct{}) {
 		}
 		s.mu.Unlock()
 		cc.closeSeg()
+		// A camera whose segment could never be created (disk full from
+		// the first frame) must not leave an empty directory behind.
+		if cc.reg {
+			if d, err := os.ReadDir(filepath.Join(s.dir, cc.cam)); err == nil && len(d) == 0 {
+				os.Remove(filepath.Join(s.dir, cc.cam))
+			}
+		}
 		nc.Close()
 	}()
 	br := bufio.NewReaderSize(nc, 1<<20)
@@ -72,7 +80,9 @@ func (s *server) handle(nc net.Conn, ready <-chan struct{}) {
 			if err != nil {
 				return
 			}
+			cc.mu.Lock()
 			cc.cam, cc.epoch, cc.width, cc.height = hi.camera, hi.epoch, hi.width, hi.height
+			cc.mu.Unlock()
 			s.mu.Lock()
 			old := s.cams[cc.cam]
 			s.cams[cc.cam] = cc
@@ -147,6 +157,13 @@ func (cc *camConn) handleFrame(b []byte) bool {
 		seg.appendSample(au, pts, key)
 		if seg.pendBytes >= flushBytes {
 			seg.flush()
+		}
+		if seg.pendBytes > maxPendBytes {
+			// The disk stayed full too long to buffer everything in
+			// memory: end this segment at its committed fragments and
+			// resume at the next keyframe, so a written file never has a
+			// hole of lost frames inside it.
+			cc.closeSegLocked()
 		}
 	}
 	return true

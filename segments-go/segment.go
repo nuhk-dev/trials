@@ -16,11 +16,29 @@ import (
 const (
 	flushInterval = 500 * time.Millisecond
 	flushBytes    = 512 << 10
+	// While the disk is full frames are buffered in memory; only past this
+	// cap are they lost, and then the segment is ended so no hole of lost
+	// frames can appear inside a written file.
+	maxPendBytes  = 10 << 20
 	defaultDur    = 3600 // PTS ticks, for a frame that is alone in its timeline
 	pts5s         = 450000
 	pts60s        = 5400000
 	pts2s         = 180000
 )
+
+// diskFile is what a segment needs from a file; *os.File implements it, and
+// tests can substitute a failing one to simulate a full disk.
+type diskFile interface {
+	io.Writer
+	io.Seeker
+	Truncate(size int64) error
+	Sync() error
+	Close() error
+}
+
+var createFile = func(path string) (diskFile, error) {
+	return os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+}
 
 var tmpSeq atomic.Uint64
 
@@ -35,7 +53,7 @@ type segment struct {
 	prevOK   bool
 
 	seq       uint32 // fragments committed so far (mfhd sequence numbers)
-	f         *os.File
+	f         diskFile
 	path      string
 	committed int64  // bytes of committed (written+fsynced) fragments
 	durSum    uint64 // sum of durations of committed samples
@@ -51,7 +69,7 @@ func newSegment(dir string, epoch uint64, width, height uint16, sps, pps []byte,
 	}
 	s := &segment{dir: dir, firstPTS: pts, lastPTS: pts, start: epoch + pts/90}
 	s.path = filepath.Join(dir, fmt.Sprintf(".s%d-%d", s.start, tmpSeq.Add(1)))
-	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	f, err := createFile(s.path)
 	if err != nil {
 		return nil, err
 	}
@@ -102,32 +120,23 @@ func (s *segment) prevDur() uint64 {
 	return defaultDur
 }
 
-// drop discards pending frames after a failed write; the file stays
-// consistent at the last committed fragment.
-func (s *segment) drop() {
-	s.err = true
-	s.pend = nil
-	s.pendBytes = 0
-}
-
-// rewind cuts the file back to the last committed fragment and repositions
-// the write offset there. Without the Seek the next write would land past
-// the truncated end and leave a hole of zero bytes in the file.
-func (s *segment) rewind() bool {
+// truncateBack cuts a torn tail left by a failed write back to the last
+// committed fragment and repositions the write offset there. Without the
+// Seek the next write would land past the truncated end and leave a hole of
+// zero bytes in the file. The pending frames stay buffered: a frame is lost
+// only when it can never be written, not because one write attempt failed,
+// so the same samples are retried at the next flush. That keeps the written
+// stream contiguous from the first frame, hence the first fragment's tfdt 0.
+func (s *segment) truncateBack() {
 	if err := s.f.Truncate(s.committed); err != nil {
-		s.drop()
-		return false
+		s.err = true
+		return
 	}
 	if _, err := s.f.Seek(s.committed, io.SeekStart); err != nil {
-		s.drop()
-		return false
-	}
-	if err := s.f.Sync(); err != nil {
-		s.drop()
-		return false
+		s.err = true
+		return
 	}
 	s.err = false
-	return true
 }
 
 // writeOut commits pending samples as one moof+mdat and fsyncs it. With
@@ -138,8 +147,11 @@ func (s *segment) writeOut(all bool) {
 	if s == nil || s.f == nil {
 		return
 	}
-	if s.err && !s.rewind() {
-		return
+	if s.err {
+		s.truncateBack()
+		if s.err {
+			return
+		}
 	}
 	wrote := s.pend
 	if !all {
@@ -160,17 +172,13 @@ func (s *segment) writeOut(all bool) {
 	}
 	frag := buildFragment(s.seq+1, uint32(wrote[0].pts-s.firstPTS), wrote)
 	if _, err := s.f.Write(frag); err != nil {
-		s.drop()
+		s.truncateBack()
 		return
 	}
 	s.committed += int64(len(frag))
 	if err := s.f.Sync(); err != nil {
 		s.committed -= int64(len(frag))
-		s.err = true
-		if err2 := s.f.Truncate(s.committed); err2 == nil {
-			s.f.Seek(s.committed, io.SeekStart)
-		}
-		s.drop()
+		s.truncateBack()
 		return
 	}
 	s.seq++
@@ -195,19 +203,34 @@ func (s *segment) close(d uint64) {
 		}
 		s.pend[n-1].dur = uint32(d)
 	}
-	s.writeOut(true)
-	// If the disk was still full, keep cutting the file back to the last
-	// committed fragment: it must never get its name with a torn tail.
-	for tries := 0; s.err && tries < 10; tries++ {
-		s.rewind()
+	// The disk may be full: keep the pending frames buffered and retry
+	// committing them, cutting any torn tail away first, until space
+	// returns (a few seconds); recording has to resume within 2 s of that.
+	for tries := 0; tries < 12; tries++ {
+		if s.err {
+			s.truncateBack()
+		}
 		if !s.err {
-			break
+			s.writeOut(true)
+			if !s.err && len(s.pend) == 0 {
+				break
+			}
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
 	if s.seq == 0 {
+		// Nothing ever got committed: nothing was recorded from this
+		// segment, so the file is removed rather than named.
 		s.f.Close()
 		os.Remove(s.path)
+		s.f = nil
+		return
+	}
+	if s.err || len(s.pend) > 0 {
+		// Still no space to cut a torn tail: never give a damaged file a
+		// name. The temp keeps its frames; recovery renames it cleanly
+		// after the next start, once the disk has room again.
+		s.f.Close()
 		s.f = nil
 		return
 	}
