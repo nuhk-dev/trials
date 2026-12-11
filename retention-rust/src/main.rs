@@ -19,7 +19,6 @@ mod state;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,7 +33,6 @@ struct App {
     clock_file: PathBuf,
     mem: RwLock<AppState>,
     mutate: Mutex<()>,
-    seq: AtomicUsize,
     status_cache: Mutex<Option<(Instant, String)>>,
 }
 
@@ -275,6 +273,15 @@ fn err(s: &str) -> String {
     format!("{{\"error\":\"{}\"}}", s)
 }
 
+fn lock_mutate(app: &App) -> std::sync::MutexGuard<'_, ()> {
+    let t0 = Instant::now();
+    let g = app.mutate.lock().unwrap_or_else(|e| e.into_inner());
+    if t0.elapsed() > Duration::from_millis(100) {
+        eprintln!("app {}: mutate lock waited {}ms", std::process::id(), t0.elapsed().as_millis());
+    }
+    g
+}
+
 fn put_policy(app: &App, body: &[u8]) -> (u16, String) {
     let text = match std::str::from_utf8(body) {
         Ok(t) => t,
@@ -288,13 +295,13 @@ fn put_policy(app: &App, body: &[u8]) -> (u16, String) {
         Ok(p) => p,
         Err(_) => return (400, err("bad policy")),
     };
-    let _g = app.mutate.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = lock_mutate(app);
     if !app.classify() {
         return (503, err("state damaged"));
     }
     let mut st = app.mem_read().clone();
     st.policy = Some(policy);
-    if state::persist(&app.state_dir, &st, &app.seq).is_err() {
+    if state::persist(&app.state_dir, &st).is_err() {
         return (507, err("state disk full"));
     }
     *app.mem_write() = st;
@@ -329,7 +336,7 @@ fn put_hold(app: &App, body: &[u8]) -> (u16, String) {
     if from >= to {
         return (400, err("from < to required"));
     }
-    let _g = app.mutate.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = lock_mutate(app);
     if !app.classify() {
         return (503, err("state damaged"));
     }
@@ -342,7 +349,7 @@ fn put_hold(app: &App, body: &[u8]) -> (u16, String) {
     }
     let mut st = st;
     st.holds.insert(id.clone(), Hold { id, camera, from, to });
-    if state::persist(&app.state_dir, &st, &app.seq).is_err() {
+    if state::persist(&app.state_dir, &st).is_err() {
         return (507, err("state disk full"));
     }
     *app.mem_write() = st;
@@ -350,7 +357,7 @@ fn put_hold(app: &App, body: &[u8]) -> (u16, String) {
 }
 
 fn delete_hold(app: &App, id: &str) -> (u16, String) {
-    let _g = app.mutate.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = lock_mutate(app);
     if !app.classify() {
         return (503, err("state damaged"));
     }
@@ -361,7 +368,7 @@ fn delete_hold(app: &App, id: &str) -> (u16, String) {
     if st.holds.remove(id).is_none() {
         return (404, err("no such hold"));
     }
-    if state::persist(&app.state_dir, &st, &app.seq).is_err() {
+    if state::persist(&app.state_dir, &st).is_err() {
         return (507, err("state disk full"));
     }
     *app.mem_write() = st;
@@ -504,7 +511,22 @@ fn main() {
     // Bind first so connections are accepted long before 10 s, whatever the
     // state disk or the video tree look like.
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("cannot bind PORT");
+    eprintln!(
+        "app {}: bound {}",
+        std::process::id(),
+        listener.local_addr().map(|a| a.to_string()).unwrap_or_default()
+    );
 
+    // temp files of ours left by a cut mid-store; state.json is never one
+    if let Ok(rd) = std::fs::read_dir(&state_dir) {
+        for fe in rd.flatten() {
+            let n = fe.file_name();
+            let n = n.to_string_lossy();
+            if n.starts_with(".state.") && n.ends_with(".tmp") {
+                let _ = std::fs::remove_file(fe.path());
+            }
+        }
+    }
     let (init, _damaged) = match state::load(&state_dir) {
         Load::Good(st) => (st, false),
         Load::Missing => (AppState::default(), false),
@@ -516,7 +538,6 @@ fn main() {
         clock_file,
         mem: RwLock::new(init),
         mutate: Mutex::new(()),
-        seq: AtomicUsize::new(0),
         status_cache: Mutex::new(None),
     });
     {
@@ -531,7 +552,10 @@ fn main() {
                     let _ = handle_conn(s, a);
                 });
             }
-            Err(_) => thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                eprintln!("app {}: accept: {}", std::process::id(), e);
+                thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 }
@@ -560,7 +584,7 @@ mod tests {
 
     #[test]
     fn space_stops_at_reserve() {
-        static CTR: AtomicUsize = AtomicUsize::new(0);
+        static CTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "retsp-{}-{}",
             std::process::id(),
@@ -580,8 +604,7 @@ mod tests {
             policy: Some(Policy { reserve: 100, cams }),
             holds: Default::default(),
         };
-        let seq = AtomicUsize::new(0);
-        state::persist(&state, &st, &seq).unwrap();
+        state::persist(&state, &st).unwrap();
         // free stays 20 under the reserve through the first two deletes and is
         // then met: exactly the two oldest segments go, in order
         // (calls: initial check, still_short before deleting, once per delete)
@@ -592,7 +615,6 @@ mod tests {
             clock_file: clock,
             mem: RwLock::new(st),
             mutate: Mutex::new(()),
-            seq,
             status_cache: Mutex::new(None),
         };
         delete_pass_with_free(&app, &|| -> Option<u64> {

@@ -1,5 +1,6 @@
 # How it stays correct
-- Changes are fsynced before the 200: temp file, fsync, rename, dir fsync — a cut leaves the old or new file, never a torn one, and each is valid.
+- Changes are stored before the 200: fsynced temp file, rename, dir fsync — twice with identical bytes, and every sync/rename error is checked and answered as a failure, never ignored.
+- The double commit puts a change in two journal transactions, so losing the very last one still leaves it; the file is read back fresh and must match.
 - state.json's first line is the CRC32 of its JSON body: one changed byte, a missing end or an emptied file is detected.
 - On damage or before any policy: nothing deleted, changes 503, damaged file untouched, state "stopped"; the file is re-verified before every change and delete pass.
 - Every delete checks holds first (half-open intervals); an overlapping segment is never unlinked.
@@ -11,3 +12,4 @@
 - Non-segments (bad names, links, dirs, deeper paths, symlinked cameras) are never candidates; links are never followed.
 - Full state disk: 507, no memory change, deletion carries on from the last good records; recovers without restart.
 - Memory: records are small maps; the per-pass segment list for 60k segments is ~10 MB.
+- A cut mid-store can leave our own .state.*.tmp files; they are deleted at start, nothing else in the state dir is.

@@ -3,14 +3,14 @@
 // body that follows, so that one changed byte, a missing end or an emptied
 // file is detected (rule 6). Writes are atomic: temp file, fsync, rename,
 // fsync of the directory — a power cut leaves either the old file or the new
-// one, never a torn one.
+// one, never a torn one. The commit is done twice with identical bytes and
+// every sync error aborts it, so a change answered 200 is stored for good.
 
 use crate::json::{self, esc, Json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub fn crc32(data: &[u8]) -> u32 {
     let mut c = 0xFFFFFFFFu32;
@@ -193,26 +193,69 @@ pub fn to_json(st: &AppState) -> String {
     o
 }
 
-pub fn persist(dir: &Path, st: &AppState, seq: &AtomicUsize) -> std::io::Result<()> {
+fn fsync(f: &fs::File) -> std::io::Result<()> {
+    loop {
+        match f.sync_all() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn write_sync(p: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut f = fs::File::create(p)?;
+    loop {
+        match f.write_all(data) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    fsync(&f)
+}
+
+// tmp file -> state.json, with the directory fsynced: the rename is what
+// makes the new file visible, so the rename only counts as stored once the
+// directory sync succeeded. An error here is returned, never ignored.
+fn commit(dir: &Path, tmp: &Path) -> std::io::Result<()> {
+    fs::rename(tmp, state_path(dir))?;
+    let d = fs::File::open(dir)?;
+    fsync(&d)
+}
+
+// Store the records so that, once Ok is returned, they are on the state disk
+// whatever happens next. Bytes go to a temp file that is fsynced, then it is
+// renamed over state.json and the directory is fsynced (fsync of a file does
+// not make the rename durable; fsync of the directory does). Every sync and
+// rename error aborts with Err - a change is never answered as stored when
+// its sync failed. The commit is then done a second time with identical
+// bytes, so the records sit in two independent journal transactions and a
+// power cut that loses the very last one still leaves the change visible.
+// Finally the file is opened fresh and must match byte for byte.
+pub fn persist(dir: &Path, st: &AppState) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     let body = to_json(st);
     let crc = crc32(body.as_bytes());
     let content = format!("{:08x}\n{}", crc, body);
-    let n = seq.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".state.{}.{}.tmp", std::process::id(), n));
+    let data = content.as_bytes();
+    let pid = std::process::id();
+    let tmp1 = dir.join(format!(".state.{}.1.tmp", pid));
+    let tmp2 = dir.join(format!(".state.{}.2.tmp", pid));
     let r = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, state_path(dir))?;
-        if let Ok(d) = fs::File::open(dir) {
-            let _ = d.sync_all();
+        write_sync(&tmp1, data)?;
+        write_sync(&tmp2, data)?;
+        commit(dir, &tmp1)?;
+        commit(dir, &tmp2)?;
+        let back = fs::read(state_path(dir))?;
+        if back != data {
+            return Err(std::io::Error::from_raw_os_error(libc::EIO));
         }
         Ok(())
     })();
     if r.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&tmp1);
+        let _ = fs::remove_file(&tmp2);
     }
     r
 }
@@ -280,8 +323,7 @@ mod tests {
     #[test]
     fn persist_creates_and_overwrites() {
         let d = tmpdir("p");
-        let seq = AtomicUsize::new(0);
-        persist(&d, &AppState::default(), &seq).unwrap();
+        persist(&d, &AppState::default()).unwrap();
         match load(&d) {
             Load::Good(s) => assert!(s.is_default()),
             _ => panic!(),
@@ -291,11 +333,16 @@ mod tests {
             &json::parse(r#"{"reserve":5,"cameras":{"*":{"min":0,"max":1}}}"#).unwrap(),
         )
         .unwrap());
-        persist(&d, &st, &seq).unwrap();
+        persist(&d, &st).unwrap();
         match load(&d) {
             Load::Good(s) => assert_eq!(s, st),
             _ => panic!(),
         }
+        // the file left behind is exactly what a fresh reader must see, and
+        // no temp files survive a successful store
+        let bytes = fs::read(state_path(&d)).unwrap();
+        assert_eq!(bytes, format!("{:08x}\n{}", crc32(to_json(&st).as_bytes()), to_json(&st)).into_bytes());
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
         fs::remove_dir_all(&d).ok();
     }
 

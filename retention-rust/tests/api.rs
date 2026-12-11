@@ -6,8 +6,53 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+// One request exactly as a standard client library sends it: the body is
+// written the way Python json.dumps writes it (spaces after ':' and ','),
+// with the ordinary python-requests headers. Returns the status code.
+fn client_probe(port: u16, method: &str, path: &str, body: &str) -> String {
+    let mut s = match TcpStream::connect(("127.0.0.1", port)) {
+        Ok(s) => s,
+        Err(e) => return format!("connect:{}", e.kind()),
+    };
+    s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+    let req = format!(
+        "{} {} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        method,
+        path,
+        body.len(),
+        body
+    );
+    if let Err(e) = s.write_all(req.as_bytes()).and_then(|_| s.flush()) {
+        return format!("write:{}", e.kind());
+    }
+    let mut buf = Vec::new();
+    match s.read_to_end(&mut buf) {
+        Ok(_) => format!("ok:{}", String::from_utf8_lossy(&buf[..buf.len().min(24)]).replace("\r\n", "|")),
+        Err(e) => format!("readerr:{} bytes={}", e.kind(), buf.len()),
+    }
+}
+
+fn client_request(port: u16, method: &str, path: &str, body: &str) -> Option<u16> {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let req = format!(
+        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUser-Agent: python-requests/2.32.3\r\nAccept-Encoding: gzip, deflate\r\nAccept: */*\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        method,
+        path,
+        port,
+        body.len(),
+        body
+    );
+    s.write_all(req.as_bytes()).ok()?;
+    s.flush().ok()?;
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).ok()?;
+    let txt = String::from_utf8_lossy(&buf).to_string();
+    txt.strip_prefix("HTTP/1.1 ")?.split(' ').next()?.parse().ok()
+}
 
 static N: AtomicUsize = AtomicUsize::new(0);
 
@@ -53,47 +98,75 @@ impl T {
         std::fs::create_dir_all(&video).unwrap();
         std::fs::create_dir_all(&state).unwrap();
         std::fs::write(&clock, format!("{}\n", now_ms())).unwrap();
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        drop(l);
-        T { child: T::spawn_child(port, &video, &state, &clock), port, video, state, clock, dir }
+        let mut port = 0;
+        let child = T::spawn_child(&mut port, &video, &state, &clock, &dir);
+        T { child, port, video, state, clock, dir }
     }
 
-    fn spawn_child(port: u16, video: &Path, state: &Path, clock: &Path) -> Child {
-        for attempt in 0..200 {
+    // Anything the app wrote to stderr in this run, for failure messages.
+    fn stderr_notes(&self) -> String {
+        let mut out = String::new();
+        if let Ok(rd) = std::fs::read_dir(&self.dir) {
+            for fe in rd.flatten() {
+                let name = fe.file_name().to_string_lossy().to_string();
+                if name.starts_with("stderr-") {
+                    if let Ok(c) = std::fs::read_to_string(fe.path()) {
+                        if !c.is_empty() {
+                            out.push_str(&format!("{}: {} | ", name, c));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    // Spawns the binary listening on a port no other test can have taken
+    // meanwhile: the port is freshly probed on every attempt, and a child
+    // that died right away (someone won the bind race) is retried elsewhere.
+    fn spawn_child(port: &mut u16, video: &Path, state: &Path, clock: &Path, dir: &Path) -> Child {
+        for _attempt in 0..200 {
+            let p = {
+                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                l.local_addr().unwrap().port()
+            };
+            let errf = std::fs::File::create(dir.join(format!("stderr-{}", N.fetch_add(1, Ordering::SeqCst)))).unwrap();
             let r = Command::new(env!("CARGO_BIN_EXE_app"))
-                .env("PORT", port.to_string())
+                .env("PORT", p.to_string())
                 .env("VIDEO_DIR", video)
                 .env("STATE_DIR", state)
                 .env("CLOCK_FILE", clock)
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::from(errf))
                 .spawn();
-            match r {
-                Ok(child) => {
-                    for _ in 0..100 {
-                        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            if let Ok(mut child) = r {
+                for _ in 0..100 {
+                    if let Some(st) = child.try_wait().unwrap() {
+                        eprintln!("app exited at once ({}) when binding port {}, trying another", st, p);
+                        break;
+                    }
+                    if TcpStream::connect(("127.0.0.1", p)).is_ok() {
+                        // a child that lost the bind race exits by now; if
+                        // this one survived, the listener is really its own
+                        std::thread::sleep(Duration::from_millis(150));
+                        if child.try_wait().unwrap().is_none() {
+                            *port = p;
                             return child;
                         }
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    panic!("app did not start listening");
-                }
-                Err(e) => {
-                    if attempt == 199 {
-                        panic!("spawn: {}", e);
+                        break;
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        unreachable!()
+        panic!("app did not start listening");
     }
 
     fn restart(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        self.child = T::spawn_child(self.port, &self.video, &self.state, &self.clock);
+        self.child = T::spawn_child(&mut self.port, &self.video, &self.state, &self.clock, &self.dir);
     }
 
     fn req_once(&self, method: &str, path: &str, body: &str) -> Option<(u16, String)> {
@@ -500,4 +573,139 @@ fn holds_protect_under_space() {
     // removing the hold lets it go
     assert_eq!(t.req("DELETE", "/hold/h", "").0, 200);
     assert!(wait_until(|| !exists(&p1)), "un-held segment should be deleted now");
+}
+
+// Every request written the way a standard client library writes it:
+// json.dumps spacing in the bodies, ordinary headers, and responses read
+// as a client reads them.
+#[test]
+fn standard_client_requests() {
+    let t = T::new();
+    let port = t.port;
+    let body = r#"{"reserve": 0, "cameras": {"*": {"min": 0, "max": 3600}}}"#;
+    assert_eq!(client_request(port, "PUT", "/policy", body), Some(200));
+    let hold = r#"{"id": "a-hold", "camera": "cam1", "from": 1000, "to": 2000}"#;
+    assert_eq!(client_request(port, "PUT", "/hold", hold), Some(200));
+    // the same again is 200, changed is 409
+    assert_eq!(client_request(port, "PUT", "/hold", hold), Some(200));
+    assert_eq!(
+        client_request(port, "PUT", "/hold", r#"{"id": "a-hold", "camera": "cam1", "from": 1000, "to": 2001}"#),
+        Some(409)
+    );
+    // GET answers parse as JSON as a client would read them
+    let (c, b) = t.req("GET", "/holds", "");
+    assert_eq!(c, 200);
+    assert!(b.contains("\"a-hold\""), "hold missing: {}", b);
+    let (c, s) = t.req("GET", "/status", "");
+    assert_eq!(c, 200);
+    assert!(s.contains("\"state\":\"ok\""), "status: {}", s);
+    assert_eq!(client_request(port, "DELETE", "/hold/a-hold", ""), Some(200));
+}
+
+// power_cut_while_saving: many threads store holds continuously; the
+// process is killed without warning in the middle of that; after a restart
+// every hold answered 200 is still listed.
+#[test]
+fn answered_holds_survive_a_cut() {
+    let mut t = T::new();
+    assert_eq!(t.put_policy(r#"{"reserve":0,"cameras":{"*":{"min":0,"max":10000000}}}"#), 200);
+    let now = now_ms();
+    let mut total = 0usize;
+    let errs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    // fsync-heavy state writes on this machine's /tmp take tens of ms each,
+    // so let the threads work until enough holds are answered, then cut
+    let min_per_round = 12usize;
+    for round in 0..3u32 {
+        let port = t.port;
+        let answered = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let mut hs = Vec::new();
+        for thr in 0..6u32 {
+            let answered = answered.clone();
+            let stop = stop.clone();
+            let errs = errs.clone();
+            hs.push(std::thread::spawn(move || {
+                let start = std::time::Instant::now();
+                for i in 0..200u32 {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let id = format!("r{}-{}-{}", round, thr, i);
+                    let body = format!(
+                        r#"{{"id":"{}","camera":"cam1","from":{},"to":{}}}"#,
+                        id,
+                        now + i as u64 * 1000,
+                        now + i as u64 * 1000 + 500
+                    );
+                    match client_request(port, "PUT", "/hold", &body) {
+                        Some(200) => {
+                            answered.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+                        }
+                        other => {
+                            let mut e = errs.lock().unwrap_or_else(|e| e.into_inner());
+                            if e.len() < 12 {
+                                e.push(format!(
+                                    "r{}t{}#{}@{}ms:{:?} probe={}",
+                                    round,
+                                    thr,
+                                    i,
+                                    start.elapsed().as_millis(),
+                                    other,
+                                    client_probe(port, "PUT", "/hold", &body)
+                                ));
+                            }
+                        }
+                    }
+                    // ordinary client pace: unthrottled loopback connection
+                    // churn exhausts ephemeral ports and brings refusals
+                    // that have nothing to do with the server
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }));
+        }
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < Duration::from_secs(20) {
+            let n = answered.lock().unwrap_or_else(|e| e.into_inner()).len();
+            if n >= min_per_round {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let took = t0.elapsed().as_millis();
+        let alive_before_kill = t.child.try_wait().unwrap().is_none();
+        let _ = t.child.kill(); // no warning, mid-save
+        stop.store(true, Ordering::Relaxed);
+        for h in hs {
+            let _ = h.join();
+        }
+        if !alive_before_kill {
+            panic!(
+                "server died on its own before the cut in round {}; stderr: {}",
+                round,
+                t.stderr_notes()
+            );
+        }
+        t.restart();
+        let ids = answered.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        total += ids.len();
+        let (c, b) = t.req("GET", "/holds", "");
+        assert_eq!(c, 200);
+        for id in ids {
+            assert!(
+                b.contains(&format!("\"id\":\"{}\"", id)),
+                "answered hold {} lost in cut {} (round took {}ms)",
+                id,
+                round,
+                took
+            );
+        }
+    }
+    let notes = t.stderr_notes();
+    assert!(
+        total > 30,
+        "expected more than 30 answered holds, got {}; first fails: {:?}; app stderr: {}",
+        total,
+        errs.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        notes
+    );
 }
