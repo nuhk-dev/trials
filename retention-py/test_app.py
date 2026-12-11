@@ -592,3 +592,105 @@ def test_damaged_after_restart(srv: Server) -> None:
     assert path.read_bytes() == damaged
     time.sleep(3.0)
     assert p.exists()  # nothing deleted while stopped
+
+
+# ========================================================= unreadable clock
+
+def test_unreadable_clock_no_age_delete_space_delete_runs(mod: Any) -> None:
+    """Rule 4: an unreadable clock blocks *age* deletion but not space deletion."""
+    c = mod.app.test_client()
+    now = now_ms()
+    cam = Path(mod.VIDEO_DIR) / "a"
+    cam.mkdir()
+    old = cam / f"{now - 3_600_000:013d}-5000.mp4"  # far past max=0
+    old.write_bytes(b"x" * 10)
+    assert c.put("/policy", json={"reserve": 0,
+                                  "cameras": {"*": {"min": 0, "max": 0}}}).status_code == 200
+    for garbage in ("", "soon", "1.5e30", "-"):
+        Path(mod.CLOCK_FILE).write_text(garbage)
+        mod._tick()
+        assert old.exists(), f"age-deleted with clock {garbage!r}"
+    os.unlink(mod.CLOCK_FILE)
+    mod._tick()
+    assert old.exists()  # missing clock file: same
+    # space deletion must still work with the clock unreadable: reserve above
+    # free forces the oldest (only) segment away
+    Path(mod.CLOCK_FILE).write_text("soon")
+    free = mod._free_bytes()
+    assert c.put("/policy", json={"reserve": free + 10 ** 11,
+                                  "cameras": {"*": {"min": 0, "max": 0}}}).status_code == 200
+    mod._tick()
+    assert not old.exists(), "space deletion must run with an unreadable clock"
+
+
+def test_unreadable_clock_space_pass_stops_at_reserve(
+        mod: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With the clock unreadable every segment counts as inside its min, yet
+    space deletion runs oldest-first and stops as soon as free is back over
+    the reserve. _free_bytes is faked so the accounting is exact: free starts
+    short and each unlink frees 500 bytes; reserve 1200 deletes exactly the
+    3 oldest."""
+    c = mod.app.test_client()
+    now = now_ms()
+    cam = Path(mod.VIDEO_DIR) / "a"
+    cam.mkdir()
+    paths: list[Path] = []
+    for i in range(4):  # all far past max=0: age would delete all four
+        p = cam / f"{now - 100 * 3_600_000 + i * 60_000:013d}-5000.mp4"
+        p.write_bytes(b"x" * 10)
+        paths.append(p)
+    Path(mod.CLOCK_FILE).write_text("soon")
+    assert c.put("/policy", json={"reserve": 1200,
+                                  "cameras": {"*": {"min": 0, "max": 0}}}).status_code == 200
+    seen = {"n": 0}
+
+    def fake_free() -> int:
+        v = 100 + 500 * seen["n"]  # 100, 600, 1100, 1600, ...
+        seen["n"] += 1
+        return v
+
+    monkeypatch.setattr(mod, "_free_bytes", fake_free)
+    mod._tick()
+    assert not paths[0].exists() and not paths[1].exists() \
+        and not paths[2].exists(), "oldest must go first with an unreadable clock"
+    assert paths[3].exists(), "space deletion must stop once free >= reserve"
+
+
+def test_unreadable_clock_space_deletion_still_works(srv: Server) -> None:
+    """End to end: with the clock unreadable age deletes nothing, but a
+    reserve above free still deletes, oldest first; restoring the clock lets
+    age clean up whatever the space rule left."""
+    code, _ = srv.req("PUT", "/policy",
+                      {"reserve": 0, "cameras": {"*": {"min": 0, "max": 60}}})
+    assert code == 200
+    now = now_ms()
+    olds: list[Path] = []
+    for i in range(12):
+        cam = "a" if i % 2 == 0 else "b"
+        start = now - 100 * 3_600_000 + i * 60_000
+        olds.append(srv.segment(cam, start, 5000, size=512 * 1024))
+    assert wait_until(lambda: srv.status()["segments"] == 12, timeout=6.0)
+    for garbage in ("", "soon", "1.5e30", "-"):
+        srv.set_clock_raw(garbage)
+        time.sleep(1.2)
+        assert srv.status()["segments"] == 12, f"deleted with clock {garbage!r}"
+    srv.clock.unlink()
+    time.sleep(1.5)
+    assert srv.status()["segments"] == 12  # missing clock file: same
+    # space rule still runs: reserve above free forces deletion (the test disk
+    # is shared, so only "something went, oldest first" is asserted here; the
+    # exact stop-at-reserve accounting is the in-process fake-free test)
+    free = srv.status()["free"]
+    code, _ = srv.req("PUT", "/policy",
+                      {"reserve": free + 1024 * 1024,
+                       "cameras": {"*": {"min": 0, "max": 60}}})
+    assert code == 200
+    assert wait_until(lambda: srv.status()["segments"] < 12, timeout=6.0), \
+        "space deletion must still work with an unreadable clock"
+    assert not olds[0].exists(), "must delete oldest first"
+    # restoring the clock: age deletes the remaining old ones, keeps a fresh
+    fresh = srv.segment("a", now - 1000, 1000, size=100)
+    srv.set_clock_raw(str(now))
+    assert wait_until(lambda: srv.status()["segments"] <= 1, timeout=6.0)
+    assert fresh.exists()
+    assert all(not p.exists() for p in olds)
