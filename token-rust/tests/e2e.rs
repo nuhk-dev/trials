@@ -129,6 +129,13 @@ fn make_raw_tok(alg: &str, kid: &str, payload: &str, sig: &[u8]) -> String {
     let p0 = b64u(format!(r#"{{"alg":"{alg}","typ":"at+jwt","kid":"{kid}"}}"#).as_bytes());
     format!("{}.{}.{}", p0, b64u(payload.as_bytes()), b64u(sig))
 }
+/// JWS with an arbitrary header object; the signature covers header.payload.
+fn make_tok_header(header: &str, payload: &str, sign: &dyn Fn(&str) -> Vec<u8>) -> String {
+    let p0 = b64u(header.as_bytes());
+    let p1 = b64u(payload.as_bytes());
+    let sig = sign(&format!("{p0}.{p1}"));
+    format!("{p0}.{p1}.{}", b64u(&sig))
+}
 fn tok_ec(payload: &str) -> String {
     make_tok("ES256", "ec-kid", payload, ec_sign)
 }
@@ -165,6 +172,8 @@ struct JwksSrv {
     port: u16,
     serve: Arc<Mutex<Serve>>,
     hits: Arc<AtomicUsize>,
+    /// request-target of every request line seen, e.g. "/jwks"
+    paths: Arc<Mutex<Vec<String>>>,
 }
 
 fn k_ec() -> String {
@@ -191,14 +200,15 @@ impl JwksSrv {
         let port = listener.local_addr().unwrap().port();
         let serve = Arc::new(Mutex::new(Serve { code, body, hang: false }));
         let hits = Arc::new(AtomicUsize::new(0));
-        let (s2, h2) = (serve.clone(), hits.clone());
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let (s2, h2, p2) = (serve.clone(), hits.clone(), paths.clone());
         thread::spawn(move || {
             for c in listener.incoming().flatten() {
-                let (s, h) = (s2.clone(), h2.clone());
-                thread::spawn(move || handle_conn(c, s, h));
+                let (s, h, p) = (s2.clone(), h2.clone(), p2.clone());
+                thread::spawn(move || handle_conn(c, s, h, p));
             }
         });
-        JwksSrv { port, serve, hits }
+        JwksSrv { port, serve, hits, paths }
     }
     fn set(&self, code: u16, body: String) {
         *self.serve.lock().unwrap() = Serve { code, body, hang: false };
@@ -209,9 +219,18 @@ impl JwksSrv {
     fn hits(&self) -> usize {
         self.hits.load(Ordering::Relaxed)
     }
+    /// every path the server was asked for
+    fn paths(&self) -> Vec<String> {
+        self.paths.lock().unwrap().clone()
+    }
 }
 
-fn handle_conn(mut c: TcpStream, serve: Arc<Mutex<Serve>>, hits: Arc<AtomicUsize>) {
+fn handle_conn(
+    mut c: TcpStream,
+    serve: Arc<Mutex<Serve>>,
+    hits: Arc<AtomicUsize>,
+    paths: Arc<Mutex<Vec<String>>>,
+) {
     c.set_read_timeout(Some(Duration::from_secs(30))).ok();
     let mut v = Vec::new();
     let mut tmp = [0u8; 512];
@@ -222,6 +241,11 @@ fn handle_conn(mut c: TcpStream, serve: Arc<Mutex<Serve>>, hits: Arc<AtomicUsize
         }
     }
     hits.fetch_add(1, Ordering::Relaxed);
+    // record the request-target from the request line, e.g. "GET /jwks HTTP/1.1"
+    if let Some(line) = String::from_utf8_lossy(&v).lines().next() {
+        let target = line.split_whitespace().nth(1).unwrap_or("?").to_string();
+        paths.lock().unwrap().push(target);
+    }
     let (code, body, hang) = {
         let g = serve.lock().unwrap();
         (g.code, g.body.clone(), g.hang)
@@ -462,8 +486,8 @@ fn t_decision_matrix() {
     assert_eq!(p(&hdr(r#"{"alg":"ES256","typ":"at+jwt"}"#), "view", "cam1"), 401); // no kid
     assert_eq!(p(&hdr(r#"{"alg":"ES256","typ":"at+jwt","kid":""}"#), "view", "cam1"), 401);
     assert_eq!(p(&hdr(r#"{"alg":"ES256","typ":"at+jwt","kid":"ec-kid","crit":["x"]}"#), "view", "cam1"), 401);
-    assert_eq!(p(&hdr(r#"{"alg":"ES256","typ":"at+jwt","kid":"ec-kid","jwk":{}}"#), "view", "cam1"), 401);
-    assert_eq!(p(&hdr(r#"{"alg":"ES256","typ":"at+jwt","kid":"ec-kid","x5c":[]}"#), "view", "cam1"), 401);
+    // jku/jwk/x5u/x5c are NOT refusals by themselves (they are ignored): a
+    // validly signed token carrying them gets 200. See the dedicated test.
     assert_eq!(p(&hdr(r#"{"alg":"ES256","alg":"RS256","typ":"at+jwt","kid":"ec-kid"}"#), "view", "cam1"), 401); // repeated name
     // payload with a repeated name at depth is refused even if signed
     let duppay = r#"{"iss":"test-iss","aud":"test-aud","sub":"alice","sub":"x","exp":1001000,"iat":1000000,"grants":[]}"#;
@@ -649,4 +673,105 @@ fn t_jwks_rules() {
     // last good set is kept, so checks still answer 200
     let (code, _) = post(app.port, &ok, "view", "cam1");
     assert_eq!(code, 200, "last good set kept after a failed fetch");
+}
+
+#[test]
+fn t_header_key_material_is_never_used() {
+    // Tokens signed by an attacker key that carry their own key material in
+    // jwk / jku / x5u / x5c: the headers are ignored (never used as a key,
+    // never fetched), so every such token fails its signature under the real
+    // key set => 401. A validly signed token carrying them still gets 200.
+    let j = JwksSrv::start(200, jwks_full());
+    let mut app = start_app(j.port);
+    let ok = tok_ec(&pay_ok());
+    poll_for(app.port, &ok, 200, Duration::from_secs(4));
+
+    // attacker key, not in the key set
+    let evil = p256::ecdsa::SigningKey::from_slice(&[0x77u8; 32]).unwrap();
+    let ep = evil.verifying_key().to_encoded_point(false);
+    let evil_jwk = format!(
+        r#"{{"kty":"EC","crv":"P-256","kid":"ec-kid","x":"{}","y":"{}"}}"#,
+        b64u(&ep.as_bytes()[1..33]),
+        b64u(&ep.as_bytes()[33..65])
+    );
+    let evil_sign = |msg: &str| -> Vec<u8> {
+        use signature::Signer;
+        let s: p256::ecdsa::Signature = evil.sign(msg.as_bytes());
+        s.to_bytes().to_vec()
+    };
+    let evil_uri = format!("http://127.0.0.1:{}/evil", j.port);
+
+    // (header, why it must not be trusted)
+    let attacks: Vec<(&str, String)> = vec![
+        ("attacker jwk under the real kid", hdr_evil("ec-kid", &format!(r#","jwk":{evil_jwk}"#))),
+        ("jku at /evil", hdr_evil("ec-kid", &format!(r#","jku":"{evil_uri}""#))),
+        ("jku with unknown kid", hdr_evil("evil", &format!(r#","jku":"{evil_uri}""#))),
+        ("x5u at /evil", hdr_evil("ec-kid", &format!(r#","x5u":"{evil_uri}""#))),
+        ("x5c garbage chain", hdr_evil("ec-kid", r#", "x5c":["MIIB"]"#)),
+    ];
+    for (why, header) in &attacks {
+        let t = make_tok_header(header, &pay_ok(), &evil_sign);
+        assert_eq!(post(app.port, &t, "view", "cam1").0, 401, "must be 401: {why}");
+    }
+
+    // the header is ignored, not a refusal: a real signature still decides
+    let honest = make_tok_header(&hdr_evil("ec-kid", &format!(r#","jwk":{evil_jwk}"#)), &pay_ok(), &ec_sign);
+    assert_eq!(post(app.port, &honest, "view", "cam1").0, 200, "ignored when the signature is right");
+    let honest = make_tok_header(
+        &hdr_evil("ec-kid", &format!(r#","jku":"{evil_uri}","x5u":"{evil_uri}","x5c":["MIIB"]"#)),
+        &pay_ok(),
+        &ec_sign,
+    );
+    assert_eq!(post(app.port, &honest, "view", "cam1").0, 200);
+    // crit is still refused even with a valid signature
+    let crit = make_tok_header(&hdr_evil("ec-kid", r#", "crit":["b64"]"#), &pay_ok(), &ec_sign);
+    assert_eq!(post(app.port, &crit, "view", "cam1").0, 401);
+
+    // no URL from a token is ever fetched: every request seen was for the
+    // key set itself
+    thread::sleep(Duration::from_millis(500));
+    for path in j.paths() {
+        assert_eq!(path, "/jwks", "key server was asked for {path}");
+    }
+    assert!(app.child.try_wait().unwrap().is_none(), "process still running");
+}
+
+/// Header with extra members appended; kid and the extra JSON chosen by caller.
+fn hdr_evil(kid: &str, extra: &str) -> String {
+    format!(r#"{{"alg":"ES256","typ":"at+jwt","kid":"{kid}"{extra}}}"#)
+}
+
+#[test]
+fn t_standard_client_request() {
+    // Exactly what a standard client sends: a JSON body as Python's json.dumps
+    // writes it (spaces after ':' and ','), ordinary HTTP/1.1 headers.
+    let j = JwksSrv::start(200, jwks_full());
+    let mut app = start_app(j.port);
+    let ok = tok_ec(&pay_ok());
+    poll_for(app.port, &ok, 200, Duration::from_secs(4));
+
+    let body = format!(
+        "{{\"token\": \"{ok}\", \"action\": \"view\", \"camera\": \"cam1\"}}"
+    );
+    let raw = format!(
+        "POST /check HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUser-Agent: Python-urllib/3.12\r\nContent-Type: application/json\r\nAccept: */*\r\nAccept-Encoding: identity\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        app.port,
+        body.len(),
+        body
+    );
+    let mut s = TcpStream::connect(("127.0.0.1", app.port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(8))).ok();
+    s.write_all(raw.as_bytes()).unwrap();
+    let mut all = String::new();
+    s.read_to_string(&mut all).unwrap();
+    assert!(all.starts_with("HTTP/1.1 200"), "standard-client request got: {all}");
+    assert!(all.contains("application/json"));
+    assert!(all.ends_with(r#"{"sub":"alice"}"#), "body: {all}");
+
+    // the same body with keys in another order is still the same shape
+    let body = format!("{{\"camera\": \"cam1\", \"token\": \"{ok}\", \"action\": \"view\"}}");
+    let (code, _) = request(app.port, "POST", "/check", &body);
+    assert_eq!(code, 200);
+
+    assert!(app.child.try_wait().unwrap().is_none());
 }

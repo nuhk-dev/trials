@@ -49,10 +49,13 @@ pub fn parse_header(token: &str) -> Option<Parsed<'_>> {
         _ => return None,
     };
     for (k, _) in h {
-        match k.as_str() {
-            // rule 2: crit refused; jku/jwk/x5u/x5c never used
-            "crit" | "jku" | "jwk" | "x5u" | "x5c" => return None,
-            _ => {}
+        // rule 2: only `crit` is refused. `jku`, `jwk`, `x5u` and `x5c` are
+        // *never used* — they are ignored, never fetched and never consulted
+        // for a key. A token carrying them is judged on its signature under
+        // the key set alone. RFC 7515 §4: header parameters "MUST be ignored
+        // when not understood"; only §4.1.11 `crit` invalidates the JWS.
+        if k == "crit" {
+            return None;
         }
     }
     let algbit = match h.iter().find(|(k, _)| k == "alg").map(|(_, v)| v).and_then(|v| v.as_str()) {
@@ -218,8 +221,22 @@ mod tests {
         assert!(parse_header(&tok(r#"{"alg":"ES256","typ":"at+jwt"}"#, PAY, "c")).is_none()); // no kid
         assert!(parse_header(&tok(r#"{"alg":"ES256","typ":"at+jwt","kid":""}"#, PAY, "c")).is_none());
         assert!(parse_header(&tok(r#"{"alg":"ES256","typ":"at+jwt","kid":"a","crit":["b64"]}"#, PAY, "c")).is_none());
-        assert!(parse_header(&tok(r#"{"alg":"ES256","typ":"at+jwt","kid":"a","jwk":{}}"#, PAY, "c")).is_none());
-        assert!(parse_header(&tok(r#"{"alg":"ES256","typ":"AT+JWT","kid":"a","x5c":[]}"#, PAY, "c")).is_none());
+        // jku/jwk/x5u/x5c are never *used*: they are ignored, not refused.
+        // (A token with them is judged on its signature under the key set.)
+        let t1 = tok(
+            r#"{"alg":"ES256","typ":"at+jwt","kid":"a","jwk":{"kty":"EC","crv":"P-256","x":"AA","y":"AA"}}"#,
+            PAY,
+            "c",
+        );
+        let p = parse_header(&t1).expect("jwk header must be ignored");
+        assert_eq!(p.kid, "a");
+        let t2 = tok(
+            r#"{"alg":"ES256","typ":"AT+JWT","kid":"a","x5c":["MIIB"],"x5u":"https://e/x","jku":"https://e/j"}"#,
+            PAY,
+            "c",
+        );
+        let p = parse_header(&t2).expect("x5c/x5u/jku headers must be ignored");
+        assert_eq!(p.kid, "a");
         // repeated name at any depth in the header
         assert!(parse_header(&tok(r#"{"alg":"ES256","alg":"RS256","typ":"at+jwt","kid":"a"}"#, PAY, "c")).is_none());
         // typ case-insensitive
