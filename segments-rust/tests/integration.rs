@@ -79,9 +79,7 @@ fn finals(vdir: &Path, camera: &str) -> Vec<String> {
         Ok(rd) => rd,
         Err(_) => return Vec::new(), // camera dir not created yet
     };
-    let mut v: Vec<String> = rd
-        .unwrap()
-        .flatten()
+    let mut v: Vec<String> = rd.flatten()
         .map(|e| e.file_name().to_string_lossy().to_string())
         .filter(|n| !n.starts_with('.'))
         .collect();
@@ -160,11 +158,39 @@ fn parse_frags(b: &[u8]) -> Vec<Frag> {
         let seq = u32b(&b[st + mf + 8..st + mf + 12]);
         let tf = find_in(&b[st..st + sz], b"tfdt");
         let tfdt = u64b(&b[st + tf + 8..st + tf + 16]);
+        // parse the trun exactly as a spec-following reader (ISO 14496-12)
+        // would: honour the flags, in order data-offset, first-sample-flags,
+        // then per-sample duration, size, flags, composition offset.
         let tr = find_in(&b[st..st + sz], b"trun");
-        let body = st + tr + 4;
-        let dur = u32b(&b[body + 12..body + 16]);
-        let size = u32b(&b[body + 16..body + 20]);
-        let flags = u32b(&b[body + 20..body + 24]);
+        let body = &b[st + tr + 4..];
+        let tflags = u32b(&body[..4]) & 0x00FF_FFFF;
+        assert_eq!(u32b(&body[4..8]), 1, "one sample per fragment");
+        assert_eq!(tflags & 0x4, 0, "no first-sample-flags");
+        assert_eq!(tflags & 0x800, 0, "no composition offsets");
+        assert_ne!(tflags & 0x1, 0, "data offset present");
+        let mut o = 12usize; // past ver/flags, count, data-offset
+        let dur = if tflags & 0x100 != 0 {
+            let d = u32b(&body[o..o + 4]);
+            o += 4;
+            d
+        } else {
+            0
+        };
+        assert_ne!(tflags & 0x100, 0, "duration present per sample");
+        let size = if tflags & 0x200 != 0 {
+            let s = u32b(&body[o..o + 4]);
+            o += 4;
+            s
+        } else {
+            0
+        };
+        let flags = if tflags & 0x400 != 0 {
+            let s = u32b(&body[o..o + 4]);
+            o += 4;
+            s
+        } else {
+            0
+        };
         let sync = flags & 0x0001_0000 == 0 && (flags >> 24) & 3 == 2;
         // mdat follows the moof
         let mdat_st = st + sz;
@@ -481,6 +507,34 @@ fn sixteen_cameras_no_loss() {
             total += parse_frags(&b).len();
         }
         assert_eq!(total, per as usize);
+    }
+}
+
+#[test]
+fn hello_sent_as_python_json_dumps_writes_it() {
+    // a camera client in Python sends the hello with json.dumps(): spaces
+    // after ':' and ','; the hello must parse and the segment must satisfy
+    // the full file check including durations read per the trun flags.
+    let vdir = tmpdir("t12");
+    let port = serve(&vdir);
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let j = r#"{"camera": "cam-z", "epoch": 1700000000000, "width": 320, "height": 240}"#;
+    s.write_all(&msg(b'H', j.as_bytes())).unwrap();
+    s.write_all(&cfg(SPS, PPS)).unwrap();
+    for i in 0..5u64 {
+        let nal = if i % 2 == 0 { ID } else { P };
+        send(&mut s, &frame(i % 2 == 0, i * 3600, &[nal]));
+    }
+    drop(s);
+    let f = wait_finals(&vdir, "cam-z", 1);
+    assert_eq!(f[0], format!("{EPOCH}-200.mp4"));
+    let b = read_file(&vdir, "cam-z", &f[0]);
+    check_moov(&b);
+    let frags = parse_frags(&b);
+    assert_eq!(frags.len(), 5);
+    for (i, fr) in frags.iter().enumerate() {
+        assert_eq!(fr.dur, 3600, "sample {i} duration must be readable per flags");
+        assert_eq!(fr.tfdt, i as u64 * 3600);
     }
 }
 

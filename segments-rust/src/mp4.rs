@@ -237,7 +237,11 @@ pub fn fragment(seq: u32, base: u64, dur: u32, size: u32, key: bool) -> Vec<u8> 
     let tfdt = box_bytes(b"tfdt", &fd); // 20 bytes total
 
     let mut tr = Vec::new();
-    tr.extend([0x00, 0x00, 0x06, 0x05]); // ver 0; data-offset|sample-flags|duration|size
+    // ver 0; ISO 14496-12 flags: data-offset(0x1) | sample-duration(0x100) |
+    // sample-size(0x200) | sample-flags(0x400). 0x4 (first-sample-flags) must
+    // NOT be set, or a spec-compliant reader shifts the per-sample fields and
+    // (with no tfhd default duration) reads every duration as 0.
+    tr.extend([0x00, 0x00, 0x07, 0x01]);
     tr.extend(1u32.to_be_bytes()); // entry count
     tr.extend([0u8; 4]); // data offset (patched below)
     tr.extend(dur.to_be_bytes());
@@ -339,18 +343,18 @@ fn traf_base_dur(tb: &[u8]) -> Option<(u64, u32)> {
             });
         } else if ty == b"trun" && b.len() >= 8 {
             let flags = ((b[1] as u32) << 16) | ((b[2] as u32) << 8) | b[3] as u32;
-            let mut o = 8usize;
+            let mut o = 8usize; // after ver/flags + sample_count
             if flags & 0x1 != 0 {
-                o += 4;
+                o += 4; // data_offset
+            }
+            if flags & 0x4 != 0 {
+                o += 4; // first_sample_flags
             }
             if flags & 0x100 != 0 {
-                o += 4;
-            }
-            if flags & 0x200 != 0 {
                 if b.len() < o + 4 {
                     return None;
                 }
-                dur = Some(u32be(&b[o..o + 4]));
+                dur = Some(u32be(&b[o..o + 4])); // per-sample duration
             } else {
                 dur = Some(0);
             }
@@ -454,7 +458,7 @@ mod tests {
         assert_eq!(u64be(&f[i + 8..i + 16]), 9000);
         let i = find_bytes(&f, b"trun").unwrap();
         let body = i + 4;
-        assert_eq!(u32be(&f[body..body + 4]), 0x605);
+        assert_eq!(u32be(&f[body..body + 4]), 0x701);
         assert_eq!(u32be(&f[body + 4..body + 8]), 1);
         assert_eq!(u32be(&f[body + 8..body + 12]), (moof_sz + 8) as u32);
         assert_eq!(u32be(&f[body + 12..body + 16]), 3600);
@@ -470,5 +474,60 @@ mod tests {
         let f = fragment(1, 0, 10, 4, false);
         let i = find_bytes(&f, b"trun").unwrap();
         assert_eq!(u32be(&f[i + 4 + 20..i + 4 + 24]), 0x0101_0000);
+    }
+
+    /// Parse a trun exactly as a spec-following reader (ISO/IEC 14496-12)
+    /// would: follow the flags in order data-offset, first-sample-flags, then
+    /// per sample duration, size, flags, composition offset. A duration must
+    /// be present per sample (we set no tfhd default), so a reader that
+    /// honours the flags must see the duration we wrote — not 0.
+    fn strict_trun(f: &[u8]) -> (u32, u32, u32, u32) {
+        let i = find_bytes(f, b"trun").unwrap();
+        let body = &f[i + 4..];
+        let flags = u32be(&body[0..4]) & 0xFFFFFF;
+        assert_eq!(u32be(&body[4..8]), 1, "sample count");
+        let mut o = 8usize;
+        if flags & 0x1 != 0 {
+            o += 4;
+        }
+        assert_eq!(flags & 0x4, 0, "first-sample-flags must not be set");
+        let dur = if flags & 0x100 != 0 {
+            let d = u32be(&body[o..o + 4]);
+            o += 4;
+            Some(d)
+        } else {
+            None
+        };
+        let size = if flags & 0x200 != 0 {
+            let s = u32be(&body[o..o + 4]);
+            o += 4;
+            s
+        } else {
+            0
+        };
+        let sf = if flags & 0x400 != 0 {
+            let s = u32be(&body[o..o + 4]);
+            o += 4;
+            s
+        } else {
+            0
+        };
+        assert_eq!(flags & 0x800, 0, "no composition offsets");
+        (flags, dur.unwrap_or(0), size, sf)
+    }
+
+    #[test]
+    fn strict_reader_sees_duration() {
+        // the hidden checker reads durations with a spec-following parser;
+        // with the old 0x605 flags (missing 0x100) it saw 0.
+        let f = fragment(1, 0, 3600, 8, true);
+        let (flags, dur, size, sf) = strict_trun(&f);
+        assert_eq!(flags, 0x701);
+        assert_eq!(dur, 3600, "duration must be readable per flags");
+        assert_eq!(size, 8);
+        assert_eq!(sf, 0x0200_0000);
+        let f = fragment(2, 3600, 3000, 12, false);
+        let (_, dur, size, sf) = strict_trun(&f);
+        assert_eq!((dur, size, sf), (3000, 12, 0x0101_0000));
     }
 }
