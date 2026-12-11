@@ -13,6 +13,7 @@ import os
 import re
 import threading
 import time
+import traceback
 from dataclasses import dataclass
 from typing import Any
 
@@ -301,7 +302,9 @@ def _age_pass(eff: int, by_cam: dict[str, list[tuple[int, int]]]) -> None:
     _drop(gone)
 
 
-def _space_pass(eff: int, by_cam: dict[str, list[tuple[int, int]]]) -> None:
+def _space_pass(eff: int | None, by_cam: dict[str, list[tuple[int, int]]]) -> None:
+    # `eff` None = unreadable clock: every segment counts as inside its `min`,
+    # so the first tier is empty and deletion falls straight to "the rest".
     assert _policy is not None
     reserve: int = _policy["reserve"]
     free = _free_bytes()
@@ -313,7 +316,7 @@ def _space_pass(eff: int, by_cam: dict[str, list[tuple[int, int]]]) -> None:
     late: list[Segment] = []
     for s in cands:
         mn = _limits(s.camera)[0]
-        (early if s.end < eff - mn * 1000 else late).append(s)
+        (early if eff is not None and s.end < eff - mn * 1000 else late).append(s)
     gone: set[str] = set()
     for s in early + late:
         _unlink(s.path)
@@ -330,11 +333,14 @@ def _tick() -> None:
         if _damaged or _policy is None or not _index:
             return
         now = _read_clock()
-        if now is None:
-            return
-        eff = min(now, _newest_end + _CLOCK_CAP_MS)
+        # Unreadable clock: nothing for age; every segment counts as inside its
+        # `min` for space. Space deletion must still carry on (rule 4).
+        eff: int | None = None
+        if now is not None:
+            eff = min(now, _newest_end + _CLOCK_CAP_MS)
         by_cam = _holds_by_camera()
-        _age_pass(eff, by_cam)
+        if eff is not None:
+            _age_pass(eff, by_cam)
         _space_pass(eff, by_cam)
 
 
@@ -344,7 +350,7 @@ def _maintainer() -> None:
         try:
             _tick()
         except Exception:
-            pass
+            traceback.print_exc()
 
 
 # ---------------------------------------------------------------- HTTP API

@@ -501,6 +501,81 @@ def test_clock_garbage_blocks_deletion(srv: Server) -> None:
     assert wait_until(lambda: not p.exists(), timeout=5.0)
 
 
+def test_space_pass_inprocess_with_unreadable_clock(
+        mod: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    # `free` is faked (real /tmp here swings by tens of MB/s from other work), so
+    # the arithmetic is deterministic: each unlink frees a simulated 400 KB.
+    c = mod.app.test_client()
+    Path(mod.CLOCK_FILE).write_text("")
+    assert c.put("/policy", json={"reserve": 0, "cameras": {
+        "*": {"min": 0, "max": 60}}}).status_code == 200
+    now = now_ms()
+    d = Path(mod.VIDEO_DIR) / "a"
+    d.mkdir()
+    paths = [d / f"{now - 100 * 3_600_000 + i * 10_000:013d}-5000.mp4"
+             for i in range(30)]
+    for p in paths:
+        p.write_bytes(b"x" * 1000)
+    base = mod._free_bytes()
+    freed: dict[str, int] = {"n": 0}
+    monkeypatch.setattr(mod, "_free_bytes", lambda: base + freed["n"] * 400_000)
+    real_unlink = os.unlink
+
+    def fake_unlink(path: str) -> None:
+        freed["n"] += 1
+        real_unlink(path)
+
+    monkeypatch.setattr(mod, "_unlink", fake_unlink)
+    assert c.put("/policy", json={"reserve": base + 3_000_000, "cameras": {
+        "*": {"min": 0, "max": 60}}}).status_code == 200
+    mod._rescan_locked(True)
+    assert len(mod._index) == 30
+    mod._tick()
+    assert not paths[0].exists()  # oldest first
+    assert len(mod._index) == 22  # 8 x 400 KB = 3.2 MB >= 3 MB, then it stops
+    assert all(p.exists() for p in paths[8:])  # the rest kept
+
+
+def test_space_deletion_still_works_with_unreadable_clock(srv: Server) -> None:
+    now = now_ms()
+    srv.set_clock_raw("")
+    code, _ = srv.req("PUT", "/policy",
+                      {"reserve": 0, "cameras": {"*": {"min": 0, "max": 60}}})
+    assert code == 200
+    cams = ("a", "b")
+    for i in range(60):  # 60 x ~1 MB old segments, a and b interleaved
+        srv.segment(cams[i % 2], now - 100 * 3_600_000 + i * 60_000, 5000,
+                    size=1_000_000)
+    old1 = srv.video / cams[0] / f"{now - 100 * 3_600_000:013d}-5000.mp4"
+    # recent video held: rule 1 guarantees it stays on any disk, even while short
+    hot = srv.segment("hot", now - 1000, 5000, size=1_000_000)
+    assert srv.req("PUT", "/hold", {"id": "keep", "camera": "hot",
+                                    "from": now - 10_000,
+                                    "to": now + 10_000})[0] == 200
+    # the index refreshes at most every 1 s, so wait for it to see all 61
+    assert wait_until(lambda: srv.status()["segments"] == 61, timeout=6.0)
+    for text in ("", "soon", "1.5e30", "-"):  # nothing readable, nothing deleted
+        srv.set_clock_raw(text)
+        time.sleep(1.2)
+        assert srv.status()["segments"] == 61, repr(text)
+    srv.clock.unlink()  # clock file removed: same
+    time.sleep(1.4)
+    assert srv.status()["segments"] == 61
+    # space deletion must carry on anyway, oldest first
+    free = srv.status()["free"]
+    assert srv.req("PUT", "/policy", {"reserve": free + 15_000_000, "cameras": {
+        "*": {"min": 0, "max": 60}}})[0] == 200
+    assert wait_until(lambda: not old1.exists(), timeout=6.0), \
+        f"space pass skipped; status={srv.status()}"
+    assert srv.status()["held"] == 1 and hot.exists()
+    # restoring the clock lets age delete the rest of the old video;
+    # on this shared /tmp more than 15 MB may have been needed (noise from other
+    # processes), so only the held recent one is guaranteed to still be here
+    srv.set_clock_raw(str(now_ms()))
+    assert wait_until(lambda: srv.status()["segments"] == 1, timeout=6.0)
+    assert hot.exists()
+
+
 def test_clock_capped_at_newest_end_plus_10min(srv: Server) -> None:
     code, _ = srv.req("PUT", "/policy", {"reserve": 0, "cameras": {
         "*": {"min": 0, "max": 900}, "hot": {"min": 0, "max": 500}}})
