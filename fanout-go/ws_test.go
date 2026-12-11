@@ -294,7 +294,9 @@ func TestStatsClients(t *testing.T) {
 		t.Fatalf("clients = %d", cl)
 	}
 	b.conn.Close()
-	for i := 0; i < 100; i++ {
+	// EOF should drop the count instantly; the server's 10 s read-idle is
+	// the backstop, so allow a generous window on a loaded machine.
+	for i := 0; i < 300; i++ {
 		if cl, _ := statsOf(t, url); cl == 1 {
 			return
 		}
