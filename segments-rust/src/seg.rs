@@ -22,8 +22,10 @@ pub struct Segment {
     pub start: u64,
     pub first: u64,
     pub seq: u32,
-    pub total: u64,
-    pub last_written_dur: Option<u32>,
+    /// tfdt (PTS offset) of the last sample written to the file
+    pub last_off: u64,
+    pub last_written_dur: u32,
+    pub samples: u64,
     last_good: u64,
     pub dirty: bool,
     patches: [usize; 3],
@@ -56,12 +58,24 @@ impl Segment {
             start,
             first,
             seq: 1,
-            total: 0,
-            last_written_dur: None,
-            last_good: h.bytes.len() as u64,
+            last_off: 0,
+            last_written_dur: 0,
+            samples: 0,
             dirty: true,
+            last_good: h.bytes.len() as u64,
             patches: [h.mvhd_dur, h.tkhd_dur, h.mdhd_dur],
         })
+    }
+
+    /// Movie duration per the brief: end PTS minus first PTS, where the end
+    /// is the last sample's PTS offset plus its duration (NOT the sum of the
+    /// sample durations — lost frames leave PTS gaps that still count).
+    pub fn total_pts(&self) -> u64 {
+        if self.samples == 0 {
+            0
+        } else {
+            self.last_off + self.last_written_dur as u64
+        }
     }
 
     pub fn fsync(&mut self) {
@@ -86,23 +100,34 @@ impl Segment {
         }
         self.last_good += buf.len() as u64;
         self.seq += 1;
-        self.total += dur as u64;
-        self.last_written_dur = Some(dur);
+        self.samples += 1;
+        self.last_off = pts_delta;
+        self.last_written_dur = dur;
         self.dirty = true;
         true
     }
 
     /// Patch durations, fsync, and move the file to its final segment name.
+    /// A segment whose every write failed is discarded (never named).
     pub fn finalize(&mut self) -> std::io::Result<()> {
-        let t = self.total.min(u32::MAX as u64) as u32;
+        if self.samples == 0 {
+            self.dirty = false;
+            return fs::remove_file(&self.dot);
+        }
+        let total = self.total_pts();
+        let t = total.min(u32::MAX as u64) as u32;
         for off in self.patches {
             self.file.seek(SeekFrom::Start(off as u64))?;
             self.file.write_all(&t.to_be_bytes())?;
         }
         self.file.sync_all()?;
         self.dirty = false;
-        let name = format!("{:013}-{}.mp4", self.start, self.total / 90);
+        let name = format!("{:013}-{}.mp4", self.start, total / 90);
         let target = self.dir.join(&name);
+        if target.exists() {
+            // never overwrite an existing named segment
+            return Ok(());
+        }
         fs::rename(&self.dot, &target)?;
         fsync_path(&self.dir);
         Ok(())
@@ -201,7 +226,7 @@ fn finalize_dot(path: &Path) -> std::io::Result<()> {
             break;
         }
         last_good = end2;
-        total = b0 + dur as u64;
+        total = b0 + dur as u64; // end = last sample's PTS + duration
         pos = end2;
     }
     if last_good == 0 {
@@ -226,9 +251,77 @@ fn finalize_dot(path: &Path) -> std::io::Result<()> {
     };
     let name = format!("{:013}-{}.mp4", start, total / 90);
     let target = path.with_file_name(&name);
+    if target.exists() {
+        return Ok(()); // never overwrite a named segment
+    }
     fs::rename(path, &target)?;
     if let Some(dir) = path.parent() {
         fsync_path(dir);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hello(name: &str) -> Hello {
+        Hello {
+            camera: name.into(),
+            epoch: 1_780_000_000_000,
+            width: 320,
+            height: 240,
+        }
+    }
+
+    fn cfg() -> Cfg {
+        Cfg {
+            sps: vec![0x67, 0x42, 0x00, 0x1e],
+            pps: vec![0x68, 0xce, 0x3c, 0x80],
+        }
+    }
+
+    fn tmp(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "segtest-seg-{}-{}",
+            tag,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    /// Name duration = last sample's PTS offset + its duration ("end minus
+    /// first PTS"), not the sum of durations: a frame lost to a full disk
+    /// still counts toward the timeline.
+    #[test]
+    fn name_uses_last_pts_plus_duration() {
+        let vdir = tmp("telo");
+        let mut s = Segment::create(&vdir, &hello("c1"), &cfg(), 180_000).unwrap();
+        // samples at PTS offsets 0, 3600, 7200 and then a hole: next written
+        // sample is at 176400 (frames lost in between), last duration 3600
+        for (off, dur) in [(0u64, 3600u32), (3600, 3600), (7200, 3600), (176400, 3600)] {
+            assert!(s.write_fragment(off, dur, off == 0, &[0u8; 16]));
+        }
+        assert_eq!(s.total_pts(), 176400 + 3600);
+        s.finalize().unwrap();
+        let names: Vec<String> = fs::read_dir(vdir.join("c1"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        // 180000/90 = 2000 start offset; total 180000/90 = 2000
+        assert_eq!(names, vec!["1780000002000-2000.mp4"]);
+    }
+
+    #[test]
+    fn empty_segment_is_never_named() {
+        let vdir = tmp("temp");
+        let mut s = Segment::create(&vdir, &hello("c2"), &cfg(), 0).unwrap();
+        s.finalize().unwrap();
+        assert_eq!(fs::read_dir(vdir.join("c2")).unwrap().count(), 0);
+    }
 }

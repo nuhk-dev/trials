@@ -507,7 +507,6 @@ mod tests {
         };
         let sf = if flags & 0x400 != 0 {
             let s = u32be(&body[o..o + 4]);
-            o += 4;
             s
         } else {
             0

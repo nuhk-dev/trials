@@ -186,7 +186,6 @@ fn parse_frags(b: &[u8]) -> Vec<Frag> {
         };
         let flags = if tflags & 0x400 != 0 {
             let s = u32b(&body[o..o + 4]);
-            o += 4;
             s
         } else {
             0
@@ -536,6 +535,150 @@ fn hello_sent_as_python_json_dumps_writes_it() {
         assert_eq!(fr.dur, 3600, "sample {i} duration must be readable per flags");
         assert_eq!(fr.tfdt, i as u64 * 3600);
     }
+}
+
+fn spawn_app(vdir: &Path, port: u16, fsize_bytes: Option<u64>) -> std::process::Child {
+    let exe = env!("CARGO_BIN_EXE_app");
+    let mut cmd = match fsize_bytes {
+        // RLIMIT_FSIZE + ignored SIGXFSZ: writes past the size fail with
+        // EFBIG instead of killing the process — the same code path as
+        // ENOSPC on a real full disk (a failing write, rolled back).
+        Some(n) => {
+            let sh = format!("trap '' XFSZ; ulimit -f {}; exec \"{}\"", n / 512, exe);
+            let mut c = std::process::Command::new("sh");
+            c.arg("-c").arg(sh);
+            c
+        }
+        None => std::process::Command::new(exe),
+    };
+    cmd.env("PORT", port.to_string())
+        .env("VIDEO_DIR", vdir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cmd.spawn().unwrap()
+}
+
+fn wait_listen(port: u16) {
+    let t0 = Instant::now();
+    loop {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "app did not start on {port}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn free_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+fn cam_at(port: u16, name: &str) -> TcpStream {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(&hello(name, EPOCH, 320, 240)).unwrap();
+    s.write_all(&cfg(SPS, PPS)).unwrap();
+    s
+}
+
+/// Disk-full behaviour: once writes fail (size limit, same path as ENOSPC)
+/// frames are lost but the connection lives, the file stays valid and gets
+/// its name; the named duration is the last sample's PTS offset plus its
+/// duration (end minus first PTS), not the sum of the durations written.
+#[test]
+fn size_limited_disk_keeps_valid_named_segment() {
+    let vdir = tmpdir("t13");
+    let port = free_port();
+    let mut child = spawn_app(&vdir, port, Some(1_000_000));
+    wait_listen(port);
+    let mut s = cam_at(port, "cam-full");
+    let mut sent = 0usize;
+    let mut last_au: Option<Vec<u8>> = None;
+    for i in 0..80u64 {
+        // 20 KB access unit
+        let mut nal = vec![0u8; 20 * 1024 - 4];
+        let off = (i as usize) % 251;
+        nal[0] = if i == 0 { 0x65 } else { 0x41 };
+        nal[1] = off as u8;
+        nal[2] = (i >> 8) as u8;
+        last_au = Some(nal.clone());
+        send(&mut s, &frame(i == 0, i * 3600, &[&nal]));
+        sent += 1;
+    }
+    drop(s);
+    let f = wait_finals(&vdir, "cam-full", 1);
+    assert_no_dot(&vdir, "cam-full");
+    assert_eq!(f.len(), 1);
+    let b = read_file(&vdir, "cam-full", &f[0]);
+    let frags = parse_frags(&b);
+    assert!(frags.len() >= 10, "some frames must be recorded: {}", frags.len());
+    assert!(
+        frags.len() < sent,
+        "the size limit must have dropped frames: {} >= {sent}",
+        frags.len()
+    );
+    // connection was not dropped by the failing writes: last frame's AU is
+    // reachable only if the server kept reading; instead verify ordering and
+    // that the tail sample (if present) is the final one sent.
+    for (i, fr) in frags.iter().enumerate() {
+        assert_eq!(fr.tfdt, (i as u64) * 3600, "contiguous while writable");
+        assert_eq!(fr.dur, 3600);
+        assert_eq!(fr.seq, i as u32 + 1);
+        assert_eq!(fr.sync, i == 0);
+    }
+    let last = frags.last().unwrap();
+    let want_ms = (last.tfdt + last.dur as u64) / 90;
+    assert_eq!(f[0], format!("{EPOCH}-{want_ms}.mp4"));
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = last_au;
+}
+
+/// Kill -9 with frames only seconds (not yet named) old: after a restart the
+/// recovery must give the dot file its segment name with everything durable.
+#[test]
+fn kill9_restart_names_open_segment() {
+    let vdir = tmpdir("t14");
+    let port = free_port();
+    let mut child = spawn_app(&vdir, port, None);
+    wait_listen(port);
+    let mut s = cam_at(port, "cam-kill");
+    let mut aus: Vec<Vec<u8>> = Vec::new();
+    for i in 0..60u64 {
+        let nal = if i == 0 { &ID[..] } else { &P[..] };
+        let mut au = Vec::new();
+        au.extend((nal.len() as u32).to_be_bytes());
+        au.extend(nal);
+        aus.push(au);
+        send(&mut s, &frame(i == 0, i * 3600, &[nal]));
+        std::thread::sleep(Duration::from_millis(50)); // 3 s stream
+    }
+    std::thread::sleep(Duration::from_millis(400)); // let the last fsyncs land
+    child.kill().unwrap(); // SIGKILL: nothing unflushed survives, but fsynced data does
+    let _ = child.wait();
+    drop(s);
+
+    let mut child = spawn_app(&vdir, port, None); // restart, same dir and port
+    wait_listen(port);
+    let f = wait_finals(&vdir, "cam-kill", 1);
+    assert_no_dot(&vdir, "cam-kill");
+    let mut total = 0usize;
+    for name in &f {
+        let b = read_file(&vdir, "cam-kill", name);
+        let frags = parse_frags(&b);
+        assert_eq!(frags[0].tfdt, 0);
+        assert!(frags[0].sync);
+        for (i, fr) in frags.iter().enumerate() {
+            assert_eq!(fr.data, aus[i], "sample {i} byte-for-byte");
+        }
+        total += frags.len();
+    }
+    // frames older than 1 s before the kill must all be there; only the
+    // in-flight tail may be missing
+    assert!(total >= 45, "lost too much: {total} of 60");
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[test]
