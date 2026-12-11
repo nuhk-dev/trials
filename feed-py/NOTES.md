@@ -1,15 +1,15 @@
 # How it stays correct
 - SQLite in $DATA_DIR, WAL, `synchronous=FULL`: COMMIT fsyncs before a `200`,
-  so a power cut only loses requests never answered. Disk full fails the
-  commit; the writer rolls back and reopens, `507` is returned and nothing
-  added, while readers (separate read transactions) and restarts still work.
-- All writes run in one `BEGIN IMMEDIATE` transaction under one writer lock,
-  with `n = MAX(n)+1`; aborts release `n`, so numbers are gap-free forever.
-- Idempotency: a `keys` table maps key -> (n, sha256 of request): same key +
-  same body returns the stored `n`, different body is `409`; all on disk, so
-  it survives restarts. A `present` table tracks existing ids; a `404`
-  remove records nothing, so a retried remove can still succeed later.
-- Only the highest `n` and a condition variable are in RAM; the log, indexes
-  and key map stay on disk, so memory is constant however large the feed.
-- Long-poll readers wait on a condition variable, not the database, so 150
-  waiters are just parked threads and never block the writer.
+  so a power cut only loses requests never answered. On a full disk the commit
+  fails, rolls back in place and answers `507`; writes resume when space back.
+- Auto-checkpoints off (a checkpoint extends the main DB, so on a full disk
+  it must never ride a commit or read); the writer folds the WAL back
+  best-effort every 64 successful commits and at startup.
+- A pinned reader connection stays open forever: SQLite deletes -wal/-shm
+  only when the last connection closes, and those cannot be recreated on a
+  full disk; the writer connection is reused after rollback, not closed.
+- Writes: one `BEGIN IMMEDIATE` transaction under one lock, `n = MAX(n)+1`;
+  aborts release `n`, so numbers stay gap-free. `keys` maps key to
+  (n, sha256(body)); same key + same body answers the old `n` even while
+  full, different body `409`. Only the highest `n` is in RAM; waiting
+  readers use a condition variable, never a database lock.

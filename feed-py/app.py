@@ -4,6 +4,12 @@ One ordered list of changes (put/remove) persisted in SQLite (WAL,
 synchronous=FULL) inside $DATA_DIR.  All state lives on disk so memory stays
 constant no matter how long the feed grows; only the highest number and a
 condition variable are kept in RAM.
+
+Disk-full policy: at least two connections (a pinned reader and the writer)
+are always open, so SQLite never treats a close as "last connection" and
+never tears down the -wal/-shm files - recreating them on a full disk would
+fail.  Automatic checkpoints are disabled; the writer checkpoints
+explicitly, best-effort, only after commits that succeeded.
 """
 
 from __future__ import annotations
@@ -11,9 +17,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import signal
 import sqlite3
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional
 from urllib.parse import parse_qs, urlparse
@@ -51,29 +59,48 @@ class Feed:
         self._write_lock = threading.Lock()
         self._cond = threading.Condition(threading.Lock())
         self._writer = self._open_writer()
+        # A permanent second connection: while any connection is open SQLite
+        # never runs the "last connection closed" WAL checkpoint that deletes
+        # -wal/-shm (those files cannot be recreated on a full disk).
+        self._pinned = self._connect()
         self._local = threading.local()
+        self._commits = 0
         with self._write_lock:
             self._last: int = self._max_n(self._writer)
 
     # ---- connections -------------------------------------------------
 
     def _connect(self) -> sqlite3.Connection:
-        # The writer is used from request threads; it is serialised by
-        # self._write_lock, so sqlite's thread check is not needed.
+        # Connections are shared across threads (the writer is serialised by
+        # self._write_lock, readers use one thread-local connection), so
+        # sqlite's thread check is not needed.
         conn = sqlite3.connect(
             self._db_path,
             timeout=10.0,
             isolation_level=None,
             check_same_thread=False,
         )
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("PRAGMA cache_size=-400")
-        conn.execute("PRAGMA synchronous=FULL")
+        # No implicit checkpoints: on a full disk a checkpoint (which extends
+        # the main database) must never fail a commit or a read.  The writer
+        # checkpoints explicitly after successful commits; failures are
+        # ignored and retried later.
+        conn.execute("PRAGMA wal_autocheckpoint=0")
         return conn
 
     def _open_writer(self) -> sqlite3.Connection:
         conn = self._connect()
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA journal_size_limit=0")
+        # Replay any WAL left by a crash back into the main database
+        # (frees the WAL space).  Best-effort: on a full disk this cannot
+        # extend the database and just fails harmlessly.
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass
         conn.execute(
             "CREATE TABLE IF NOT EXISTS changes ("
             " n INTEGER PRIMARY KEY,"
@@ -111,91 +138,90 @@ class Feed:
 
     # ---- writes ------------------------------------------------------
 
-    def _commit_writer(self) -> None:
-        """Finish the writer transaction; on any error reset the writer."""
-        try:
-            self._writer.execute("COMMIT")
-        except Exception:
-            self._reset_writer()
-            raise
-
     def _reset_writer(self) -> None:
-        """Roll back and reopen the writer connection after a failure."""
-        try:
-            self._writer.execute("ROLLBACK")
-        except Exception:
-            pass
-        try:
-            self._writer.close()
-        except Exception:
-            pass
+        """Clean up after a failed write.  Prefer keeping the connection:
+        on a full disk a reopen may not be able to recreate the -shm file,
+        while a rolled-back WAL connection stays usable."""
+        if self._writer is not None:
+            try:
+                if self._writer.in_transaction:
+                    self._writer.execute("ROLLBACK")
+                return
+            except Exception:
+                try:
+                    self._writer.close()
+                except Exception:
+                    pass
         try:
             self._writer = self._open_writer()
-            try:
-                self._writer.execute("ROLLBACK")
-            except Exception:
-                pass
         except Exception:
             self._writer = None  # type: ignore[assignment]
+
+    def _maybe_checkpoint(self) -> None:
+        """Best-effort: fold the WAL into the main database periodically so
+        the WAL stays small.  Never fails a request; on a full disk this
+        simply does nothing until space returns."""
+        self._commits += 1
+        if self._commits % 64 != 0:
+            return
+        try:
+            self._writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            pass
 
     def _write(self, op: int, req_id: str, key: str, data: str) -> Optional[int]:
         """One serialised write transaction.  Returns n, or None for 404."""
         with self._write_lock:
-            if self._writer is None:
-                self._writer = self._open_writer()
-            w = self._writer
             reqhash = _request_hash(op, req_id, data)
             try:
+                if self._writer is None:
+                    self._writer = self._open_writer()
+                w = self._writer
                 w.execute("BEGIN IMMEDIATE")
                 row = w.execute(
                     "SELECT n, reqhash FROM keys WHERE key = ?", (key,)
                 ).fetchone()
-                try:
-                    if row is not None:
-                        if row[1] != reqhash:
-                            w.execute("ROLLBACK")
-                            raise ConflictError()
-                        n = int(row[0])
-                        w.execute("COMMIT")
-                        return n
-                    if op == OP_REMOVE:
-                        exists = w.execute(
-                            "SELECT 1 FROM present WHERE id = ?", (req_id,)
-                        ).fetchone()
-                        if exists is None:
-                            # 404: does not use up the key.
-                            w.execute("ROLLBACK")
-                            return None
-                    n = self._max_n(w) + 1
-                    if op == OP_PUT:
-                        w.execute(
-                            "INSERT INTO changes (n, op, id, data) VALUES (?, ?, ?, ?)",
-                            (n, OP_PUT, req_id, data),
-                        )
-                        w.execute(
-                            "INSERT OR REPLACE INTO present (id) VALUES (?)", (req_id,)
-                        )
-                    else:
-                        w.execute(
-                            "INSERT INTO changes (n, op, id, data) VALUES (?, ?, ?, NULL)",
-                            (n, OP_REMOVE, req_id),
-                        )
-                        w.execute("DELETE FROM present WHERE id = ?", (req_id,))
+                if row is not None:
+                    if row[1] != reqhash:
+                        w.execute("ROLLBACK")
+                        raise ConflictError()
+                    n = int(row[0])
+                    w.execute("COMMIT")
+                    return n
+                if op == OP_REMOVE:
+                    exists = w.execute(
+                        "SELECT 1 FROM present WHERE id = ?", (req_id,)
+                    ).fetchone()
+                    if exists is None:
+                        # 404: does not use up the key.
+                        w.execute("ROLLBACK")
+                        return None
+                n = self._max_n(w) + 1
+                if op == OP_PUT:
                     w.execute(
-                        "INSERT INTO keys (key, n, reqhash) VALUES (?, ?, ?)",
-                        (key, n, reqhash),
+                        "INSERT INTO changes (n, op, id, data) VALUES (?, ?, ?, ?)",
+                        (n, OP_PUT, req_id, data),
                     )
-                    self._commit_writer()
-                except (sqlite3.Error, OSError):
-                    self._reset_writer()
-                    raise DiskFullError()
-            except DiskFullError:
-                raise
-            except ConflictError:
+                    w.execute(
+                        "INSERT OR REPLACE INTO present (id) VALUES (?)", (req_id,)
+                    )
+                else:
+                    w.execute(
+                        "INSERT INTO changes (n, op, id, data) VALUES (?, ?, ?, NULL)",
+                        (n, OP_REMOVE, req_id),
+                    )
+                    w.execute("DELETE FROM present WHERE id = ?", (req_id,))
+                w.execute(
+                    "INSERT INTO keys (key, n, reqhash) VALUES (?, ?, ?)",
+                    (key, n, reqhash),
+                )
+                w.execute("COMMIT")
+            except (DiskFullError, ConflictError):
                 raise
             except (sqlite3.Error, OSError) as exc:
                 self._reset_writer()
                 raise DiskFullError() from exc
+            self._maybe_checkpoint()
             with self._cond:
                 self._last = n
                 self._cond.notify_all()
@@ -227,6 +253,16 @@ class Feed:
                         self._cond.wait(remaining)
             else:  # n beyond the end of the feed
                 raise ValueError("n above last")
+        try:
+            return self._read_changes(n, limit)
+        except sqlite3.Error:
+            # The thread's connection may hold a stale view (e.g. its WAL
+            # snapshot predates a writer's reopen); retry once on a brand
+            # new connection before giving up.
+            self._local.conn = None
+            return self._read_changes(n, limit)
+
+    def _read_changes(self, n: int, limit: int) -> tuple[list[dict[str, Any]], int]:
         conn = self._reader()
         rows = conn.execute(
             "SELECT n, op, id, data FROM changes WHERE n > ? ORDER BY n LIMIT ?",
@@ -350,7 +386,8 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._json(410, {"error": "n above last"})
             return
-        except sqlite3.Error:
+        except Exception:
+            traceback.print_exc()
             self._json(500, {"error": "read failed"})
             return
         self._json(200, {"changes": changes, "last": last})
@@ -460,6 +497,13 @@ class Server(ThreadingHTTPServer):
 
 
 def main() -> None:
+    # If the folder lives on a size-limited filesystem, writes past the limit
+    # raise SIGXFSZ; ignore it so they surface as EFBIG errors (-> 507)
+    # instead of killing the process.
+    try:
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    except (AttributeError, ValueError, OSError):
+        pass
     port = int(os.environ.get("PORT", "8080"))
     data_dir = os.environ.get("DATA_DIR", ".")
     os.makedirs(data_dir, exist_ok=True)
