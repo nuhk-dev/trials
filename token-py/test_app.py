@@ -6,6 +6,7 @@ import base64
 import http.client
 import http.server
 import json
+import socket
 import threading
 import time
 from pathlib import Path
@@ -147,6 +148,68 @@ class JwksServer:
     def stop(self) -> None:
         self.server.shutdown()
         self.server.server_close()
+
+
+class CutJwksServer:
+    """Raw key server that can answer with a body shorter than its declared
+    Content-Length and then close the connection: a truncated response that
+    still parses as valid JSON, which http.client hands over without raising."""
+
+    def __init__(self) -> None:
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.lock = threading.Lock()
+        self.body = b'{"keys":[]}'
+        self.extra = 0
+        self._stop = threading.Event()
+        self.sock.settimeout(0.2)
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.sock.getsockname()[1]}/jwks"
+
+    def set_response(self, body: bytes, extra: int = 0) -> None:
+        with self.lock:
+            self.body, self.extra = body, extra
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn: socket.socket) -> None:
+        try:
+            conn.settimeout(2.0)
+            data = b""
+            while b"\r\n\r\n" not in data:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                data += chunk
+            with self.lock:
+                body, extra = self.body, self.extra
+            head = (b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n"
+                    b"Content-Length: %d\r\n\r\n" % (len(body) + extra))
+            conn.sendall(head + body)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def stop(self) -> None:
+        self._stop.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
 
 
 def call(port: int, body: Any, method: str = "POST",
@@ -417,6 +480,22 @@ def test_duplicate_json_names(make_harness: Callable[..., Harness]) -> None:
     assert h.check(assemble(hb, deep, "ES256", EC_PRIV)) == 401
 
 
+def test_payload_encoding_is_strict_utf8(make_harness: Callable[..., Harness]) -> None:
+    """json.loads(bytes) would sniff a BOM (utf-8-sig) and UTF-16/32; both must be refused."""
+    h = make_harness()
+    assert h.ready()
+    hb = b64u(json.dumps({"alg": "ES256", "typ": "at+jwt", "kid": "es"}).encode())
+    payload = json.dumps(base_payload()).encode("utf-8")
+    assert h.check(assemble(hb, b64u(b"\xef\xbb\xbf" + payload), "ES256", EC_PRIV)) == 401
+    assert h.check(assemble(hb, b64u(payload.decode().encode("utf-16")), "ES256", EC_PRIV)) == 401
+    assert h.check(assemble(hb, b64u(payload + b"x"), "ES256", EC_PRIV)) == 401
+    assert h.check(assemble(hb, b64u(payload + payload), "ES256", EC_PRIV)) == 401
+    assert h.check(assemble(hb, b64u(b"[" * 2500), "ES256", EC_PRIV)) == 401
+    assert h.check(assemble(hb, b64u(b'{"iss":"iss","sub":"\xff"}'), "ES256", EC_PRIV)) == 401
+    assert h.check("x" * 100000) in (400, 401, 413)
+    assert h.check(make_token("ES256", EC_PRIV)) == 200
+
+
 def test_bad_requests(make_harness: Callable[..., Harness]) -> None:
     h = make_harness()
     assert h.ready()
@@ -482,6 +561,26 @@ def test_failure_keeps_last_good_set(make_harness: Callable[..., Harness]) -> No
     time.sleep(1.5)  # a failed refresh has already happened, then retried, still failing
     assert h.check(token) == 200  # cached keys, still fresh
     h.jwks.server.fail = False
+
+
+def test_truncated_jwks_does_not_replace_keys(make_harness: Callable[..., Harness]) -> None:
+    """A key set served with a too-large Content-Length then a close is a failed
+    fetch: the last good set must stay, so an attacker cannot cut it in."""
+    cut = CutJwksServer()
+    try:
+        cut.set_response(json.dumps({"keys": [JWK_ES]}).encode())
+        h = make_harness(url=cut.url)
+        assert h.ready()
+        token = make_token("ES256", EC_PRIV)
+        assert h.check(token) == 200
+        evil = ec.generate_private_key(ec.SECP256R1())
+        evil_body = json.dumps({"keys": [jwk_ec(evil, "es", "P-256", 32)]}).encode()
+        cut.set_response(evil_body, 50)  # Content-Length 50 bytes larger than the body
+        time.sleep(7)  # the 5 s refresh picks the truncated answer up
+        assert h.check(token) == 200  # last good set kept, not the attacker's
+        assert h.check(make_token("ES256", evil)) == 401  # attacker key never took over
+    finally:
+        cut.stop()
 
 
 def test_hanging_key_server_does_not_delay_known_kid(make_harness: Callable[..., Harness]) -> None:
@@ -563,6 +662,14 @@ def test_strict_json() -> None:
         app.strict_json(b'{"a":NaN}')
     with pytest.raises(ValueError):
         app.strict_json(b'{"a":Infinity}')
+    with pytest.raises(ValueError):
+        app.strict_json(b"\xef\xbb\xbf" + b'{"a":1}')     # BOM: plain json.loads strips it
+    with pytest.raises(ValueError):
+        app.strict_json('{"a":1}'.encode("utf-16"))       # not UTF-8 text
+    with pytest.raises(ValueError):
+        app.strict_json(b"[" * 2500)                      # deep nesting must not crash
+    with pytest.raises(ValueError):
+        app.strict_json(b'{"a":"\xff"}')                  # invalid UTF-8 byte
     assert app.strict_json(b'{"a":[1,{"b":2}]}') == {"a": [1, {"b": 2}]}
 
 

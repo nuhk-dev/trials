@@ -53,8 +53,21 @@ def _reject_constant(value: str) -> Any:
 
 
 def strict_json(data: bytes) -> Any:
-    """Parse JSON rejecting repeated names at any depth and NaN/Infinity."""
-    return json.loads(data, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_constant)
+    """Parse JSON rejecting repeated names at any depth and NaN/Infinity.
+
+    The bytes are decoded as strict UTF-8 by hand first: json.loads() given
+    bytes sniffs BOMs and UTF-16/32 (a BOM-prefixed document parses as if the
+    BOM were not there), but JSON text here is UTF-8 per RFC 8259 §8.1 with no
+    BOM, so a leading U+FEFF or any non-UTF-8 byte must be refused.
+    """
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise StrictJSONError("invalid UTF-8") from exc
+    try:
+        return json.loads(text, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_constant)
+    except RecursionError as exc:  # deeply nested input can exhaust the scanner stack
+        raise StrictJSONError("too deeply nested") from exc
 
 
 def b64url_decode(s: str) -> bytes | None:
@@ -234,15 +247,14 @@ class KeyStore:
                 return None
 
         opener = urllib.request.build_opener(_NoRedirect)
-        body: bytes
         try:
             with opener.open(self._url, timeout=FETCH_TIMEOUT) as resp:
                 if resp.getcode() != 200:
                     return None
-                body = resp.read(MAX_JWKS_BYTES + 1)
+                body = self._read_exact(resp)
         except Exception:
             return None
-        if len(body) > MAX_JWKS_BYTES:
+        if body is None:
             return None
         try:
             doc = json.loads(body)
@@ -262,6 +274,32 @@ class KeyStore:
                 continue
             store.setdefault(kid, []).append((entry, parse_jwk(entry)))
         return store
+
+    @staticmethod
+    def _read_exact(resp: Any) -> bytes | None:
+        """Read a response body, refusing one whose length does not match the
+        declared Content-Length: http.client.read() returns silently truncated
+        data (no IncompleteRead) when the peer overstates the length and closes."""
+        raw = resp.headers.get("Content-Length")
+        want: int | None = None
+        if raw is not None:
+            try:
+                want = int(raw.strip())
+            except ValueError:
+                return None
+            if want < 0 or want > MAX_JWKS_BYTES:
+                return None  # absent, malformed, or beyond 256 KB: not a valid key set
+        data = bytearray()
+        while len(data) <= MAX_JWKS_BYTES:
+            chunk = resp.read(min(65536, MAX_JWKS_BYTES + 1 - len(data)))
+            if not chunk:
+                break
+            data += chunk
+        if want is not None and len(data) != want:
+            return None  # truncated or longer than declared
+        if len(data) > MAX_JWKS_BYTES:
+            return None
+        return bytes(data)
 
 
 class Checker:
