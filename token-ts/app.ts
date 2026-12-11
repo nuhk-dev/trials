@@ -2,10 +2,12 @@
 //
 // JWS/JWK handling is built directly on the official node:crypto primitives:
 // the strictness this service needs (canonical unpadded base64url with zero
-// unused bits, no repeated JSON names at any depth, refusal of any header
-// carrying crit/jku/jwk/x5u/x5c, per-kid usability rules) is not expressible
-// with existing community packages such as `jose`, so those layers are written
-// here while all actual signature math stays in node:crypto.
+// unused bits, strict RFC 8259 JSON with no repeated names at any depth and no
+// BOM, `crit` refused, per-kid usability rules) is not expressible with
+// existing community packages such as `jose`, so those layers are written here
+// while all actual signature math stays in node:crypto.
+// jku/jwk/x5u/x5c header members are never used and never fetched: they are
+// simply ignored, and the signature is only ever checked against the key set.
 
 import http from 'node:http';
 import fs from 'node:fs';
@@ -57,13 +59,18 @@ export function decodeB64urlStrict(s: string): Buffer | null {
 
 // ------------------------------------------------------------- strict JSON
 // A JSON parser that rejects repeated names in one object at any depth
-// (no mainstream library does this) and non-finite numbers.
+// (no mainstream library does this), non-finite numbers (e.g. 1e999) and
+// nesting beyond MAX_JSON_DEPTH. It follows RFC 8259 exactly: U+FEFF is not
+// whitespace, so a BOM — which TextDecoder would otherwise strip — is refused.
+
+const MAX_JSON_DEPTH = 200;
 
 class JsonError extends Error {}
 
 function parseStrictJsonNoDup(s: string): unknown {
   let i = 0;
   const len = s.length;
+  let depth = 0;
 
   function fail(msg: string): never {
     throw new JsonError(msg);
@@ -159,60 +166,72 @@ function parseStrictJsonNoDup(s: string): unknown {
     fail('unterminated string');
   }
   function object(): Record<string, unknown> {
-    i++; // {
-    const obj: Record<string, unknown> = Object.create(null);
-    const seen = new Set<string>();
-    ws();
-    if (s[i] === '}') {
-      i++;
-      return obj;
-    }
-    for (;;) {
+    if (depth >= MAX_JSON_DEPTH) fail('depth');
+    depth++;
+    try {
+      i++; // {
+      const obj: Record<string, unknown> = Object.create(null);
+      const seen = new Set<string>();
       ws();
-      if (s[i] !== '"') fail('key');
-      const k = str();
-      if (seen.has(k)) fail('duplicate key');
-      seen.add(k);
-      ws();
-      if (s[i] !== ':') fail('colon');
-      i++;
-      ws();
-      obj[k] = value();
-      ws();
-      const c = s[i];
-      if (c === ',') {
-        i++;
-        continue;
-      }
-      if (c === '}') {
+      if (s[i] === '}') {
         i++;
         return obj;
       }
-      fail('object');
+      for (;;) {
+        ws();
+        if (s[i] !== '"') fail('key');
+        const k = str();
+        if (seen.has(k)) fail('duplicate key');
+        seen.add(k);
+        ws();
+        if (s[i] !== ':') fail('colon');
+        i++;
+        ws();
+        obj[k] = value();
+        ws();
+        const c = s[i];
+        if (c === ',') {
+          i++;
+          continue;
+        }
+        if (c === '}') {
+          i++;
+          return obj;
+        }
+        fail('object');
+      }
+    } finally {
+      depth--;
     }
   }
   function array(): unknown[] {
-    i++; // [
-    const arr: unknown[] = [];
-    ws();
-    if (s[i] === ']') {
-      i++;
-      return arr;
-    }
-    for (;;) {
+    if (depth >= MAX_JSON_DEPTH) fail('depth');
+    depth++;
+    try {
+      i++; // [
+      const arr: unknown[] = [];
       ws();
-      arr.push(value());
-      ws();
-      const c = s[i];
-      if (c === ',') {
-        i++;
-        continue;
-      }
-      if (c === ']') {
+      if (s[i] === ']') {
         i++;
         return arr;
       }
-      fail('array');
+      for (;;) {
+        ws();
+        arr.push(value());
+        ws();
+        const c = s[i];
+        if (c === ',') {
+          i++;
+          continue;
+        }
+        if (c === ']') {
+          i++;
+          return arr;
+        }
+        fail('array');
+      }
+    } finally {
+      depth--;
     }
   }
 
@@ -224,10 +243,12 @@ function parseStrictJsonNoDup(s: string): unknown {
 }
 
 // Decodes UTF-8 strictly (fatal), parses strict JSON, requires a top-level object.
+// ignoreBOM keeps a leading U+FEFF visible to the parser (TextDecoder strips it
+// by default) so RFC-8259-strict input can refuse a BOM.
 export function parseJsonObjectStrict(buf: Buffer): object | null {
   let text: string;
   try {
-    text = new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
   } catch {
     return null;
   }
@@ -478,7 +499,9 @@ export async function createService(env: Record<string, string | undefined>): Pr
     const kid = anyH['kid'];
     if (typeof kid !== 'string' || kid.length === 0) return NO;
     if ('crit' in anyH) return NO;
-    if ('jku' in anyH || 'jwk' in anyH || 'x5u' in anyH || 'x5c' in anyH) return NO;
+    // jku/jwk/x5u/x5c are never used and never fetched: presence alone is not
+    // a reason to refuse. Verification below uses only the kid from the key
+    // set, so an attacker's own key material in these members cannot validate.
 
     let entry = keysetMap.get(kid);
     if (entry === undefined) {

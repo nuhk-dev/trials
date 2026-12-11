@@ -2,7 +2,8 @@
 - Fail closed: wrong/unclear → 401, clock or key-set unavailable → 503; only a verified token with an exact grant gives 200.
 - Signature math is official node:crypto; format layers are hand-written because no library (e.g. jose) enforces the needed strictness.
 - base64url accepted only if decode+re-encode reproduces the segment: unpadded, canonical, unused bits zero; fatal TextDecoder forces UTF-8.
-- A hand-written JSON parser (none mainstream catches this) rejects repeated names at any depth and numbers like 1e999.
+- A hand-written RFC 8259 parser (none mainstream catches this) rejects repeated names at any depth, numbers like 1e999, deep nesting, and a BOM (decoded with ignoreBOM so TextDecoder cannot silently strip it).
+- jku/jwk/x5u/x5c headers are ignored, never used and never fetched — verification only ever uses the kid from the key set, so attacker key material in a header cannot validate; crit → 401.
 - Keys indexed per kid: two keys with one kid are unusable; broken/non-sig/wrong-kind keys (RSA<2048, EC non-P-256, OKP non-Ed25519, stated alg/use mismatch) are skipped without stopping others; key alg is matched against header alg.
 - Clock file re-read and integer-checked per check; exp/nbf/iat ±30 s and exp−iat ≤ 3600 s use that reading only.
 - JWKS: 2 s timeout, no redirects, ≤256 KB, 5 s refresh, 1 s retry, last good set kept; unknown kid triggers one shared awaited fetch, ≤1/s; >20 s without good fetch → 503; removed key refused via 5 s refresh + kid fetch (<6 s).

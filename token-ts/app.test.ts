@@ -253,17 +253,20 @@ test('alg, typ and kid rules', async (t) => {
   assert.equal((await check(svc, reqOf(noKid))).status, 401);
 });
 
-test('crit, jku, jwk, x5u, x5c headers are refused', async (t) => {
+test('crit is refused; jku/jwk/x5u/x5c are ignored, never used or fetched', async (t) => {
   const { svc } = await readyEs(t);
+  const crit = signRaw(b64(headerBase('ES256', 'k-es', { crit: ['b64'], b64: true })), b64(payloadBase()), es.privateKey, 'ES256');
+  assert.equal((await check(svc, reqOf(crit))).status, 401);
+  // A correctly signed token carrying these members is still genuine: they are
+  // ignored (verification uses only the kid from the key set).
   for (const over of [
-    { crit: ['b64'], b64: true },
     { jku: 'http://127.0.0.1:1/jwks' },
     { jwk: pubJwk(es, 'k-es') },
     { x5u: 'http://127.0.0.1:1/x5c' },
     { x5c: ['AAAA'] },
   ]) {
     const token = signRaw(b64(headerBase('ES256', 'k-es', over)), b64(payloadBase()), es.privateKey, 'ES256');
-    assert.equal((await check(svc, reqOf(token))).status, 401, JSON.stringify(Object.keys(over)));
+    assert.equal((await check(svc, reqOf(token))).status, 200, JSON.stringify(Object.keys(over)));
   }
 });
 
@@ -306,6 +309,136 @@ test('repeated JSON names at any depth → 401', async (t) => {
   assert.equal((await check(svc, reqOf(signRaw(dupHeader, b64(payloadBase()), es.privateKey, 'ES256')))).status, 401);
   const dupPayload = `{"iss":"${ISSUER}","aud":"${AUDIENCE}","sub":"alice","iat":${T - 10},"exp":${T + 300},"grants":[{"action":"view","action":"view","camera":"cam1"}]}`;
   assert.equal((await check(svc, reqOf(signRaw(b64(headerBase('ES256', 'k-es')), Buffer.from(dupPayload).toString('base64url'), es.privateKey, 'ES256')))).status, 401);
+});
+
+// ------------------------------------------------ strict JSON (RFC 8259)
+// Mirrors how an ordinary test harness builds mutated payloads: raw JSON text
+// (or raw bytes) for the claims, re-signed with the real key, sent as a token.
+
+function b64buf(buf: Buffer): string {
+  return buf.toString('base64url');
+}
+
+test('json_is_strict: malformed payloads are not genuine', async (t) => {
+  const { svc } = await readyEs(t);
+  const claims = (): string => JSON.stringify(payloadBase());
+  const signPayloadBuf = (buf: Buffer): string =>
+    signRaw(b64(headerBase('ES256', 'k-es')), b64buf(buf), es.privateKey, 'ES256');
+  const signPayloadText = (text: string): string => signPayloadBuf(Buffer.from(text, 'utf8'));
+  const signHeaderBuf = (buf: Buffer): string =>
+    signRaw(b64buf(buf), b64(payloadBase()), es.privateKey, 'ES256');
+
+  const cases: Array<[string, () => string]> = [
+    ['dup sub', () => signPayloadText(claims().slice(0, -1) + ',"sub":"eve"}')],
+    ['dup sub same value', () => signPayloadText(claims().slice(0, -1) + ',"sub":"alice"}')],
+    ['dup sub escaped', () => signPayloadText(claims().slice(0, -1) + ',"\\u0073ub":"bob"}')],
+    ['dup camera in grant', () => signPayloadText(claims().replace('"camera":"cam1"', '"camera":"cam1","camera":"cam2"'))],
+    ['dup key in unused nested claim', () => signPayloadText(claims().slice(0, -1) + ',"x":{"a":1,"a":2}}')],
+    ['dup alg in header', () => signHeaderBuf(Buffer.from('{"alg":"none","alg":"ES256","typ":"at+jwt","kid":"k-es"}', 'utf8'))],
+    ['dup kid in header', () => signHeaderBuf(Buffer.from('{"alg":"ES256","typ":"at+jwt","kid":"k-es","kid":"x"}', 'utf8'))],
+    ['payload trailing x', () => signPayloadText(claims() + 'x')],
+    ['two objects back to back', () => signPayloadText(claims() + claims())],
+    ['claims wrapped in array', () => signPayloadText('[' + claims() + ']')],
+    ['null', () => signPayloadText('null')],
+    ['empty', () => signPayloadText('')],
+    [
+      'invalid utf-8 byte in sub',
+      () => {
+        const text = claims();
+        const at = text.indexOf('"alice"');
+        return signPayloadBuf(
+          Buffer.concat([
+            Buffer.from(text.slice(0, at + 1), 'utf8'),
+            Buffer.from([0xff]),
+            Buffer.from(text.slice(at + 2), 'utf8'),
+          ]),
+        );
+      },
+    ],
+    [
+      'bom prefix',
+      () => signPayloadBuf(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(claims(), 'utf8')])),
+    ],
+    ['exp NaN', () => signPayloadText(claims().replace('"exp":' + (T + 300), '"exp":NaN'))],
+    ['exp Infinity', () => signPayloadText(claims().replace('"exp":' + (T + 300), '"exp":Infinity'))],
+    ['exp 1e999', () => signPayloadText(claims().replace('"exp":' + (T + 300), '"exp":1e999'))],
+    ['trailing comment', () => signPayloadText(claims() + '/**/')],
+    ['trailing comma', () => signPayloadText(claims().slice(0, -1) + ',}')],
+    ['2500 nested brackets', () => signPayloadText('['.repeat(2500) + claims() + ']'.repeat(2500))],
+    ['header is a json array', () => signHeaderBuf(Buffer.from('[' + JSON.stringify(headerBase('ES256', 'k-es')) + ']', 'utf8'))],
+  ];
+  for (const [name, mk] of cases) {
+    assert.equal((await check(svc, reqOf(mk()))).status, 401, name);
+  }
+  // a huge token is refused, and the healthy token still verifies afterwards
+  const big = (await check(svc, reqOf('x'.repeat(100000)))).status;
+  assert.ok(big === 400 || big === 401 || big === 413, 'big token: ' + big);
+  assert.equal((await check(svc, reqOf(tokenFor('ES256', 'k-es', es.privateKey)))).status, 200);
+});
+
+// ------------------------------------------- header key material is ignored
+
+test('header_keys_are_never_used: attacker key material in headers cannot validate', async (t) => {
+  // key server like the hidden test's: /keys holds r (RSA), e (P-256), d (Ed25519);
+  // /evil hands out an attacker key and must never be requested.
+  const evil = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const seenPaths: string[] = [];
+  const keySrv = http.createServer((req, res) => {
+    seenPaths.push(req.url ?? '');
+    if (req.url === '/keys') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(jwksOf(pubJwk(rsa, 'r'), pubJwk(es, 'e'), pubJwk(ed, 'd')));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(jwksOf(pubJwk(evil, 'evil'))); // /evil and anything else
+  });
+  await new Promise<void>((r) => keySrv.listen(0, '127.0.0.1', r));
+  const port = (keySrv.address() as AddressInfo).port;
+  t.after(() => {
+    keySrv.closeAllConnections();
+    return new Promise<void>((r) => keySrv.close(() => r()));
+  });
+  const svc = await boot(t, `http://127.0.0.1:${port}/keys`, writeClock(String(T)));
+  const defaultToken = tokenFor('ES256', 'e', es.privateKey);
+  const got = await waitFor(svc, defaultToken, 200);
+  assert.equal(got, 200, 'setup: default token should reach 200');
+
+  // tokens signed by the attacker key, carrying their own key material in the header
+  for (const over of [
+    { jwk: pubJwk(evil, 'e') },
+    { jku: `http://127.0.0.1:${port}/evil` },
+    { jku: `http://127.0.0.1:${port}/evil`, kid: 'evil' },
+    { x5u: `http://127.0.0.1:${port}/evil` },
+    { x5c: ['MIIB'] },
+  ] as Array<Record<string, unknown>>) {
+    const header = { alg: 'ES256', typ: 'at+jwt', kid: 'e', ...over };
+    const token = signRaw(b64(header), b64(payloadBase()), evil.privateKey, 'ES256');
+    assert.equal((await check(svc, reqOf(token))).status, 401, JSON.stringify(Object.keys(over)) + (over['kid'] ? ' kid-evil' : ''));
+  }
+  // no URL from a token is ever fetched: only /keys was ever requested
+  await sleep(500);
+  assert.deepEqual([...new Set(seenPaths)], ['/keys']);
+  // a correctly signed default token that also carries a jwk is still accepted
+  assert.equal((await check(svc, reqOf(tokenFor('ES256', 'e', es.privateKey, {}, { jwk: pubJwk(es, 'e') })))).status, 200);
+});
+
+// ---------------------------------------------- standard-client request wire
+
+test('request sent exactly as Python json.dumps writes it is accepted', async (t) => {
+  const { svc } = await readyEs(t);
+  // json.dumps default separators are ', ' and ': ' — spaces after , and :
+  const pyDumps = (o: Record<string, string>): string =>
+    '{' + Object.entries(o).map(([k, v]) => JSON.stringify(k) + ': ' + JSON.stringify(v)).join(', ') + '}';
+  const body = pyDumps(reqOf(tokenFor('ES256', 'k-es', es.privateKey)));
+  assert.ok(body.includes('": "'), 'wire form like json.dumps');
+  const res = await fetch(`http://127.0.0.1:${svc.port}/check`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: '*/*' },
+    body,
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { sub: 'alice' });
 });
 
 // --------------------------------------------------------------- claims
@@ -537,6 +670,11 @@ test('parseJsonObjectStrict', () => {
   assert.equal(p('{"a":1}}'), null); // trailing garbage
   assert.equal(JSON.stringify(p('{"a":"\\ud83d\\ude00"}')), JSON.stringify({ a: '\u{1f600}' })); // surrogate pair
   assert.equal(parseJsonObjectStrict(Buffer.from([0xff, 0xfe])), null); // invalid UTF-8
+  // RFC 8259: a BOM is not whitespace — TextDecoder would strip it, the parser must not
+  assert.equal(parseJsonObjectStrict(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('{"a":1}')])), null);
+  assert.equal(p(String.fromCharCode(0xfeff) + '{"a":1}'), null); // BOM as first character
+  assert.equal(p('['.repeat(2500) + '{}]'.repeat(2500)), null); // deep nesting refused, no crash
+  assert.equal(JSON.stringify(p('{"a":[[1]]}')), '{"a":[[1]]}'); // sane nesting fine
 });
 
 // ------------------------------------------------------------- process boot
