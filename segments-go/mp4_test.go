@@ -122,11 +122,11 @@ func TestFragmentStructure(t *testing.T) {
 		auBytes([]byte{0x41, 8}),
 	}
 	samples := []sample{
-		{pts: 100, size: uint32(len(aus[0])), flags: sampleFlagsKey, payload: aus[0]},
-		{pts: 3700, size: uint32(len(aus[1])), flags: sampleFlagsDelta, payload: aus[1]},
-		{pts: 7300, size: uint32(len(aus[2])), flags: sampleFlagsDelta, payload: aus[2]},
+		{pts: 100, dur: 3600, size: uint32(len(aus[0])), flags: sampleFlagsKey, payload: aus[0]},
+		{pts: 3700, dur: 3600, size: uint32(len(aus[1])), flags: sampleFlagsDelta, payload: aus[1]},
+		{pts: 7300, dur: 3600, size: uint32(len(aus[2])), flags: sampleFlagsDelta, payload: aus[2]},
 	}
-	frag := buildFragment(4, 100, samples, 3600)
+	frag := buildFragment(4, 100, samples)
 	boxes := subBoxes(t, frag)
 	if len(boxes) != 2 || boxes[0].typ != "moof" || boxes[1].typ != "mdat" {
 		t.Fatalf("fragment children %v", boxNames(boxes))

@@ -30,19 +30,16 @@ type segment struct {
 	dir      string
 	start    uint64 // epoch + floor(first PTS / 90), in ms
 	firstPTS uint64
-	lastPTS  uint64
-	count    int
-	prevDur  uint64 // duration of the last frame, once its next is known
+	lastPTS  uint64 // PTS of the newest frame added
+	prevPTS  uint64 // PTS of the frame before that
+	prevOK   bool
 
 	seq       uint32 // fragments committed so far (mfhd sequence numbers)
 	f         *os.File
 	path      string
 	committed int64  // bytes of committed (written+fsynced) fragments
+	durSum    uint64 // sum of durations of committed samples
 	err       bool   // a write or fsync failed (disk full): frames dropped
-
-	cCount  int    // frames in committed fragments
-	cLast   uint64 // PTS of last committed frame
-	cSecond uint64 // PTS of the committed frame before that
 
 	pend      []sample
 	pendBytes int
@@ -52,7 +49,7 @@ func newSegment(dir string, epoch uint64, width, height uint16, sps, pps []byte,
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	s := &segment{dir: dir, firstPTS: pts, lastPTS: pts, count: 1, start: epoch + pts/90}
+	s := &segment{dir: dir, firstPTS: pts, lastPTS: pts, start: epoch + pts/90}
 	s.path = filepath.Join(dir, fmt.Sprintf(".s%d-%d", s.start, tmpSeq.Add(1)))
 	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -64,22 +61,29 @@ func newSegment(dir string, epoch uint64, width, height uint16, sps, pps []byte,
 		os.Remove(s.path)
 		return nil, err
 	}
+	// The header counts as committed: cutting back after a disk-full write
+	// must keep it, or the file would start with a zero-size box.
+	s.committed = int64(len(hdr))
 	s.f = f
 	flags := uint32(sampleFlagsDelta)
 	if key {
 		flags = sampleFlagsKey
 	}
+	// The first frame's duration is only known when the next one arrives.
 	s.pend = []sample{{pts: pts, size: uint32(len(first)), flags: flags, payload: first}}
 	s.pendBytes = len(first)
 	return s, nil
 }
 
+// appendSample adds a frame. A sample's duration is the PTS difference to the
+// next frame, so appending one also settles the duration of the frame before
+// it, which can then be written out.
 func (s *segment) appendSample(p []byte, pts uint64, key bool) {
-	if s.count >= 1 {
-		s.prevDur = pts - s.lastPTS
+	if n := len(s.pend); n > 0 && s.pend[n-1].dur == 0 {
+		s.pend[n-1].dur = uint32(pts - s.pend[n-1].pts)
 	}
+	s.prevPTS, s.prevOK = s.lastPTS, true
 	s.lastPTS = pts
-	s.count++
 	flags := uint32(sampleFlagsDelta)
 	if key {
 		flags = sampleFlagsKey
@@ -88,7 +92,17 @@ func (s *segment) appendSample(p []byte, pts uint64, key bool) {
 	s.pendBytes += len(p)
 }
 
-// drop discards pending frames after a failed write and keeps the file
+// prevDur is the duration of the frame before the newest one, used when the
+// newest one has no next frame that is recorded with the same configuration
+// within 5 seconds.
+func (s *segment) prevDur() uint64 {
+	if s.prevOK && s.lastPTS > s.prevPTS {
+		return s.lastPTS - s.prevPTS
+	}
+	return defaultDur
+}
+
+// drop discards pending frames after a failed write; the file stays
 // consistent at the last committed fragment.
 func (s *segment) drop() {
 	s.err = true
@@ -96,29 +110,55 @@ func (s *segment) drop() {
 	s.pendBytes = 0
 }
 
-// flush writes everything pending as one moof+mdat and fsyncs it.
-func (s *segment) flush() {
-	if s == nil || len(s.pend) == 0 || s.f == nil {
+// rewind cuts the file back to the last committed fragment and repositions
+// the write offset there. Without the Seek the next write would land past
+// the truncated end and leave a hole of zero bytes in the file.
+func (s *segment) rewind() bool {
+	if err := s.f.Truncate(s.committed); err != nil {
+		s.drop()
+		return false
+	}
+	if _, err := s.f.Seek(s.committed, io.SeekStart); err != nil {
+		s.drop()
+		return false
+	}
+	if err := s.f.Sync(); err != nil {
+		s.drop()
+		return false
+	}
+	s.err = false
+	return true
+}
+
+// writeOut commits pending samples as one moof+mdat and fsyncs it. With
+// all=false the newest sample is held back: its duration is not known until
+// the next frame arrives, and committing a guessed duration could write a
+// value the checker would later find wrong.
+func (s *segment) writeOut(all bool) {
+	if s == nil || s.f == nil {
 		return
 	}
-	if s.err {
-		// Try to resume after a disk-full: cut back to the last good fragment.
-		if err := s.f.Truncate(s.committed); err != nil {
-			s.drop()
-			return
-		}
-		if err := s.f.Sync(); err != nil {
-			s.drop()
-			return
-		}
-		s.err = false
+	if s.err && !s.rewind() {
+		return
 	}
 	wrote := s.pend
-	guess := s.prevDur
-	if guess == 0 {
-		guess = defaultDur
+	if !all {
+		// The newest sample's duration needs its next frame, so it is held
+		// back; with nothing else to write there is nothing to commit.
+		if len(wrote) < 2 {
+			return
+		}
+		wrote = wrote[:len(wrote)-1]
 	}
-	frag := buildFragment(s.seq+1, uint32(wrote[0].pts-s.firstPTS), wrote, guess)
+	if len(wrote) == 0 {
+		return
+	}
+	for i := range wrote {
+		if wrote[i].dur == 0 {
+			wrote[i].dur = defaultDur // only reachable for an isolated frame
+		}
+	}
+	frag := buildFragment(s.seq+1, uint32(wrote[0].pts-s.firstPTS), wrote)
 	if _, err := s.f.Write(frag); err != nil {
 		s.drop()
 		return
@@ -126,57 +166,77 @@ func (s *segment) flush() {
 	s.committed += int64(len(frag))
 	if err := s.f.Sync(); err != nil {
 		s.committed -= int64(len(frag))
-		s.f.Truncate(s.committed)
+		s.err = true
+		if err2 := s.f.Truncate(s.committed); err2 == nil {
+			s.f.Seek(s.committed, io.SeekStart)
+		}
 		s.drop()
 		return
 	}
 	s.seq++
-	for _, sm := range wrote {
-		s.cSecond = s.cLast
-		s.cLast = sm.pts
-		s.cCount++
+	for i := range wrote {
+		s.durSum += uint64(wrote[i].dur)
+		s.pendBytes -= len(wrote[i].payload)
 	}
-	s.pend = nil
-	s.pendBytes = 0
+	s.pend = s.pend[len(wrote):]
 }
 
-// length returns the segment length in ms per the naming formula, using the
-// frames actually in committed fragments.
-func (s *segment) length() uint64 {
-	if s.cCount <= 1 {
-		return defaultDur / 90
-	}
-	return (s.cLast - s.firstPTS + (s.cLast - s.cSecond)) / 90
-}
+func (s *segment) flush() { s.writeOut(false) }
 
-func (s *segment) finalName() string {
-	return fmt.Sprintf("%013d-%d.mp4", s.start, s.length())
-}
-
-// close commits the last fragment and gives the file its final name.
-func (s *segment) close() {
+// close ends the segment. d is the duration for the final frame; d == 0
+// means the frame before it. The file is then given its final name.
+func (s *segment) close(d uint64) {
 	if s == nil || s.f == nil {
 		return
 	}
-	s.flush()
-	if s.cCount == 0 {
+	if n := len(s.pend); n > 0 && s.pend[n-1].dur == 0 {
+		if d == 0 {
+			d = s.prevDur()
+		}
+		s.pend[n-1].dur = uint32(d)
+	}
+	s.writeOut(true)
+	// If the disk was still full, keep cutting the file back to the last
+	// committed fragment: it must never get its name with a torn tail.
+	for tries := 0; s.err && tries < 10; tries++ {
+		s.rewind()
+		if !s.err {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if s.seq == 0 {
 		s.f.Close()
 		os.Remove(s.path)
 		s.f = nil
 		return
 	}
-	if err := s.f.Sync(); err != nil {
-		log.Printf("segment %s final sync: %v", s.path, err)
-	}
+	s.f.Sync()
 	s.f.Close()
 	s.f = nil
 	target := filepath.Join(s.dir, s.finalName())
-	if err := os.Rename(s.path, target); err != nil {
-		log.Printf("segment rename %s: %v", target, err)
-		os.Remove(s.path)
-		return
+	// Renaming needs a little directory space; if the disk was just full it
+	// may take a moment, and recovery would rename the temp later anyway.
+	for tries := 0; ; tries++ {
+		err := os.Rename(s.path, target)
+		if err == nil {
+			break
+		}
+		if tries >= 12 {
+			log.Printf("segment rename %s -> %s failed: %v; recovery will finish it", s.path, target, err)
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
 	syncDir(s.dir)
+}
+
+// length returns the segment length in ms: the total duration of the
+// committed samples.
+func (s *segment) length() uint64 { return s.durSum / 90 }
+
+func (s *segment) finalName() string {
+	return fmt.Sprintf("%013d-%d.mp4", s.start, s.length())
 }
 
 func syncDir(dir string) {
@@ -188,9 +248,10 @@ func syncDir(dir string) {
 	f.Close()
 }
 
-// lengthFor computes a segment length from relative PTS values (first frame
-// at 0) as found in a written file: count 1 is alone, else the last frame
-// takes the duration of the frame before it.
+// lengthFor computes a segment length in ms from relative PTS values (first
+// frame at 0) as found in a written file: the newest recorded frame has no
+// next frame recorded, so it takes the duration of the frame before it, or
+// 3600 if it is alone.
 func lengthFor(count int, last, second uint64) uint64 {
 	if count <= 1 {
 		return defaultDur / 90
@@ -199,9 +260,11 @@ func lengthFor(count int, last, second uint64) uint64 {
 }
 
 // scanSegment walks a written file's boxes and returns how many samples it
-// holds, the last and second-to-last sample PTS relative to the first, and
-// the byte offset of the end of the last complete moof+mdat pair.
-func scanSegment(rd *bufio.Reader, fileSize int64) (count int, last, second int64, good int64) {
+// holds, the last and second-to-last sample PTS relative to the first, the
+// file offset of the last sample's duration field in its trun, and the byte
+// offset of the end of the last complete moof+mdat pair.
+func scanSegment(rd *bufio.Reader, fileSize int64) (count int, last, second int64, lastDurOff int64, good int64) {
+	lastDurOff = -1
 	off := int64(0)
 	hdr := func(o int64) (string, int64, error) {
 		var h [8]byte
@@ -216,19 +279,19 @@ func scanSegment(rd *bufio.Reader, fileSize int64) (count int, last, second int6
 	}
 	typ, sz, err := hdr(off)
 	if err != nil || typ != "ftyp" {
-		return 0, 0, 0, 0
+		return 0, 0, 0, -1, 0
 	}
 	off += sz
 	io.CopyN(io.Discard, rd, sz-8)
 	typ, sz, err = hdr(off)
 	if err != nil || typ != "moov" {
-		return 0, 0, 0, 0
+		return 0, 0, 0, -1, 0
 	}
 	off += sz
 	io.CopyN(io.Discard, rd, sz-8)
 	for off < fileSize {
 		fragStart := off
-		typ, msz, err := hdr(off)
+		typ, msz, err := hdr(fragStart)
 		if err != nil || typ != "moof" {
 			return
 		}
@@ -236,7 +299,7 @@ func scanSegment(rd *bufio.Reader, fileSize int64) (count int, last, second int6
 		if _, err := io.ReadFull(rd, body); err != nil {
 			return
 		}
-		base, durs, sumSizes, ok := parseMoof(body)
+		base, durs, sumSizes, trunOff, ok := parseMoof(body)
 		if !ok {
 			return
 		}
@@ -247,11 +310,14 @@ func scanSegment(rd *bufio.Reader, fileSize int64) (count int, last, second int6
 		io.CopyN(io.Discard, rd, dsz-8)
 		off = fragStart + msz + dsz
 		var cum uint64
-		for _, d := range durs {
+		for j, d := range durs {
 			pts := int64(base + cum)
 			second = last
 			last = pts
 			count++
+			// trun box: 8 header + 4 ver/flags + 4 count + 4 data offset,
+			// then 12 bytes per sample (duration, size, flags).
+			lastDurOff = fragStart + 8 + int64(trunOff) + 20 + 12*int64(j)
 			cum += uint64(d)
 		}
 		good = off
@@ -259,60 +325,64 @@ func scanSegment(rd *bufio.Reader, fileSize int64) (count int, last, second int6
 	return
 }
 
-// parseMoof validates a moof body and returns its tfdt base plus the sample
-// durations and total sample bytes from its trun.
-func parseMoof(b []byte) (base uint64, durs []uint32, sumSizes uint64, ok bool) {
+// parseMoof validates a moof body and returns its tfdt base, the sample
+// durations and total sample bytes from its trun, and the offset of the trun
+// box (from the moof body start) so the last duration field can be patched.
+func parseMoof(b []byte) (base uint64, durs []uint32, sumSizes uint64, trunOff int, ok bool) {
 	mfhd := false
+	trunOff = -1
 	var trun []byte
-	for len(b) >= 8 {
-		sz := int(binary.BigEndian.Uint32(b[0:4]))
-		typ := string(b[4:8])
-		if sz < 8 || sz > len(b) {
-			return 0, nil, 0, false
+	for off := 0; len(b)-off >= 8; {
+		sz := int(binary.BigEndian.Uint32(b[off : off+4]))
+		typ := string(b[off+4 : off+8])
+		if sz < 8 || off+sz > len(b) {
+			return 0, nil, 0, -1, false
 		}
-		body := b[8:sz]
+		body := b[off+8 : off+sz]
 		switch typ {
 		case "mfhd":
 			mfhd = true
 		case "traf":
 			t := body
-			for len(t) >= 8 {
-				tsz := int(binary.BigEndian.Uint32(t[0:4]))
-				ttyp := string(t[4:8])
-				if tsz < 8 || tsz > len(t) {
-					return 0, nil, 0, false
+			toff := 0
+			for len(t)-toff >= 8 {
+				tsz := int(binary.BigEndian.Uint32(t[toff : toff+4]))
+				ttyp := string(t[toff+4 : toff+8])
+				if tsz < 8 || toff+tsz > len(t) {
+					return 0, nil, 0, -1, false
 				}
-				tb := t[8:tsz]
+				tb := t[toff+8 : toff+tsz]
 				switch ttyp {
 				case "tfdt":
 					if tb[0] == 1 {
 						if len(tb) < 12 {
-							return 0, nil, 0, false
+							return 0, nil, 0, -1, false
 						}
 						base = uint64(binary.BigEndian.Uint32(tb[4:8]))<<32 | uint64(binary.BigEndian.Uint32(tb[8:12]))
 					} else {
 						if len(tb) < 8 {
-							return 0, nil, 0, false
+							return 0, nil, 0, -1, false
 						}
 						base = uint64(binary.BigEndian.Uint32(tb[4:8]))
 					}
 				case "trun":
 					trun = tb
+					trunOff = off + 8 + toff
 				}
-				t = t[tsz:]
+				toff += tsz
 			}
 		}
-		b = b[sz:]
+		off += sz
 	}
 	if !mfhd || trun == nil || len(trun) < 12 {
-		return 0, nil, 0, false
+		return 0, nil, 0, -1, false
 	}
 	if binary.BigEndian.Uint32(trun[0:4])&0xFFFFFF != 0x000701 {
-		return 0, nil, 0, false
+		return 0, nil, 0, -1, false
 	}
 	n := int(binary.BigEndian.Uint32(trun[4:8]))
 	if n <= 0 || len(trun) < 12+12*n {
-		return 0, nil, 0, false
+		return 0, nil, 0, -1, false
 	}
 	durs = make([]uint32, 0, n)
 	p := trun[12:]
@@ -320,11 +390,11 @@ func parseMoof(b []byte) (base uint64, durs []uint32, sumSizes uint64, ok bool) 
 		d := binary.BigEndian.Uint32(p[0:4])
 		sz := binary.BigEndian.Uint32(p[4:8])
 		if d == 0 || sz == 0 {
-			return 0, nil, 0, false
+			return 0, nil, 0, -1, false
 		}
 		durs = append(durs, d)
 		sumSizes += uint64(sz)
 		p = p[12:]
 	}
-	return base, durs, sumSizes, true
+	return base, durs, sumSizes, trunOff, true
 }

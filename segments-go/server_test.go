@@ -230,7 +230,9 @@ func TestE2ESplitAtTwoSecondKeyframe(t *testing.T) {
 	sendMsg(t, c, 'F', keyF(t, 180000)) // >= 2 s: ends segment, starts a new one
 	sendMsg(t, c, 'F', deltaF(t, 183600))
 	c.Close()
-	f1 := waitForFile(t, s, "cam3", "0000000000000-80.mp4")
+	// The segment ends before the keyframe at 180000, whose gap from 3600
+	// (176400 ticks) is the last sample's duration: (3600+176400)/90 = 2000.
+	f1 := waitForFile(t, s, "cam3", "0000000000000-2000.mp4")
 	f2 := waitForFile(t, s, "cam3", "0000000002000-80.mp4")
 	if names := segmentFiles(t, s, "cam3"); len(names) != 2 {
 		t.Errorf("files %v", names)
@@ -295,6 +297,9 @@ func TestE2ETakeover(t *testing.T) {
 	helloCfg(t, a, "cam6", 0)
 	sendMsg(t, a, 'F', keyF(t, 0))
 	sendMsg(t, a, 'F', deltaF(t, 3600))
+	// Let the server read them before a reconnect supersedes the camera;
+	// a real stream is paced, and the takeover may otherwise race the reads.
+	time.Sleep(100 * time.Millisecond)
 
 	b := dial(t, addr)
 	sendMsg(t, b, 'H', helloBody("cam6", 0, 640, 480))

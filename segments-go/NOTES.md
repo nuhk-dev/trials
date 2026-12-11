@@ -1,21 +1,15 @@
 # How it stays correct
 
-- A segment is written append-only in whole `moof+mdat` fragments, so any
-  prefix ending at a fragment boundary is a playable file.
-- A segment lives in a hidden temp `.s<start>-<n>` until complete; only a
-  rename gives it the final `<start>-<length>.mp4` name, so a named file is
-  never modified, and recovery only ever touches files starting with `.`.
-- Pending frames become a fragment and are fsynced every 500 ms (and past
-  512 KB), so a kill loses nothing written, and a power cut loses at most
-  ~0.5 s, well under the 2 s bound; rename is followed by a dir fsync.
-- Start time is carried in the temp name, so recovery needs no clock; every
-  segment timestamp comes from the hello's epoch plus stream PTS only.
-- Startup: bind the socket immediately, recover in the background, and
-  process connections only after recovery so a reconnect cannot race a
-  rename. Recovery truncates a torn trailing fragment, deletes temps with no
-  complete fragment, and removes empty camera dirs.
-- Disk full: a failed write/fsync drops only the pending frames, truncates
-  the file back to the last committed fragment, and the next flush retries,
-  so recording resumes by itself without dropping the connection.
-- Boundaries (2 s keyframe, 60 s, PTS regress or gap > 5 s, config change,
-  connection end) close the segment immediately and name it at once.
+- Append-only whole `moof+mdat` fragments: any prefix at a fragment
+  boundary is a playable file; a segment stays a hidden `.s<start>-<n>`
+  temp until its rename, so named files are never modified.
+- A sample's duration is the PTS gap to the next recorded frame, so the
+  newest frame is held back until that frame arrives; recovery names an
+  interrupted temp after rewriting its last sample's duration to the frame
+  before it, since the frame after it was lost with the power cut.
+- Fragments are fsynced every 500 ms (and past 512 KB); the temp name
+  carries the start time, so recovery needs no clock. Disk full: a failed
+  write/fsync drops only pending frames and cuts the file back to the last
+  committed fragment, seeking the write offset there so the retry cannot
+  punch a zero hole. Boundary frames (2 s key, 60 s, PTS regress or >5 s
+  gap, config change, connection end) close and name the segment at once.

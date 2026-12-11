@@ -43,49 +43,60 @@ type helloInfo struct {
 	width, height uint16
 }
 
-var camRe = regexp.MustCompile(`^[a-z0-9-]{1,40}$`)
+// \A..\z, not ^..$: in Go's regexp $ also matches before a trailing newline,
+// which would wrongly accept a camera name like "a\n".
+var camRe = regexp.MustCompile(`\A[a-z0-9-]{1,40}\z`)
 
 func parseHello(b []byte) (helloInfo, error) {
 	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.UseNumber()
 	var v struct {
-		Camera *string       `json:"camera"`
-		Epoch  *json.Number  `json:"epoch"`
-		Width  *json.Number  `json:"width"`
-		Height *json.Number  `json:"height"`
+		Camera *json.RawMessage `json:"camera"`
+		Epoch  *json.RawMessage `json:"epoch"`
+		Width  *json.RawMessage `json:"width"`
+		Height *json.RawMessage `json:"height"`
 	}
 	if err := dec.Decode(&v); err != nil {
 		return helloInfo{}, errBad
 	}
 	// No further JSON values may follow.
-	for {
-		if _, err := dec.Token(); err == nil {
-			return helloInfo{}, errBad
-		} else if err == io.EOF {
-			break
-		} else {
-			return helloInfo{}, errBad
-		}
+	if _, err := dec.Token(); err != io.EOF {
+		return helloInfo{}, errBad
 	}
 	if v.Camera == nil || v.Epoch == nil || v.Width == nil || v.Height == nil {
 		return helloInfo{}, errBad
 	}
-	if !camRe.MatchString(*v.Camera) {
+	// camera must be a JSON string, the numbers plain JSON integers: raw
+	// first-byte checks reject "64" (string), 1.5, true and null alike.
+	var cam string
+	if (*v.Camera)[0] != '"' || json.Unmarshal(*v.Camera, &cam) != nil || !camRe.MatchString(cam) {
 		return helloInfo{}, errBad
 	}
-	epoch, err := strconv.ParseUint(v.Epoch.String(), 10, 64)
+	isInt := func(r *json.RawMessage) bool {
+		c := (*r)[0]
+		return c >= '0' && c <= '9'
+	}
+	if !isInt(v.Epoch) {
+		return helloInfo{}, errBad
+	}
+	epoch, err := strconv.ParseUint(string(*v.Epoch), 10, 64)
 	if err != nil {
 		return helloInfo{}, errBad
 	}
-	wu, err := strconv.ParseUint(v.Width.String(), 10, 64)
-	if err != nil || wu < 16 || wu > 8192 {
+	wh := func(r *json.RawMessage) uint16 {
+		if !isInt(r) {
+			return 0xFFFF // out of range
+		}
+		n, err := strconv.ParseUint(string(*r), 10, 64)
+		if err != nil || n < 16 || n > 8192 {
+			return 0xFFFF
+		}
+		return uint16(n)
+	}
+	w, h := wh(v.Width), wh(v.Height)
+	if w == 0xFFFF || h == 0xFFFF {
 		return helloInfo{}, errBad
 	}
-	hu, err := strconv.ParseUint(v.Height.String(), 10, 64)
-	if err != nil || hu < 16 || hu > 8192 {
-		return helloInfo{}, errBad
-	}
-	return helloInfo{camera: *v.Camera, epoch: epoch, width: uint16(wu), height: uint16(hu)}, nil
+	return helloInfo{camera: cam, epoch: epoch, width: w, height: h}, nil
 }
 
 // parseConfig parses a C body: u16 len + SPS, u16 len + PPS, nothing else.

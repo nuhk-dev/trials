@@ -13,6 +13,7 @@ const (
 type sample struct {
 	pts     uint64
 	size    uint32 // AU bytes as stored in mdat
+	dur     uint32 // sample duration; 0 until the next frame's PTS is known
 	flags   uint32
 	payload []byte // AVCC: each NAL preceded by its 4-byte BE length
 }
@@ -177,10 +178,10 @@ func buildMoov(width, height uint16, sps, pps []byte, creation uint32) []byte {
 	return box("moov", cat(mvhd, trak, mvex))
 }
 
-// buildFragment builds one moof+mdat pair. Samples are written in order with
-// per-sample duration, size and flags; the last sample's duration, when it
-// has no next sample, is guess (duration of the frame before it, or 3600).
-func buildFragment(seq uint32, base uint32, samples []sample, guess uint64) []byte {
+// buildFragment builds one moof+mdat pair. Every sample's duration must be
+// known (its next frame already seen); the last committed sample of a
+// segment gets its fallback duration before being handed here.
+func buildFragment(seq uint32, base uint32, samples []sample) []byte {
 	n := len(samples)
 	var payload []byte
 	for _, s := range samples {
@@ -191,17 +192,12 @@ func buildFragment(seq uint32, base uint32, samples []sample, guess uint64) []by
 	var tb []byte
 	tb = appendU32(tb, uint32(n))
 	tb = appendU32(tb, uint32(moofSize+8)) // data offset relative to moof start
-	for i, s := range samples {
-		var dur uint64
-		switch {
-		case i < n-1:
-			dur = samples[i+1].pts - s.pts
-		case n >= 2:
-			dur = s.pts - samples[i-1].pts
-		default:
-			dur = guess
+	for _, s := range samples {
+		dur := s.dur
+		if dur == 0 {
+			dur = defaultDur
 		}
-		tb = appendU32(tb, uint32(dur))
+		tb = appendU32(tb, dur)
 		tb = appendU32(tb, s.size)
 		tb = appendU32(tb, s.flags)
 	}

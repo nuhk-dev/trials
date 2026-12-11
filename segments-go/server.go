@@ -127,15 +127,22 @@ func (cc *camConn) handleFrame(b []byte) bool {
 	}
 	seg := cc.seg
 	switch {
-	case pts <= seg.lastPTS || pts-seg.lastPTS > pts5s,
-		pts-seg.firstPTS >= pts60s:
-		cc.closeSegLocked()
+	case pts <= seg.lastPTS || pts-seg.lastPTS > pts5s:
+		// The next frame does not follow within 5 seconds: the last recorded
+		// frame keeps the duration of the frame before it.
+		seg.close(0)
+		cc.seg = nil
 		if key {
 			cc.newSegLocked(au, pts, key)
 		}
-	case key && pts-seg.firstPTS >= pts2s:
-		cc.closeSegLocked()
-		cc.newSegLocked(au, pts, key)
+	case pts-seg.firstPTS >= pts60s, key && pts-seg.firstPTS >= pts2s:
+		// The triggering frame is recorded (in the next segment), so the
+		// last frame's duration is the gap to it.
+		seg.close(pts - seg.lastPTS)
+		cc.seg = nil
+		if key {
+			cc.newSegLocked(au, pts, key)
+		}
 	default:
 		seg.appendSample(au, pts, key)
 		if seg.pendBytes >= flushBytes {
@@ -160,7 +167,9 @@ func (cc *camConn) newSegLocked(au []byte, pts uint64, key bool) {
 // closeSegLocked ends the current segment; it gets its name right away.
 func (cc *camConn) closeSegLocked() {
 	if cc.seg != nil {
-		cc.seg.close()
+		// Ends because the connection ended or the configuration changed:
+		// the last frame takes the duration of the frame before it.
+		cc.seg.close(0)
 		cc.seg = nil
 	}
 }

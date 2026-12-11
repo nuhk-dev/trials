@@ -20,7 +20,7 @@ func testSamples() []sample {
 		if i == 0 {
 			flags = sampleFlagsKey
 		}
-		out = append(out, sample{pts: pts[i], size: uint32(len(aus[i])), flags: flags, payload: aus[i]})
+		out = append(out, sample{pts: pts[i], dur: 3600, size: uint32(len(aus[i])), flags: flags, payload: aus[i]})
 	}
 	return out
 }
@@ -36,10 +36,10 @@ func TestRecoveryFinishesTemps(t *testing.T) {
 		t.Fatal(err)
 	}
 	complete := buildTestHeader()
-	complete = append(complete, buildFragment(1, 0, testSamples()[:2], 3600)...)
-	complete = append(complete, buildFragment(2, 7200, testSamples()[2:], 3600)...)
+	complete = append(complete, buildFragment(1, 0, testSamples()[:2])...)
+	complete = append(complete, buildFragment(2, 7200, testSamples()[2:])...)
 	// a torn tail of a third fragment must be cut off
-	tornTail := buildFragment(3, 10800, testSamples()[:1], 3600)[:5]
+	tornTail := buildFragment(3, 10800, testSamples()[:1])[:5]
 	data := append(append([]byte{}, complete...), tornTail...)
 	if err := os.WriteFile(filepath.Join(camDir, ".s500-1"), data, 0o644); err != nil {
 		t.Fatal(err)
@@ -85,7 +85,7 @@ func TestRecoveryKeepsNamedSegments(t *testing.T) {
 		t.Fatal(err)
 	}
 	named := filepath.Join(camDir, "0000000000500-120.mp4")
-	before := append(buildTestHeader(), buildFragment(1, 0, testSamples(), 3600)...)
+	before := append(buildTestHeader(), buildFragment(1, 0, testSamples())...)
 	if err := os.WriteFile(named, before, 0o644); err != nil {
 		t.Fatal(err)
 	}
