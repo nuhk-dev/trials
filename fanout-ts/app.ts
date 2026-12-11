@@ -17,7 +17,12 @@ const PING_MS = 3000; // ping every client at least this often
 const IDLE_MS = 10000; // no frames from client for this long -> close soon
 const TOPIC_RE = /^[a-z0-9.-]{1,60}$/;
 const MAX_DATA = 16384; // chars
-const MAX_BODY = 65536; // request body guard
+// Standard JSON writers (e.g. Python json.dumps with its default ensure_ascii)
+// escape every non-ASCII char as 12 bytes, so a legal 16384-char body can be
+// ~200 KB of JSON. 1 MiB is a generous OOM guard only.
+const MAX_BODY = 1048576;
+const REQ_TIMEOUT_MS = 10000; // rule 9: incomplete request/upgrade dies in 10 s
+const EMPTY_BUF = Buffer.alloc(0);
 
 type Entry = { buf: Buffer; bytes: number };
 type Frag = { parts: Buffer[] };
@@ -43,6 +48,8 @@ const subscribers = new Map<string, Set<Client>>();
 let dropped = 0;
 let nextId = 0;
 let shuttingDown = false;
+const DBG = process.env.FANOUT_DEBUG === '1';
+let connSeq = 0;
 
 // ---------- frame building (server frames are never masked) ----------
 
@@ -141,7 +148,6 @@ function closeClient(c: Client, code: number, destroyMs: number): void {
 
 // Protocol violation: best-effort close with `code`, then gone.
 function closeProto(c: Client, code: number): void {
-  console.error('[diagproto] close code=' + code + ' frag=' + (c.frag !== null));
   closeClient(c, code, 800);
 }
 
@@ -293,7 +299,10 @@ function onData(c: Client, chunk: Buffer): void {
     off += 4;
     const payload = Buffer.from(b.subarray(off, off + len));
     for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
-    c.buf = b.subarray(off + len);
+    const rest = off + len;
+    // Once the buffer is fully consumed, drop the reference to the read
+    // chunk instead of keeping it alive through a zero-length subarray.
+    c.buf = rest >= b.length ? EMPTY_BUF : b.subarray(rest);
     handleFrame(c, fin, opcode, payload);
   }
 }
@@ -304,7 +313,6 @@ function deliverText(c: Client, payload: Buffer): void {
   try {
     msg = JSON.parse(payload.toString('utf8'));
   } catch {
-    console.error('[diag1008] text=' + JSON.stringify(payload.subarray(0, 120).toString('latin1')));
     return closeProto(c, 1008);
   }
   handleCommand(c, msg);
@@ -434,6 +442,7 @@ function onUpgrade(
   } catch {
     return;
   }
+  clearReqTimer(socket as TaggedSocket); // request done; ws rules take over
   const c: Client = {
     socket,
     buf: Buffer.alloc(0),
@@ -449,12 +458,12 @@ function onUpgrade(
     wsDone: true,
   };
   clients.add(c);
+  if (DBG && ++connSeq % 1000 === 0) console.log('[memdbg] ' + JSON.stringify({ n: connSeq, ...process.memoryUsage() }));
   socket.on('data', (chunk: Buffer) => onData(c, chunk));
-  socket.on('close', () => {
-    console.error('[diagclose] socket close; wasDone=' + c.done);
-    cleanup(c, true, 0);
-    console.error('[diagclose] clients=' + clients.size);
-  });
+  // A peer that half-closes TCP is gone for our purposes: do not wait for
+  // allowHalfOpen's auto-end chain or the next ping to notice it.
+  socket.on('end', () => cleanup(c, true, 0));
+  socket.on('close', () => cleanup(c, true, 0));
   socket.on('error', () => cleanup(c, true, 0));
   sendJson(c, { hello: HELLO });
   if (head.length > 0) onData(c, head);
@@ -463,6 +472,7 @@ function onUpgrade(
 // ---------- HTTP ----------
 
 function sendJsonHttp(res: import('node:http').ServerResponse, code: number, obj: unknown): void {
+  if (res.writableEnded || res.destroyed) return; // client vanished mid-request
   const body = JSON.stringify(obj);
   res.writeHead(code, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
   res.end(body);
@@ -486,6 +496,7 @@ function readBody(req: import('node:http').IncomingMessage, limit: number): Prom
 }
 
 const server = createServer(async (req, res) => {
+  res.on('close', () => clearReqTimer(req.socket as TaggedSocket));
   const path = (req.url ?? '/').split('?')[0];
   if (path === '/publish') {
     if (req.method !== 'POST') return sendJsonHttp(res, 405, { error: 'method not allowed' });
@@ -523,8 +534,9 @@ const server = createServer(async (req, res) => {
 });
 
 function countChars(s: string): number {
-  // count code points, not UTF-16 units
-  if (s.length < 2 * MAX_DATA) return s.length; // fast path is fine below 32k UTF-16
+  // UTF-16 length is always an upper bound on code point count, so below the
+  // limit no counting is needed; above it, count real code points.
+  if (s.length <= MAX_DATA) return s.length;
   let n = 0;
   for (const _ of s) n++;
   return n;
@@ -538,9 +550,38 @@ server.on('clientError', (_err, socket) => {
     /* ignore */
   }
 });
-server.requestTimeout = 10000; // rule 9: incomplete requests die in 10s
-server.headersTimeout = 10000;
-server.keepAliveTimeout = 10000;
+server.requestTimeout = REQ_TIMEOUT_MS;
+server.headersTimeout = REQ_TIMEOUT_MS;
+server.keepAliveTimeout = REQ_TIMEOUT_MS;
+
+// Rule 9, enforced ourselves: server.requestTimeout/headersTimeout have not
+// proven reliable for connections that stall before or mid-headers. Arm a
+// 10 s timer on every accepted connection; clear it the moment the request
+// completes (response closed) or the upgrade is accepted.
+type TaggedSocket = Socket & { __reqTimer?: ReturnType<typeof setTimeout> };
+
+function clearReqTimer(socket: TaggedSocket | undefined): void {
+  if (!socket) return;
+  const t = socket.__reqTimer;
+  if (t !== undefined) {
+    socket.__reqTimer = undefined;
+    clearTimeout(t);
+  }
+}
+
+server.on('connection', (socket) => {
+  const s = socket as TaggedSocket;
+  const t = setTimeout(() => {
+    try {
+      s.destroy();
+    } catch {
+      /* ignore */
+    }
+  }, REQ_TIMEOUT_MS);
+  t.unref();
+  s.__reqTimer = t;
+  s.once('close', () => clearReqTimer(s));
+});
 
 server.listen(PORT, HOST, () => {
   console.log(`fanout listening on ${HOST}:${server.address()}`);
@@ -552,6 +593,10 @@ const PING_PAYLOAD = Buffer.from('ping');
 setInterval(() => {
   for (const c of clients) {
     if (c.closing || c.done) continue;
+    if (c.socket.destroyed) {
+      cleanup(c, true, 0); // missed a close/error event: reap it now
+      continue;
+    }
     tryWrite(c, frameChunks(0x09, PING_PAYLOAD));
   }
 }, PING_MS).unref();

@@ -15,8 +15,10 @@ test('slow client: closed within 2 s, code 1013 or broken, counted in dropped', 
     let exceededAt = 0;
     for (let i = 1; i <= 1000; i++) {
       const r = await httpReq(s.port, 'POST', '/publish', { topic: 'heavy', data: big });
-      assert.equal(r.status, 200);
-      dropped = (await httpReq(s.port, 'GET', '/stats')).json.dropped;
+      assert.equal(r.status, 200, 'publish failed: ' + r.status);
+      const st = (await httpReq(s.port, 'GET', '/stats')).json;
+      dropped = st.dropped;
+      if (i <= 3 || i % 100 === 0) console.log(`[slowtest] i=${i} clients=${st.clients} dropped=${st.dropped}`);
       if (dropped >= 1) {
         exceededAt = Date.now();
         break;

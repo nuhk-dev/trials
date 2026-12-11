@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { startServer, httpReq, rawRequest, clientFrame, Ws } from './lib.ts';
+import { startServer, httpReq, rawRequest, clientFrame, delay, Ws } from './lib.ts';
 import type { Server } from './lib.ts';
 
 async function expectCode(s: Server, make: (w: Ws) => void, code: number, label: string): Promise<void> {
@@ -77,7 +77,7 @@ test('protocol: ping echo, close echo, fragmentation with control frames', async
     try {
       ack = await w.nextJson(3000);
     } catch (e) {
-      assert.fail('no sub ack: ' + (e as Error).message + ' | server log: ' + s.log);
+      assert.fail('no sub ack: ' + (e as Error).message + ' code=' + (e as { code?: number }).code + ' | server log: ' + s.log);
     }
     assert.deepEqual(ack, { sub: 'frag', last: 0 }); // fragments join as one message
 
@@ -114,8 +114,11 @@ test('protocol: invalid upgrade requests', async () => {
     // a valid upgrade still works after all those rejects
     const w = await Ws.connect(s.port);
     assert.equal(typeof (await w.nextJson()).hello, 'string');
-    w.destroy();
     assert.equal((await httpReq(s.port, 'GET', '/stats')).json.clients, 1);
+    // a plain TCP close (no close frame) must drop the client promptly
+    w.destroy();
+    await delay(300);
+    assert.equal((await httpReq(s.port, 'GET', '/stats')).json.clients, 0);
   } finally {
     s.kill();
   }
