@@ -7,8 +7,73 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import * as v8mod from "node:v8"; // debug only
+
+// Keep V8 from doubling its young generation (semi spaces) under the burst
+// allocation of a 60k scan: a larger new space never returns its pages to
+// the OS, and VmHWM is what the memory limit measures. If the flag is not
+// honored post-startup, allocation churn below is small enough anyway.
+v8mod.setFlagsFromString("--max-semi-space-size=4");
+
+// SHA-256 over short strings, pure JS (FIPS 180-4). Deliberately not
+// node:crypto: loading OpenSSL adds ~20 MB of resident memory, which is a
+// large slice of the 160 MB budget for what is one small hash per change.
+const SHA_K = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+export function sha256Hex(text: string): string {
+  const msg = Buffer.from(text, "utf8");
+  const l = msg.length;
+  const total = ((l + 8) >> 6 << 6) + 64;
+  const buf = Buffer.alloc(total, 0);
+  msg.copy(buf, 0);
+  buf[l] = 0x80;
+  buf.writeUInt32BE(Math.floor(l / 536870912), total - 8); // high 32 bits of bit count
+  buf.writeUInt32BE((l << 3) >>> 0, total - 4);
+  const w = new Int32Array(64);
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  for (let off = 0; off < total; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = buf.readUInt32BE(off + i * 4);
+    for (let i = 16; i < 64; i++) {
+      const x = w[i - 15], y = w[i - 2];
+      const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+      const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA_K[i] + w[i]) | 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) | 0;
+      h = g; g = f; f = e; e = (d + t1) | 0;
+      d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    h0 = (h0 + a) | 0; h1 = (h1 + b) | 0; h2 = (h2 + c) | 0; h3 = (h3 + d) | 0;
+    h4 = (h4 + e) | 0; h5 = (h5 + f) | 0; h6 = (h6 + g) | 0; h7 = (h7 + h) | 0;
+  }
+  return (
+    (h0 >>> 0).toString(16).padStart(8, "0") +
+    (h1 >>> 0).toString(16).padStart(8, "0") +
+    (h2 >>> 0).toString(16).padStart(8, "0") +
+    (h3 >>> 0).toString(16).padStart(8, "0") +
+    (h4 >>> 0).toString(16).padStart(8, "0") +
+    (h5 >>> 0).toString(16).padStart(8, "0") +
+    (h6 >>> 0).toString(16).padStart(8, "0") +
+    (h7 >>> 0).toString(16).padStart(8, "0")
+  );
+}
 
 const PORT = Number(process.env.PORT ?? 8080);
 const VIDEO_DIR = process.env.VIDEO_DIR ?? ".";
@@ -102,7 +167,7 @@ function validateData(v: unknown): AppData | null {
 
 // ---------- state file: crash-safe, damage-detecting ----------
 
-const sha = (s: string): string => createHash("sha256").update(s, "utf8").digest("hex");
+const sha = (s: string): string => sha256Hex(s);
 
 // The file is: JSON body line, newline, sha256-of-body hex, newline. Any
 // changed byte, a missing tail or an emptied file fails the check, and then
@@ -207,17 +272,81 @@ function freeBytes(): number {
 
 // Segments live in typed arrays, indexed by i. Names are never stored: a
 // scanned name parses to (start, length) and start is exactly 13 digits, so
-// the exact file name can be rebuilt from start+end alone. 60k segments then
-// cost ~2 MB of external memory that GC copies and promotes like ordinary
-// objects, which keeps /status scans from growing the old space (rule 8).
+// the exact file name can be rebuilt from start+end alone. ONE persistent
+// store is re-filled in place by every scan (scans are single-flight, so a
+// reader never sees a half-written store): a 60k scan allocates no new
+// memory at all, typed-array buffers live outside the JS heap, and neither
+// the old space nor external memory grows (rule 8).
 type SegStore = {
   n: number;
-  cam: Int32Array; // index into cams
+  cam: Int32Array; // global camera id (gcamNames)
   start: Float64Array;
   end: Float64Array;
   size: Float64Array;
-  keys: Float64Array; // (cam, start, end) triples, sorted; empty until built
 };
+
+// Membership tables of (cam, start, end) triples: open-addressed hash
+// tables in three persistent buffers that rotate (keys <- built <- prev),
+// so "did the previous scan see this segment?" is O(1), allocation-free
+// and survives between scans without sorting anything.
+let hMask = 0;
+let hKeys = new Float64Array(0);
+let hPrev = new Float64Array(0);
+let hSpare = new Float64Array(0);
+
+function hashTriple(c: number, s: number, e: number): number {
+  let h = Math.imul((s ^ Math.floor(s / 4294967296)) >>> 0 ^ (c + 1) * 0x9e3779b1, 0x85ebca6b);
+  h ^= Math.imul((e ^ Math.floor(e / 4294967296)) >>> 0, 0xc2b2ae35);
+  h ^= h >>> 13;
+  return h >>> 0;
+}
+
+function ensureHash(size: number): void {
+  if (size <= hMask + 1) return;
+  hMask = size - 1;
+  hKeys = new Float64Array(size * 3).fill(-1);
+  hPrev = new Float64Array(size * 3).fill(-1);
+  hSpare = new Float64Array(size * 3).fill(-1);
+}
+
+function hashInsert(t: Float64Array, c: number, s: number, e: number): void {
+  let p = (hashTriple(c, s, e) & hMask) * 3;
+  for (;;) {
+    if (t[p] === -1) {
+      t[p] = c;
+      t[p + 1] = s;
+      t[p + 2] = e;
+      return;
+    }
+    if (t[p] === c && t[p + 1] === s && t[p + 2] === e) return; // already there
+    p = (p + 3) & (hMask * 3 + 2);
+  }
+}
+
+function inPrev(c: number, s: number, e: number): boolean {
+  if (hPrev.length === 0) return false;
+  let p = (hashTriple(c, s, e) & hMask) * 3;
+  for (;;) {
+    if (hPrev[p] === -1) return false;
+    if (hPrev[p] === c && hPrev[p + 1] === s && hPrev[p + 2] === e) return true;
+    p = (p + 3) & (hMask * 3 + 2);
+  }
+}
+
+// Insert every scanned segment into the spare table, then rotate.
+function rotateKeys(st: SegStore): void {
+  const n = st.n;
+  let size = 8;
+  while (size < n * 2 + 1) size *= 2;
+  ensureHash(size); // on grow: tables are empty, which is safe (delays age by one scan)
+  const t = hSpare;
+  t.fill(-1);
+  for (let i = 0; i < n; i++) hashInsert(t, st.cam[i], st.start[i], st.end[i]);
+  const oldPrev = hPrev;
+  hPrev = hKeys;
+  hKeys = t;
+  hSpare = oldPrev;
+}
 
 // Camera ids are global, so (cam, start, end) identifies a segment across
 // two scans without ever storing the file name.
@@ -233,73 +362,42 @@ function gcamId(name: string): number {
   return id;
 }
 
-// Adaptive start capacity: steady directories never grow their arrays, and
-// small ones do not allocate megabytes. Large typed-array buffers live in
-// external memory, so 60k segments never become old-space objects (rule 8).
-let lastScanN = 0;
-function newStore(): SegStore {
-  const cap = Math.min(65536, Math.max(4096, lastScanN + (lastScanN >> 2) + 64));
-  return {
-    n: 0,
-    cam: new Int32Array(cap),
-    start: new Float64Array(cap),
-    end: new Float64Array(cap),
-    size: new Float64Array(cap),
-    keys: EMPTY_KEYS,
-  };
+function grow(a: Int32Array, need: number): Int32Array {
+  if (a.length >= need) return a;
+  let cap = Math.max(4096, a.length);
+  while (cap < need) cap *= 2;
+  const b = new Int32Array(cap);
+  b.set(a);
+  return b;
 }
 
-const EMPTY_KEYS = new Float64Array(0);
-
-// Build the sorted (cam, start, end) keys of a finished scan.
-function buildKeys(st: SegStore): void {
-  const n = st.n;
-  const idx = new Int32Array(n);
-  for (let i = 0; i < n; i++) idx[i] = i;
-  idx.sort((a, b) => st.cam[a] - st.cam[b] || st.start[a] - st.start[b] || st.end[a] - st.end[b]);
-  const keys = new Float64Array(n * 3);
-  for (let i = 0; i < n; i++) {
-    const j = idx[i];
-    keys[i * 3] = st.cam[j];
-    keys[i * 3 + 1] = st.start[j];
-    keys[i * 3 + 2] = st.end[j];
-  }
-  st.keys = keys;
+function growF(a: Float64Array, need: number): Float64Array {
+  if (a.length >= need) return a;
+  let cap = Math.max(4096, a.length);
+  while (cap < need) cap *= 2;
+  const b = new Float64Array(cap);
+  b.set(a);
+  return b;
 }
 
-function inKeys(keys: Float64Array, cam: number, start: number, end: number): boolean {
-  let lo = 0;
-  let hi = keys.length / 3 - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const b = mid * 3;
-    const c = keys[b] - cam;
-    const s = keys[b + 1] - start;
-    const e = keys[b + 2] - end;
-    if (c === 0 && s === 0 && e === 0) return true;
-    if (c > 0 || (c === 0 && (s > 0 || (s === 0 && e > 0)))) hi = mid - 1;
-    else lo = mid + 1;
-  }
-  return false;
-}
+// The one and only store; every scan re-fills it in place. Capacity grows
+// once to the high-water mark and stays there, so steady-state scans do not
+// allocate anything and memory (old space AND external) stays flat.
+const RES: SegStore = {
+  n: 0,
+  cam: new Int32Array(0),
+  start: new Float64Array(0),
+  end: new Float64Array(0),
+  size: new Float64Array(0),
+};
 
 function pushSeg(st: SegStore, camIdx: number, start: number, end: number, size: number): void {
   const i = st.n;
-  if (i >= st.start.length) {
-    const cap = st.start.length * 2;
-    const a = new Int32Array(cap);
-    a.set(st.cam);
-    st.cam = a;
-    const b = new Float64Array(cap);
-    b.set(st.start);
-    st.start = b;
-    const c = new Float64Array(cap);
-    c.set(st.end);
-    st.end = c;
-    const d = new Float64Array(cap);
-    d.set(st.size);
-    st.size = d;
-  }
+  const need = i + 1;
+  st.cam = grow(st.cam, need);
+  st.start = growF(st.start, need);
+  st.end = growF(st.end, need);
+  st.size = growF(st.size, need);
   st.cam[i] = camIdx;
   st.start[i] = start;
   st.end[i] = end;
@@ -319,21 +417,23 @@ function segPathOf(st: SegStore, i: number): string {
   return path.join(VIDEO_DIR, gcamNames[st.cam[i]], segFileName(st, i));
 }
 
-export async function scanSegments(): Promise<SegStore> {
-  const st = newStore();
+// One scan into the persistent store. Streams each camera listing with
+// opendir (never a 10k-name batch) so no scan temporary survives long
+// enough to be promoted, and reuses RES buffers so it allocates nothing in
+// steady state (rule 8). next() is taken under a mutex, one worker at a time.
+async function scanInto(): Promise<void> {
+  const st = RES;
+  st.n = 0;
   let cams: fs.Dirent[];
   try {
     cams = await fs.promises.readdir(VIDEO_DIR, { withFileTypes: true });
   } catch {
-    return st;
+    rotateKeys(st);
+    return;
   }
   for (const c of cams) {
     if (!c.isDirectory() || !CAM_RE.test(c.name)) continue; // skips symlinked cameras
     const dir = path.join(VIDEO_DIR, c.name);
-    // Stream the listing with opendir instead of collecting 10k names into
-    // an array: a name string dies within its own lstat await, so nothing
-    // from a 60k-file scan survives long enough to be promoted to the old
-    // space (rule 8). next() is taken under a mutex, one worker at a time.
     let dh: fs.Dir;
     try {
       dh = await fs.promises.opendir(dir);
@@ -357,8 +457,7 @@ export async function scanSegments(): Promise<SegStore> {
         release();
       }
     };
-    // bounded pool of concurrent lstat calls; every temporary (name string,
-    // Stats, promise) dies while still young, so scans do not feed the old space
+    // bounded pool of concurrent lstat calls
     const worker = async (): Promise<void> => {
       for (;;) {
         const name = await take();
@@ -367,7 +466,7 @@ export async function scanSegments(): Promise<SegStore> {
         if (!ps) continue;
         let stat: fs.Stats;
         try {
-          stat = await fs.promises.lstat(path.join(dir, name));
+          stat = await fs.promises.lstat(dir + "/" + name); // cheaper than path.join
         } catch {
           continue; // vanished or unreadable: skip, never touch
         }
@@ -384,22 +483,66 @@ export async function scanSegments(): Promise<SegStore> {
       /* already closed or broken: nothing to do */
     }
   }
-  buildKeys(st);
-  lastScanN = st.n;
-  return st;
+  rotateKeys(st);
 }
 
-let cache: { segs: SegStore; at: number } | null = null;
-// keys of the scan just before the current one; a segment that is not in it
-// was seen for the first time this scan and is never age-deleted yet
-let prevKeys: Float64Array = EMPTY_KEYS;
-async function getSegs(maxAgeMs: number): Promise<SegStore> {
-  if (!cache || Date.now() - cache.at > maxAgeMs) {
-    const segs = await scanSegments();
-    if (cache) prevKeys = cache.segs.keys;
-    cache = { segs, at: Date.now() };
+export async function scanSegments(): Promise<SegStore> {
+  await scanInto();
+  return RES;
+}
+
+// Scans are single-flight: a reader that finds the cache stale waits for the
+// running scan instead of reading half-written arrays or scanning twice.
+let lastScanAt = 0;
+let inflight: Promise<SegStore> | null = null;
+// mtime signature of the video dir + camera dirs taken with each scan; if it
+// moved, the listing changed (file or camera added/removed) and a verify
+// call must rescan instead of trusting the cached one (status freshness)
+let cacheStamp = "\x00";
+function dirStamp(): string {
+  let s: string;
+  try {
+    s = String(fs.statSync(VIDEO_DIR).mtimeMs);
+  } catch {
+    return "";
   }
-  return cache.segs;
+  for (const name of gcamNames) {
+    try {
+      s += "," + String(fs.statSync(path.join(VIDEO_DIR, name)).mtimeMs);
+    } catch {
+      /* camera gone: leave it out; its parent's mtime covers removal */
+    }
+  }
+  return s;
+}
+
+async function getSegs(maxAgeMs: number, verify = false): Promise<SegStore> {
+  if (inflight) return inflight;
+  const age = lastScanAt === 0 ? Infinity : Date.now() - lastScanAt;
+  if (age > maxAgeMs) {
+    // Nothing touched any listing since the scan (file and camera add/remove
+    // move directory mtimes): an expired cache of an unchanged disk is still
+    // the truth, so refresh its age instead of re-scanning 60k files. A hard
+    // 3 s cap keeps the "at most 3 seconds old" promise on any filesystem.
+    if (maxAgeMs > 0 && age < 3000 && dirStamp() === cacheStamp) {
+      lastScanAt = Date.now();
+      return RES;
+    }
+  } else if (!(verify && dirStamp() !== cacheStamp)) {
+    return RES;
+  }
+  const run = (async (): Promise<SegStore> => {
+    try {
+      await scanInto();
+    } finally {
+      lastScanAt = Date.now();
+      cacheStamp = dirStamp();
+      inflight = null;
+    }
+    return RES;
+  })();
+  inflight = run;
+  return run;
 }
 
 function isHeld(st: SegStore, i: number): boolean {
@@ -451,11 +594,10 @@ async function agePass(clock: number): Promise<void> {
   if (st.n === 0) return;
   const t = effectiveTime(clock, st);
   const maxMs = gcamNames.map((c) => camRange(p, c).max * 1000);
-  const prev = prevKeys;
   let tried = 0;
   for (let i = 0; i < st.n; i++) {
     if (t - st.end[i] <= maxMs[st.cam[i]]) continue;
-    if (!inKeys(prev, st.cam[i], st.start[i], st.end[i])) continue; // new since last scan
+    if (!inPrev(st.cam[i], st.start[i], st.end[i])) continue; // new since last scan
     if (isHeld(st, i)) continue;
     if ((++tried & 63) === 0) await yieldNow(); // stay responsive to requests
     deleteSeg(st, i);
@@ -475,7 +617,7 @@ async function spacePass(clock: number | null): Promise<void> {
     const base = freeBytes();
     if (base >= p.reserve) return;
     const need = p.reserve - base;
-    cache = null; // fresh list: old entries of deleted files would stop progress
+    lastScanAt = 0; // fresh list: old entries of deleted files would stop progress
     const st = await getSegs(0);
     const t = clock === null ? null : effectiveTime(clock, st);
     const minMs = gcamNames.map((c) => camRange(p, c).min * 1000);
@@ -619,7 +761,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
 
   if (p === "/status") {
     if (m !== "GET") return send(res, 405, {});
-    const segs = await getSegs(STATUS_TTL);
+    const segs = await getSegs(STATUS_TTL, true); // verify catches just-written files
     const free = freeBytes();
     let bytes = 0;
     let held = 0;
@@ -688,6 +830,40 @@ function main(): void {
   setInterval(() => {
     void tick();
   }, TICK_MS);
+  if (process.env.DEBUG_MEM) {
+    setInterval(() => {
+      const m = process.memoryUsage();
+      let vm = "";
+      try {
+        const s = fs.readFileSync("/proc/self/status", "utf8");
+        const mm = /VmHWM:\s+(\d+)[\s\S]*?VmRSS:\s+(\d+)/.exec(s);
+        if (mm) vm = "hwm=" + mm[1] + " rss=" + mm[2];
+      } catch {
+        /* not linux */
+      }
+      const spaces: Record<string, number> = {};
+      try {
+        for (const sp of v8mod.getHeapSpaceStatistics()) {
+          if (sp.space_size > 3_000_000) spaces[sp.space_name] = sp.space_size >> 20;
+        }
+      } catch {
+        /* ignore */
+      }
+      console.error(
+        "MEM " +
+          JSON.stringify({
+            rss: m.rss >> 20,
+            heapT: m.heapTotal >> 20,
+            heap: m.heapUsed >> 20,
+            ext: m.external >> 20,
+            ab: m.arrayBuffers >> 20,
+            n: RES.n,
+            spaces,
+            [vm]: 1,
+          })
+      );
+    }, 1000);
+  }
 }
 
 if (isMain()) main();

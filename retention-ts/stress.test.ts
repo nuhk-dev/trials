@@ -28,6 +28,7 @@ test("memory: 60k+ segments, RSS peak stays small while status is polled", async
     // no /proc (non-Linux): the RSS check cannot run here
     return;
   }
+  process.env.DEBUG_MEM = "1"; // TEMP instrumentation
   const app = await startApp();
   try {
     const now = Date.now();

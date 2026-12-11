@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseSegmentName, validatePolicy, validateHold } from "./app.ts";
+import { parseSegmentName, validatePolicy, validateHold, sha256Hex } from "./app.ts";
 import { startApp, stopApp, req, type App } from "./testutil.ts";
 
 test("segment name grammar", () => {
