@@ -508,6 +508,9 @@ class CamConn:
             return True  # identical bytes change nothing
         if self.seg is not None:  # configuration change ends the segment
             self._end_segment(None)
+        # frames received under the old config wait for the next keyframe;
+        # a keyframe held for a disk-full retry predates the change: drop it
+        self._resume = None
         self.cfg = parsed
         self.cfg_id += 1
         return True
