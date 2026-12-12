@@ -402,6 +402,64 @@ fn h_width(body: &[u8]) -> u64 {
     j["width"].as_u64().unwrap()
 }
 
+fn h_height(body: &[u8]) -> u64 {
+    let j: serde_json::Value = serde_json::from_slice(body).unwrap();
+    j["height"].as_u64().unwrap()
+}
+
+/// Build a standard SPS the way a real encoder writes it: crops as ue(v).
+/// `ph_m1`/`pw_m1` are the minus-1 map-unit fields; `crop` is
+/// [left, top, right, bottom] or None; `mbs_only` false => interlaced.
+fn sps_std(
+    profile: u8,
+    pw_m1: u32,
+    ph_m1: u32,
+    mbs_only: bool,
+    crop: Option<[u32; 4]>,
+) -> Vec<u8> {
+    let mut b = BW::new();
+    b.u(8, profile as u32);
+    b.u(8, 0);
+    b.u(8, 40);
+    b.ue(0);
+    if profile >= 100 {
+        b.ue(1); // chroma 4:2:0
+        b.ue(0);
+        b.ue(0);
+        b.u(1, 0);
+        b.u(1, 0);
+    }
+    b.ue(3);
+    b.ue(0);
+    b.ue(3);
+    b.ue(1);
+    b.u(1, 0);
+    b.ue(pw_m1);
+    b.ue(ph_m1);
+    b.u(1, if mbs_only { 1 } else { 0 });
+    if !mbs_only {
+        b.u(1, 1); // mb_adaptive_frame_field_flag
+    }
+    b.u(1, 1);
+    match crop {
+        None => b.u(1, 0),
+        Some(c) => {
+            b.u(1, 1);
+            for v in c {
+                b.ue(v);
+            }
+        }
+    }
+    let mut nal = vec![0x67u8];
+    nal.extend_from_slice(&b.done());
+    nal
+}
+
+/// A real 1920x1080 SPS: coded 1088, frame_crop_bottom_offset=4.
+fn sps_1080p() -> Vec<u8> {
+    sps_std(100, 119, 67, true, Some([0, 0, 0, 4]))
+}
+
 // ---------------------------------------------------------------------------
 // Regression: a config message must NOT be replayed on later frames after
 // the H/C prefix has already been written out to the recorder. Frames are
@@ -989,4 +1047,154 @@ async fn recorder_down_then_back() {
             assert!(key_of(&msgs[idx].1), "gap resumed on a non-keyframe");
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Regression: the frame size in H must come from the SPS after cropping, with
+// crop offsets read as ue(v) like a real encoder writes them. A standard
+// 1080p SPS (coded 1088, bottom crop 4 -> 1080) used to yield 1092 because
+// the offsets were parsed as signed.
+// ---------------------------------------------------------------------------
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_size_comes_from_the_sps() {
+    let cam_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cam_addr = cam_l.local_addr().unwrap();
+    let sink_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink_l.local_addr().unwrap().to_string();
+
+    let sps = sps_1080p();
+    let pps = vec![0x68u8, 0x01];
+    let sdp = sdp_for(&sps, &pps);
+    let sdp_c = sdp.clone();
+
+    let cam_task = tokio::spawn(async move {
+        let (mut s, _fr) = plain_camera_handshake(&cam_l, &sdp_c).await;
+        let ntp: u64 = (3443556690u64 << 32) | 0x8000_0000;
+        let ts0 = 1_500_000_000u32;
+        send_il(&mut s, 1, &sender_report(0x11, ntp, ts0)).await;
+        send_il(&mut s, 0, &rtp(96, 0, ts0, 0x11, true, &[0x65u8, 1, 2, 3])).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        drop(s);
+    });
+    let sink_task = tokio::spawn(async move {
+        let (mut s, _) = sink_l.accept().await.unwrap();
+        read_msgs_until_eof(&mut s).await
+    });
+
+    let h = tokio::spawn(app::camera::run(
+        Camera {
+            camera: "s1".into(),
+            url: format!("rtsp://{}", cam_addr),
+            username: String::new(),
+            password: String::new(),
+        },
+        sink_addr,
+    ));
+
+    let msgs = tokio::time::timeout(Duration::from_secs(15), sink_task)
+        .await
+        .expect("timeout")
+        .unwrap();
+    h.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(5), cam_task).await;
+
+    let kinds: Vec<u8> = msgs.iter().map(|(t, _)| *t).collect();
+    assert_eq!(kinds, vec![b'H', b'C', b'F'], "msgs: {:?}", kinds);
+    let j: serde_json::Value = serde_json::from_slice(&msgs[0].1).unwrap();
+    assert_eq!(j["camera"], "s1");
+    assert_eq!(j["epoch"], 1_234_567_890_500i64);
+    assert_eq!(j["width"], 1920);
+    assert_eq!(j["height"], 1080, "1080p SPS with bottom crop -> 1080");
+}
+
+// ---------------------------------------------------------------------------
+// Regression for the same SPS bug in-band: a 720p stream whose keyframe N
+// carries a real 1920x1080 SPS (coded 1088 + bottom crop 4). The second
+// recorder connection must open with hello height 1080 (was 1092).
+// ---------------------------------------------------------------------------
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_frame_size_new_recorder_connection() {
+    let cam_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cam_addr = cam_l.local_addr().unwrap();
+    let sink_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink_l.local_addr().unwrap().to_string();
+
+    let sps = sps_mb(79, 44); // 1280x720, baseline, no crop
+    let sps2 = sps_1080p(); // in-band High 1920x1080 with crop
+    let sps2_c = sps2.clone();
+    let pps = vec![0x68u8, 0x01];
+    let sdp = sdp_for(&sps, &pps);
+    let sdp_c = sdp.clone();
+
+    let cam_task = tokio::spawn(async move {
+        let sps2 = sps2_c;
+        let (mut s, _fr) = plain_camera_handshake(&cam_l, &sdp_c).await;
+        let ntp: u64 = (3443556691u64 << 32) | 0x8000_0000; // unix ms 1234567891500
+        let ts0 = 1_000_000_000u32;
+        send_il(&mut s, 1, &sender_report(0x55, ntp, ts0)).await;
+        let stap = |nals: &[&Vec<u8>]| {
+            let mut pl = vec![0x60u8 | 24];
+            for n in nals {
+                pl.extend_from_slice(&(n.len() as u16).to_be_bytes());
+                pl.extend_from_slice(n);
+            }
+            pl
+        };
+        let mut seq = 0u16;
+        for i in 0..52u32 {
+            let ts = ts0 + i * 3600;
+            let pl = if i == 50 {
+                // keyframe with the new in-band SPS
+                stap(&[&sps2, &pps, &vec![0x65u8, 9]])
+            } else if i % 10 == 0 {
+                vec![0x65u8, i as u8]
+            } else {
+                vec![0x41u8, i as u8]
+            };
+            send_il(&mut s, 0, &rtp(96, seq, ts, 0x55, true, &pl)).await;
+            seq += 1;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(s);
+    });
+    let sink_task = tokio::spawn(async move {
+        let (mut s1, _) = sink_l.accept().await.unwrap();
+        let m1 = read_msgs_until_eof(&mut s1).await;
+        let (mut s2, _) = sink_l.accept().await.unwrap();
+        let m2 = read_msgs_until_eof(&mut s2).await;
+        (m1, m2)
+    });
+
+    let h = tokio::spawn(app::camera::run(
+        Camera {
+            camera: "park".into(),
+            url: format!("rtsp://{}", cam_addr),
+            username: String::new(),
+            password: String::new(),
+        },
+        sink_addr,
+    ));
+
+    let (m1, m2) = tokio::time::timeout(Duration::from_secs(15), sink_task)
+        .await
+        .expect("timeout")
+        .unwrap();
+    h.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(5), cam_task).await;
+
+    let k1: Vec<u8> = m1.iter().map(|(t, _)| *t).collect();
+    assert_eq!(k1[0], b'H');
+    assert_eq!(k1[1], b'C');
+    assert!(k1[2..].iter().all(|k| *k == b'F'));
+    assert_eq!(h_width(&m1[0].1), 1280);
+    assert_eq!(h_height(&m1[0].1), 720);
+
+    let k2: Vec<u8> = m2.iter().map(|(t, _)| *t).collect();
+    assert_eq!(k2, vec![b'H', b'C', b'F', b'F'], "conn2: {:?}", k2);
+    assert_eq!(h_width(&m2[0].1), 1920);
+    assert_eq!(h_height(&m2[0].1), 1080, "in-band 1080p SPS -> 1080");
+    let f = &m2[2].1;
+    assert_eq!(f[0], 1, "conn2 must start on a keyframe");
+    assert_eq!(u64::from_be_bytes(f[1..9].try_into().unwrap()), 50 * 3600);
 }

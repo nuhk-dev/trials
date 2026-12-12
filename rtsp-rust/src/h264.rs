@@ -161,13 +161,14 @@ pub fn sps_dimensions(nal: &[u8]) -> Option<(u32, u32)> {
         b.u1()?; // mb_adaptive_frame_field_flag
     }
     b.u1()?; // direct_8x8_inference_flag
+    // frame_crop_*_offset are ue(v) (unsigned Exp-Golomb), H.264 7.3.2.1.1.1.
     let mut crop = [0i64; 4];
     if b.u1()? == 1 {
         crop = [
-            b.se()? as i64,
-            b.se()? as i64,
-            b.se()? as i64,
-            b.se()? as i64,
+            b.ue()? as i64,
+            b.ue()? as i64,
+            b.ue()? as i64,
+            b.ue()? as i64,
         ];
     }
     let mut w = (pw as i64 + 1) * 16;
@@ -249,7 +250,17 @@ mod tests {
         }
     }
 
-    fn sps(profile: u32, pw_m1: u32, ph_m1: u32, crop: Option<[i32; 4]>) -> Vec<u8> {
+    fn sps(profile: u32, pw_m1: u32, ph_m1: u32, crop: Option<[u32; 4]>) -> Vec<u8> {
+        sps_full(profile, pw_m1, ph_m1, true, crop)
+    }
+
+    fn sps_full(
+        profile: u32,
+        pw_m1: u32,
+        ph_m1: u32,
+        mbs_only: bool,
+        crop: Option<[u32; 4]>,
+    ) -> Vec<u8> {
         let mut b = BW::new();
         b.u(8, profile);
         b.u(8, 0);
@@ -269,16 +280,19 @@ mod tests {
         b.u(1, 0); // gaps
         b.ue(pw_m1);
         b.ue(ph_m1);
-        b.u(1, 1); // frame_mbs_only
+        b.u(1, if mbs_only { 1 } else { 0 }); // frame_mbs_only
+        if !mbs_only {
+            b.u(1, 1); // mb_adaptive_frame_field_flag
+        }
         b.u(1, 1); // direct_8x8
+        // frame_crop_*_offset are ue(v), not se(v)
         match crop {
             None => b.u(1, 0),
             Some(c) => {
                 b.u(1, 1);
-                b.se(c[0]);
-                b.se(c[1]);
-                b.se(c[2]);
-                b.se(c[3]);
+                for v in c {
+                    b.ue(v);
+                }
             }
         }
         let mut nal = vec![0x67u8];
@@ -338,14 +352,73 @@ mod tests {
         b.u(1, 1);
         b.u(1, 1);
         b.u(1, 1); // crop flag
-        b.se(2);
-        b.se(0);
-        b.se(1);
-        b.se(0);
+        b.ue(2);
+        b.ue(0);
+        b.ue(1);
+        b.ue(0);
         let mut nal = vec![0x67u8];
         nal.extend_from_slice(&b.done());
         // 80x45 -> 1280x720; crop (2+1)*2=6 width, 0 height -> 1274x720
         assert_eq!(sps_dimensions(&nal), Some((1274, 720)));
+    }
+
+    #[test]
+    fn baseline_1280x720() {
+        // 80x45 MBs, no crop
+        let s = sps(66, 79, 44, None);
+        assert_eq!(sps_dimensions(&s), Some((1280, 720)));
+    }
+
+    #[test]
+    fn baseline_1920x1080_with_bottom_crop() {
+        // A real 1080p SPS: 120x68 MBs -> coded 1920x1088; frame_crop_bottom
+        // _offset=4 (ue!) removes 4*2=8 lines -> 1920x1080.
+        let s = sps(66, 119, 67, Some([0, 0, 0, 4]));
+        assert_eq!(sps_dimensions(&s), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn high_1920x1080_with_bottom_crop() {
+        let s = sps(100, 119, 67, Some([0, 0, 0, 4]));
+        assert_eq!(sps_dimensions(&s), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn high_2560x1440_no_crop() {
+        let s = sps(100, 159, 89, None); // 160x90 MBs
+        assert_eq!(sps_dimensions(&s), Some((2560, 1440)));
+    }
+
+    #[test]
+    fn high_1920x1080_interlaced_with_crop() {
+        // frame_mbs_only_flag=0: 34 map rows -> FrameHeightInMbs 68 -> coded
+        // 1088 lines; CropUnitY = SubHeightC*2 = 4, bottom offset 2 -> 1080.
+        let s = sps_full(100, 119, 33, false, Some([0, 0, 0, 2]));
+        assert_eq!(sps_dimensions(&s), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn baseline_1366x768_with_right_crop() {
+        // 86x48 MBs -> coded 1376x768; frame_crop_right_offset=5 (ue)
+        // removes 5*2=10 columns -> 1366x768.
+        let s = sps(66, 85, 47, Some([0, 0, 5, 0]));
+        assert_eq!(sps_dimensions(&s), Some((1366, 768)));
+    }
+
+    #[test]
+    fn baseline_640x480() {
+        let s = sps(66, 39, 29, None);
+        assert_eq!(sps_dimensions(&s), Some((640, 480)));
+    }
+
+    #[test]
+    fn crops_are_unsigned() {
+        // Regression: frame_crop_*_offset are ue(v). With the old se(v)
+        // reading, bottom=4 decoded to -2 and 1080p came out as 1092.
+        for profile in [66u32, 77, 100] {
+            let s = sps(profile, 119, 67, Some([0, 0, 0, 4]));
+            assert_eq!(sps_dimensions(&s), Some((1920, 1080)), "profile {}", profile);
+        }
     }
 
     #[test]
