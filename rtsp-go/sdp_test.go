@@ -111,6 +111,56 @@ func TestParseSDPFirstMatchingMedia(t *testing.T) {
 	}
 }
 
+// With a Content-Base but no session-level a=control, the aggregate for PLAY
+// is the described URL (not the base).
+func TestParseSDPAggregateFallsBackToDescribedURL(t *testing.T) {
+	sdp := "m=video 0 RTP/AVP 96\na=rtpmap:96 H264/90000\na=control:trackID=1\n"
+	m, err := parseSDP([]byte(sdp), "rtsp://cb/dir/", "", "rtsp://url/dir/media")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.control != "rtsp://cb/dir/trackID=1" {
+		t.Fatalf("control %s", m.control)
+	}
+	if m.agg != "rtsp://url/dir/media" {
+		t.Fatalf("agg %s want the described URL", m.agg)
+	}
+}
+
+// Audio track listed before the H.264 video track: the video track is chosen,
+// audio's a=control is ignored, and with no session control PLAY uses the
+// described URL.
+func TestParseSDPAudioBeforeVideo(t *testing.T) {
+	sdp := "m=audio 0 RTP/AVP 0\na=rtpmap:0 PCMU/8000\na=control:trackID=0\n" +
+		"m=video 0 RTP/AVP 96\na=rtpmap:96 H264/90000\na=control:trackID=1\n"
+	m, err := parseSDP([]byte(sdp), "", "", "rtsp://host:554/ch/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.pt != 96 {
+		t.Fatalf("pt %d", m.pt)
+	}
+	if m.control != "rtsp://host:554/ch/trackID=1" {
+		t.Fatalf("control %s", m.control)
+	}
+	if m.agg != "rtsp://host:554/ch/" {
+		t.Fatalf("agg %s", m.agg)
+	}
+}
+
+// Track control '*' with a Content-Base equal to the camera URL: SETUP goes
+// to the camera URL itself.
+func TestParseSDPControlStarWithContentBase(t *testing.T) {
+	sdp := "m=video 0 RTP/AVP 96\na=rtpmap:96 H264/90000\na=control:*\n"
+	m, err := parseSDP([]byte(sdp), "rtsp://host:554/cam/", "", "rtsp://host:554/cam/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.control != "rtsp://host:554/cam/" {
+		t.Fatalf("control %s", m.control)
+	}
+}
+
 func TestResolveURLRelativePaths(t *testing.T) {
 	cases := []struct{ base, ref, want string }{
 		{"rtsp://h/live/", "track1", "rtsp://h/live/track1"},

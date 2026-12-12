@@ -71,7 +71,8 @@ func parseSprop(fmtp string) (sps, pps []byte) {
 // resolves its control URL and the aggregate URL.
 func parseSDP(body []byte, contentBase, contentLoc, described string) (*sdpMedia, error) {
 	text := strings.ReplaceAll(string(body), "\r\n", "\n")
-	base := strings.Trim(described, "<>")
+	describedTrimmed := strings.Trim(described, "<>")
+	base := describedTrimmed
 	if v := strings.Trim(contentBase, "<>"); v != "" {
 		base = v
 	} else if v := strings.Trim(contentLoc, "<>"); v != "" {
@@ -99,7 +100,10 @@ func parseSDP(body []byte, contentBase, contentLoc, described string) (*sdpMedia
 					if err != nil {
 						return
 					}
-					agg := base
+					// The aggregate for PLAY and later requests: session-level
+					// a=control resolved against the base, else the
+					// described URL (not necessarily the base).
+					agg := describedTrimmed
 					if sessControl != "" {
 						if a, err := resolveURL(base, sessControl); err == nil {
 							agg = a
