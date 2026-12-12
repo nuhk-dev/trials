@@ -129,10 +129,11 @@ func (s *sink) run() {
 			if !time.Now().Before(nextDial) {
 				c, err := net.DialTimeout("tcp", s.addr, time.Second)
 				if err == nil {
+					// A connection dialed from scratch keeps the queued
+					// messages as they are (the queue already starts with
+					// H, C) and keeps the generation, so the pipeline does
+					// not re-send H/C as a duplicate.
 					conn = c
-					s.mu.Lock()
-					s.gen++ // producer re-sends H/C on a new connection
-					s.mu.Unlock()
 					break
 				}
 				nextDial = time.Now().Add(time.Second)
@@ -156,8 +157,12 @@ func (s *sink) run() {
 			conn.Close()
 			conn = nil
 			s.mu.Lock()
-			s.q = append([][]byte{m}, s.q...)
-			s.qbytes += len(m)
+			// The failed connection leaves the stream mid-GOP: a new
+			// connection must start again with H, C and a keyframe, so drop
+			// everything queued and bump the generation; the pipeline will
+			// re-send H/C before the next keyframe it delivers.
+			s.q, s.qbytes, s.dropUntilKey = nil, 0, false
+			s.gen++
 			s.mu.Unlock()
 		}
 	}

@@ -240,10 +240,12 @@ func parseSPSSize(nal []byte) (int, int, bool) {
 			return 0, 0, false
 		}
 	}
-	subW, subH := uint64(2), uint64(2) // 4:2:0 default
+	// SubWidthC/SubHeightC per chroma_format_idc (ITU-T H.264 Table 6-1):
+	// 1=4:2:0 -> 2,2; 2=4:2:2 -> 2,1; 3=4:4:4 -> 1,1.
+	subW, subH := uint64(2), uint64(2)
 	switch chroma {
-	case 1:
-		subW, subH = 1, 1
+	case 2:
+		subW, subH = 2, 1
 	case 3:
 		subW, subH = 1, 1
 	}

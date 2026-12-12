@@ -61,7 +61,9 @@ type pipeline struct {
 }
 
 func newPipeline(name string, out sinkOut) *pipeline {
-	return &pipeline{name: name, sink: out, wantPT: -1, rtpCh: 0, rtcpCh: 1}
+	// sentGen starts impossible so the very first delivered frame is treated
+	// as belonging to a brand-new recorder connection and sends H and C.
+	return &pipeline{name: name, sink: out, wantPT: -1, rtpCh: 0, rtcpCh: 1, sentGen: ^uint32(0)}
 }
 
 func (pl *pipeline) onInterleaved(ch byte, data []byte) error {
@@ -155,9 +157,8 @@ func (pl *pipeline) finish() {
 	lost := lostThis || (pl.carry && !key)
 	pl.carry = lost
 
-	if !pl.srSeen || lost {
-		return
-	}
+	// SPS/PPS are the session configuration: they are taken out of every
+	// completed frame, delivered or not.
 	var kept [][]byte
 	for _, n := range nals {
 		switch n[0] & 0x1f {
@@ -174,6 +175,10 @@ func (pl *pipeline) finish() {
 	}
 	if len(kept) == 0 {
 		return // a frame with nothing else left in it is not a frame
+	}
+
+	if !pl.srSeen || lost {
+		return
 	}
 	if pl.fExt < pl.srExt {
 		return // negative PTS is dropped
@@ -207,7 +212,10 @@ func (pl *pipeline) setSPS(nal []byte) {
 		log.Printf("%s: unparsable SPS", pl.name)
 		return
 	}
-	if pl.dimsValid && (w != pl.width || h != pl.height) {
+	// A size change only means "restart the recorder connection" once we have
+	// started sending on it. Before the first delivered frame an in-band SPS
+	// that differs from the SDP's sprop simply replaces the configuration.
+	if pl.started && pl.dimsValid && (w != pl.width || h != pl.height) {
 		pl.restart = true
 		return
 	}

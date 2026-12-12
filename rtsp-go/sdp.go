@@ -138,7 +138,7 @@ func parseSDP(body []byte, contentBase, contentLoc, described string) (*sdpMedia
 			reset()
 			f := strings.Fields(ln)
 			if len(f) >= 4 {
-				mType = f[0]
+				mType = strings.TrimPrefix(f[0], "m=")
 				fmts = f[3:]
 			}
 		case strings.HasPrefix(ln, "a=rtpmap:") && inMedia:

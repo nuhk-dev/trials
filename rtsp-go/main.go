@@ -18,10 +18,13 @@ func main() {
 	}
 	ln, err := net.Listen("tcp", ":"+port)
 	if err != nil {
-		log.Fatalf("listen :%s: %v", port, err)
+		// Never exit over the health port: pulling cameras is the job, and a
+		// stale listener holding $PORT must not stop it.
+		log.Printf("listen :%s: %v (continuing without a health listener)", port, err)
+	} else {
+		log.Printf("rtsppull listening on :%s", port)
+		go serveHealth(ln)
 	}
-	log.Printf("rtsppull listening on :%s", port)
-	go serveHealth(ln)
 
 	// Never exit: stay listening on PORT even if the camera list is absent
 	// or bad (a real run sets CAMERAS; we keep retrying in case it appears).
