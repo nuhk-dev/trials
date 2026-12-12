@@ -168,6 +168,13 @@ export class SinkClient {
         this.reopening = false;
         this.inflight = 0;
         this.pacing = false;
+        // The new connection restarts from scratch. Without clearing
+        // 'connected' a drain that lands before the 'connect' event would
+        // write to the connecting socket with the old connection's sentH
+        // still true, and H would never be sent on the new connection.
+        this.connected = false;
+        this.sentH = false;
+        this.sentCfgKey = null;
         this.connect();
       } else {
         this.sentH = false;
