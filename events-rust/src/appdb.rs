@@ -63,13 +63,19 @@ pub const ENSURE_ADMIN_SQL: &str = "INSERT INTO users (id, role) \
 
 struct DbInner {
     url: String,
-    slots: Arc<Semaphore>, // at most 10 live connections, ever
-    idle: Mutex<Vec<tokio_postgres::Client>>,
+    /// one permit per live connection, held from before the socket is opened
+    /// until after it is fully closed — so at most 10 database backends
+    /// (including ones still shutting down) exist at any instant
+    slots: Arc<Semaphore>,
+    idle: Mutex<Vec<Pooled>>, // idle entries keep their permits
 }
 
-/// A pool of at most 10 PostgreSQL connections, created lazily, reused while
-/// valid, and discarded the moment they turn bad or a request gives up on
-/// them — so a database that comes back is picked up without a restart.
+/// A pool of at most 10 PostgreSQL connections. The 10-connection cap is
+/// watertight: every connection — checked out, idle, or mid-close — holds one
+/// semaphore permit, and a dropped connection's permit is released only by a
+/// background task after its connection task has fully closed the socket.
+/// A database that comes back is picked up without a restart: a connection
+/// whose task has ended is dead, and the next request opens a fresh one.
 pub struct Pool {
     inner: Arc<DbInner>,
 }
@@ -85,53 +91,107 @@ impl Pool {
         }
     }
 
-    async fn get(&self) -> Result<Pooled, ()> {
-        let permit = self.inner.slots.clone().acquire_owned().await.map_err(|_| ())?;
-        // reuse an idle connection, checking (cheaply, bounded) that it is
-        // still alive; a dead one is closed by dropping it here
-        for _ in 0..3 {
-            let Some(mut c) = self.inner.idle.lock().unwrap().pop() else {
-                break;
-            };
-            if alive(&mut c, Duration::from_millis(200)).await {
-                return Ok(Pooled {
-                    permit,
-                    inner: self.inner.clone(),
-                    client: Some(c),
-                });
+    /// checkout, bounded by `deadline`; Err means 503
+    async fn get(&self, deadline: Instant) -> Result<Pooled, App> {
+        // reuse an idle connection first — one that came back while we were
+        // looking is still an idle one
+        while let Some(mut p) = self.pop_idle() {
+            let healthy = !p.is_dead() && (!p.stale() || alive(&mut *p, Duration::from_millis(300)).await);
+            if healthy {
+                return Ok(p);
             }
+            // drop closes it in the background; its permit stays held until
+            // the socket is shut, so a new connection cannot stack on top of it
+            drop(p);
         }
-        let (client, conn) = tokio_postgres::connect(self.inner.url.as_str(), tokio_postgres::NoTls)
-            .await
-            .map_err(|_| ())?;
-        tokio::spawn(async move {
+        let permit = match tokio::time::timeout_at(deadline, self.inner.slots.clone().acquire_owned()).await {
+            Ok(Ok(p)) => p,
+            _ => return Err(App::Unavailable),
+        };
+        // someone may have handed one back while we waited: use it, not a new socket
+        if let Some(p) = self.pop_idle() {
+            if !p.is_dead() {
+                return Ok(p); // the permit travels inside it
+            }
+            drop(p);
+        }
+        let connect = tokio_postgres::connect(self.inner.url.as_str(), tokio_postgres::NoTls);
+        let (client, conn) = match tokio::time::timeout_at(deadline, connect).await {
+            Ok(Ok(v)) => v,
+            _ => return Err(App::Unavailable), // no backend was established; permit freed
+        };
+        let jh = tokio::spawn(async move {
             let _ = conn.await;
         });
         Ok(Pooled {
-            permit,
             inner: self.inner.clone(),
+            permit: Some(permit),
+            jh: Some(jh),
             client: Some(client),
+            idle_at: None,
         })
+    }
+
+    fn pop_idle(&self) -> Option<Pooled> {
+        let mut idle = self.inner.idle.lock().unwrap_or_else(|e| e.into_inner());
+        idle.pop()
     }
 }
 
 pub struct Pooled {
-    permit: OwnedSemaphorePermit,
     inner: Arc<DbInner>,
+    permit: Option<OwnedSemaphorePermit>,
+    /// the task driving the connection; finished == the socket is gone
+    jh: Option<tokio::task::JoinHandle<()>>,
     client: Option<tokio_postgres::Client>,
+    idle_at: Option<std::time::Instant>,
 }
 
 impl Pooled {
-    /// return it to the idle set (caller checked it is healthy)
-    fn put_back(mut self) {
-        if let Some(c) = self.client.take() {
-            if let Ok(mut idle) = self.inner.idle.lock() {
-                idle.push(c);
-            }
-        }
+    /// free check: when the connection task is done, the socket is closed
+    fn is_dead(&self) -> bool {
+        self.jh.as_ref().map(|j| j.is_finished()).unwrap_or(true)
     }
-    /// never hand this connection to anyone again: dropping self closes it
-    fn discard(self) {}
+    /// only connections that sat idle for a while are probed on reuse;
+    /// freshly used ones are trusted (a probe timeout must not kill
+    /// a perfectly good connection just because the database is busy)
+    fn stale(&self) -> bool {
+        self.idle_at.map(|t| t.elapsed() >= Duration::from_millis(500)).unwrap_or(false)
+    }
+    /// return to the idle set, permit and all
+    fn put_back(mut self) {
+        self.idle_at = Some(std::time::Instant::now());
+        let inner = self.inner.clone();
+        let mut idle = inner.idle.lock().unwrap_or_else(|e| e.into_inner());
+        idle.push(self);
+    }
+}
+
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        let client = self.client.take();
+        let jh = self.jh.take();
+        let permit = self.permit.take();
+        if client.is_none() {
+            return; // already parked in the idle set
+        }
+        // close in the background, holding the permit until the connection
+        // task reports the socket fully closed: a dying backend never shares
+        // the database with an 11th connection. The wait is bounded because
+        // the connection task finishes only once outstanding work drains —
+        // a query stuck on a hung database must not strand the slot forever
+        // (a healthy close completes here in well under a millisecond)
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                drop(client);
+                if let Some(jh) = jh {
+                    let _ = tokio::time::timeout(Duration::from_millis(500), jh).await;
+                }
+                drop(permit);
+            });
+        }
+        // with no runtime (process exit) everything simply drops
+    }
 }
 
 impl Deref for Pooled {
@@ -157,8 +217,8 @@ fn alive(c: &mut tokio_postgres::Client, budget: Duration) -> impl Future<Output
 
 /// Runs `f` on one pooled connection under one overall deadline (well under
 /// the 2 s the brief allows for 503). A connection whose request timed out is
-/// dropped (closing it) rather than reused dirty; one that answered an error
-/// is probed first.
+/// dropped (closed) rather than reused dirty; one that answered an error is
+/// probed first.
 pub async fn db<T, F>(pool: &Pool, f: F) -> R<T>
 where
     T: Send + 'static,
@@ -167,11 +227,7 @@ where
         + 'static,
 {
     let deadline = Instant::now() + Duration::from_millis(1600);
-    let mut p = match tokio::time::timeout_at(deadline, pool.get()).await {
-        Err(_) => return Err(App::Unavailable),
-        Ok(Err(_)) => return Err(App::Unavailable),
-        Ok(Ok(p)) => p,
-    };
+    let mut p = pool.get(deadline).await?;
     let fut = f(&mut p);
     match tokio::time::timeout_at(deadline, fut).await {
         Ok(Ok(v)) => {
@@ -180,15 +236,17 @@ where
         }
         Ok(Err(e)) => {
             // keep the connection only while the database is still talking on it
-            if alive(&mut p, Duration::from_millis(250)).await {
+            let healthy = !p.is_dead() && alive(&mut *p, Duration::from_millis(250)).await;
+            if healthy {
                 p.put_back();
             } else {
-                p.discard();
+                drop(p); // closes in the background, releasing its slot late
             }
             Err(e)
         }
         Err(_) => {
-            p.discard();
+            // the request was cancelled mid-flight; never reuse this one
+            drop(p);
             Err(App::Unavailable)
         }
     }

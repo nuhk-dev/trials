@@ -170,6 +170,91 @@ async fn drop_db(base: &str, nonce: &str) {
 
 // ---------- tests ----------
 
+/// mirrors the load requirement: many clients hammering at once must never
+/// make the service hold more than 10 connections to the database
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn at_most_ten_connections() {
+    let Some(base) = base_url() else {
+        eprintln!("SKIP at_most_ten_connections: no DATABASE_URL");
+        return;
+    };
+    let nn = nonce();
+    let Some(url) = fresh_db(&base, &nn).await else {
+        eprintln!("SKIP at_most_ten_connections: DATABASE_URL cannot CREATE DATABASE");
+        return;
+    };
+    let admin = format!("adm-{nn}");
+    let a = start(Some(&url), &admin);
+    let p = a.port;
+    // make sure the service is up and the database actually works
+    assert_eq!(req(p, "GET", "/me", &uh(&admin), None).0, 200);
+
+    // 40 hammering clients, reads and writes mixed, for a few seconds
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut threads = Vec::new();
+    for i in 0..40 {
+        let stop = stop.clone();
+        let adm = admin.clone();
+        threads.push(std::thread::spawn(move || {
+            let mut n = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if (i + n) % 2 == 0 {
+                    let _ = req(p, "GET", "/events?limit=5", &uh(&adm), None);
+                } else {
+                    let _ = req(
+                        p,
+                        "POST",
+                        "/events",
+                        &uh(&adm),
+                        Some(r#"{"camera":"cam","at":1,"kind":"motion","labels":[]}"#),
+                    );
+                }
+                n += 1;
+            }
+            n
+        }));
+    }
+
+    // sample pg_stat_activity every 25 ms from a session we exclude by pid
+    let max_seen = {
+        let (c, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+            .await
+            .expect("connect for sampling");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut max_seen = 0i64;
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(4) {
+            let v: i64 = c
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND pid <> pg_backend_pid()",
+                    &[],
+                )
+                .await
+                .expect("count connections")
+                .get(0);
+            if v > max_seen {
+                max_seen = v;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        drop(c);
+        max_seen
+    };
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut requests = 0u64;
+    for t in threads {
+        requests += t.join().unwrap();
+    }
+    assert!(requests > 200, "load generator too slow to be a test: {requests}");
+    assert!(max_seen <= 10, "observed {max_seen} connections at once");
+
+    drop(a);
+    drop_db(&base, &nn).await;
+}
+
 /// the service must listen and answer 503 quickly even with no database
 #[tokio::test(flavor = "multi_thread")]
 async fn no_database() {
@@ -199,6 +284,99 @@ async fn no_database() {
         Some(r#"{"camera":"c","at":1,"kind":"motion","labels":[]}"#),
     );
     assert_eq!(s, 503);
+}
+
+/// sends requests exactly as a standard HTTP client library would: JSON
+/// bodies with the spaces Python's json.dumps writes after ':' and ',',
+/// ordinary browser-like headers, and two keep-alive requests on one socket
+#[tokio::test(flavor = "multi_thread")]
+async fn standard_client_shape() {
+    let Some(base) = base_url() else {
+        eprintln!("SKIP standard_client_shape: no DATABASE_URL");
+        return;
+    };
+    let nn = nonce();
+    let Some(url) = fresh_db(&base, &nn).await else {
+        eprintln!("SKIP standard_client_shape: DATABASE_URL cannot CREATE DATABASE");
+        return;
+    };
+    let admin = format!("adm-{nn}");
+    let a = start(Some(&url), &admin);
+    let p = a.port;
+
+    let mut s = TcpStream::connect(("127.0.0.1", p)).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // one request, keep-alive; returns (status, parsed body), connection stays open
+    fn send(s: &mut TcpStream, method: &str, path: &str, ua: &str, body: Option<&str>) -> (u16, Value) {
+        let body = body.unwrap_or("");
+        let mut msg = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: python-requests/2.32.3\r\n\
+             Accept: */*\r\nAccept-Encoding: gzip, deflate\r\nConnection: keep-alive\r\nX-User: {ua}\r\n"
+        );
+        if !body.is_empty() {
+            msg.push_str("Content-Type: application/json\r\n");
+        }
+        msg.push_str(&format!("Content-Length: {}\r\n\r\n{}", body.len(), body));
+        s.write_all(msg.as_bytes()).unwrap();
+        // read the head, then exactly Content-Length bytes of body
+        let mut buf = Vec::new();
+        let mut b = [0u8; 1];
+        let mut head_end = 0usize;
+        loop {
+            let n = s.read(&mut b).unwrap();
+            assert!(n > 0, "connection closed early");
+            buf.push(b[0]);
+            if buf.len() >= 4 && buf[buf.len() - 4..] == [b'\r', b'\n', b'\r', b'\n'] {
+                head_end = buf.len();
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let clen: usize = head
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+            .and_then(|l| l.split_once(':'))
+            .and_then(|(_, v)| v.trim().parse().ok())
+            .expect("content-length");
+        while buf.len() < head_end + clen {
+            let n = s.read(&mut b).unwrap();
+            assert!(n > 0, "body truncated");
+            buf.push(b[0]);
+        }
+        let rest = String::from_utf8_lossy(&buf[head_end..head_end + clen]).into_owned();
+        (status, serde_json::from_str(&rest).unwrap_or(Value::Null))
+    }
+
+    // exactly what Python json.dumps({"role": "member"}) writes
+    let (s1, v) = send(&mut s, "PUT", &format!("/users/{nn}-mem"), &admin, Some(r#"{"role": "member"}"#));
+    assert_eq!(s1, 200, "spaced JSON PUT /users: {v}");
+    // and json.dumps({"user": ..., "camera": "cam-x", "level": "view"})
+    let grant = format!(r#"{{"user": "{nn}-mem", "camera": "cam-x", "level": "view"}}"#);
+    let (s2, _) = send(&mut s, "PUT", "/grants", &admin, Some(&grant));
+    assert_eq!(s2, 200);
+    // second keep-alive request on the very same socket (server must not have closed it)
+    let ev = format!(r#"{{"camera": "cam-x", "at": 42, "kind": "person", "labels": ["a", "b"]}}"#);
+    let (s3, e) = send(&mut s, "POST", "/events", &admin, Some(&ev));
+    assert_eq!(s3, 201, "spaced JSON POST: {e}");
+    assert_eq!(e["camera"], "cam-x");
+    assert_eq!(e["labels"], json!(["a", "b"]));
+    // GET /me over keep-alive too
+    let (s4, me) = send(&mut s, "GET", "/me", &format!("{nn}-mem"), None);
+    assert_eq!(s4, 200);
+    assert_eq!(me["grants"], json!([{"camera": "cam-x", "level": "view"}]));
+
+    drop(s);
+    drop(a);
+    drop_db(&base, &nn).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

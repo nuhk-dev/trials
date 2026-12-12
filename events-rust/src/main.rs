@@ -13,7 +13,7 @@ mod validate;
 use crate::appdb::{init_loop, init_once, Pool, State};
 use crate::validate::valid_name;
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{get, patch, post, put};
+use axum::routing::{get, post, put};
 use axum::Router;
 use std::sync::Arc;
 use std::time::Duration;
