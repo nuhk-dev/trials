@@ -549,7 +549,7 @@ func checkWire(t *testing.T, msgs []recMsg, name string, w, h, frames, keyEvery 
 	t.Helper()
 	want := 2 + frames
 	if len(msgs) != want {
-		t.Fatalf("recorder: got %d messages, want %d (first types: %s)", len(msgs), want, head(msgs))
+		t.Fatalf("recorder: got %d messages, want %d (first types: %s)\napp log:\n%s", len(msgs), want, head(msgs), appLog())
 	}
 	if msgs[0].typ != 'H' || msgs[1].typ != 'C' {
 		t.Fatalf("first messages %c %c want H C", msgs[0].typ, msgs[1].typ)
