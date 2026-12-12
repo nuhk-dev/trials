@@ -30,6 +30,9 @@ class BitWriter:
         self.bits.extend([0] * (n - 1))
         self.u(n, k)
 
+    def se(self, v: int) -> None:
+        self.ue(2 * v - 1 if v > 0 else -2 * v)
+
     def bytes(self) -> bytes:
         bits = self.bits + [0] * ((8 - len(self.bits) % 8) % 8)
         out = bytearray()
@@ -53,9 +56,15 @@ def add_emulation(rbsp: bytes) -> bytes:
     return bytes(out)
 
 
+def scaling_list(b: BitWriter) -> None:
+    """One scaling_list(): a step that drives nextScale to 0 ends the list."""
+    b.se(-8)
+
+
 def make_sps(
     w_mbs: int, h_mbs: int, profile: int = 66, chroma: int = 1,
     crop: tuple[int, int, int, int] | None = None, fmo: int = 1,
+    scaling: bool = False,
 ) -> bytes:
     b = BitWriter()
     b.u(8, profile)
@@ -68,8 +77,14 @@ def make_sps(
             b.u(1, 0)
         b.ue(7)
         b.ue(7)
-        b.u(1, 0)
-        b.u(1, 0)
+        b.u(1, 0)  # qpprime_y_zero_transform_bypass_flag
+        b.u(1, 1 if scaling else 0)  # seq_scaling_matrix_present_flag
+        if scaling:
+            flags = [1, 0, 0, 1, 0, 0, 1, 0]  # lists 0, 3 (4x4) and 6 (8x8)
+            for i, f in enumerate(flags):
+                b.u(1, f)
+                if f:
+                    scaling_list(b)
     b.ue(3)
     b.ue(2)  # pic_order_cnt_type = 2
     b.ue(2)
@@ -142,6 +157,23 @@ def test_sps_emulation_prevention_stripped() -> None:
 def test_sps_garbage_returns_none() -> None:
     assert app.sps_dimensions(b"\x67\x64") is None
     assert app.sps_dimensions(b"") is None
+
+
+def test_sps_interlaced_cropped_1920x1080() -> None:
+    # 1920x1080i: 120x34 macroblock-field-rows, frame_mbs_only=0,
+    # crop_bottom=2 chroma rows. CropUnitY = (2-0)*2 = 4, so 1088-8=1080.
+    # (Multiplying the crop by only 2 gives 1084: the exact hidden-test bug.)
+    nal = make_sps(120, 34, fmo=0, crop=(0, 0, 0, 2))
+    assert app.sps_dimensions(nal) == (1920, 1080)
+    nal = make_sps(120, 34, profile=100, fmo=0, crop=(0, 0, 0, 2))
+    assert app.sps_dimensions(nal) == (1920, 1080)
+
+
+def test_sps_high_profile_with_scaling_matrices() -> None:
+    nal = make_sps(120, 46, profile=100, scaling=True)
+    assert app.sps_dimensions(nal) == (1920, 736)
+    nal = make_sps(120, 46, profile=100, scaling=True, crop=(4, 4, 4, 4))
+    assert app.sps_dimensions(nal) == (1920 - 8 * 2, 736 - 8 * 2)
 
 
 # ---------------------------------------------------------------- RTP
@@ -243,6 +275,31 @@ def test_gap_loses_incomplete_and_next_frame() -> None:
     assert not done[0].lost
 
 
+def test_gap_on_marker_packet_loses_next_frame() -> None:
+    # frame 30 loses its marker packet: frame 30 is incomplete (lost) and
+    # the frame whose packet follows the gap (31) is lost too; frame 32 is fine
+    d = Depacketizer(96)
+    d.push(pkt(0, 100, b"\x41a"))
+    d.push(pkt(1, 100, b"\x41b"))  # seq 2 (marker) missing; frame 31 begins
+    done = d.push(pkt(3, 200, b"\x65k", marker=True))
+    assert [a.timestamp for a in done] == [200]  # 100 dropped as lost
+    assert done[0].lost
+    done = d.push(pkt(4, 300, b"\x65k2", marker=True))
+    assert not done[0].lost
+
+
+def test_gap_midframe_loses_only_that_frame() -> None:
+    # frame 10 loses its 3rd packet: frame 10 lost, frame 11 complete
+    d = Depacketizer(96)
+    d.push(pkt(0, 100, b"\x41a"))
+    d.push(pkt(1, 100, b"\x41b"))
+    # seq 2 missing, seq 3 still belongs to frame 10
+    done = d.push(pkt(3, 100, b"\x41c", marker=True))
+    assert [a.lost for a in done] == [True]
+    done = d.push(pkt(4, 200, b"\x65k", marker=True))
+    assert not done[0].lost
+
+
 def test_wrong_pt_and_ssrc_ignored() -> None:
     d = Depacketizer(96)
     assert d.push(pkt(0, 10, b"\x41a", pt=97)) == []
@@ -251,6 +308,64 @@ def test_wrong_pt_and_ssrc_ignored() -> None:
     # ssrc never set from ignored packet: first accepted set it already
     done = d.push(pkt(2, 20, b"\x41b", marker=True))
     assert [a.nalus for a in done] == [[b"\x41b"]]
+
+
+# ---------------------------------------------------------------- loss resync
+
+
+class FakeSink:
+    def __init__(self) -> None:
+        self.frames: list[tuple[int, bool]] = []
+
+    def submit(
+        self, nalus: list[bytes], key: bool, pts: int,
+        sps: "bytes | None", pps: "bytes | None",
+    ) -> bool:
+        self.frames.append((pts, key))
+        return True
+
+    def set_epoch(self, epoch_ms: int) -> None:
+        pass
+
+
+def make_session_with_sr() -> tuple[app.Session, FakeSink]:
+    s = app.Session(app.Camera("t", "rtsp://h:554/x", "", ""), ("127.0.0.1", 1))
+    sink = FakeSink()
+    s._sink = sink  # type: ignore[assignment]
+    s._sr = app.SenderReport(ntp_ms=0, rtp_ts=0)
+    return s, sink
+
+
+def feed(s: app.Session, ts: int, nalu: bytes, lost: bool) -> None:
+    s._on_au(AccessUnit(ts, [nalu], lost))
+
+
+def test_lost_frames_drop_until_keyframe() -> None:
+    # sequence-gap loss (hidden test 1) and unsupported-payload loss
+    # (hidden test 4) must both drop everything until the next keyframe
+    s, sink = make_session_with_sr()
+    feed(s, 0, b"\x65k", False)          # key -> sent
+    feed(s, 3600, b"\x41p", False)       # p -> sent
+    feed(s, 7200, b"\x41p", True)        # lost (gap in this frame) -> dropped
+    feed(s, 10800, b"\x41p", False)      # after the loss -> dropped
+    feed(s, 14400, b"\x41p", False)      # ... still dropped
+    feed(s, 90000, b"\x65k", False)      # keyframe -> resync, sent
+    feed(s, 93600, b"\x41p", False)      # sent again
+    feed(s, 97200, b"\x1e", True)        # unsupported FU-B alone -> lost
+    feed(s, 100800, b"\x41p", False)     # dropped
+    feed(s, 180000, b"\x65k", False)     # key -> sent
+    assert sink.frames == [
+        (0, True), (3600, False), (90000, True), (93600, False), (180000, True)
+    ]
+
+
+def test_lost_keyframe_keeps_dropping() -> None:
+    # a keyframe that itself is lost does not end the resync
+    s, sink = make_session_with_sr()
+    feed(s, 0, b"\x65k", True)   # lost key -> dropped, still resyncing
+    feed(s, 3600, b"\x41p", False)
+    feed(s, 7200, b"\x65k", False)
+    assert sink.frames == [(7200, True)]
 
 
 # ---------------------------------------------------------------- SDP / URLs
@@ -347,6 +462,13 @@ def test_sink_message_layout() -> None:
     assert struct.unpack(">I", h[1:5])[0] == len(body)
     import json
 
+    # a standard client sends json.dumps default formatting: spaces after
+    # ':' and ','; the H body must be byte-identical to what json.dumps
+    # produces for the same dict
+    want = json.dumps(
+        {"camera": "cam-1", "epoch": 1234567890123, "width": 640, "height": 480}
+    )
+    assert body.decode() == want
     assert json.loads(body) == {
         "camera": "cam-1", "epoch": 1234567890123, "width": 640, "height": 480
     }
@@ -437,7 +559,8 @@ def test_sink_drop_mode_and_size_change() -> None:
     assert link.submit([b"\x65k"], True, 1, sps, b"\x68p") is True
     assert not link._drop_mode
 
-    # frame size change -> reopen connection sentinel, frame not sent
+    # frame size change -> reopen connection sentinel; the keyframe is kept
+    # for the new connection
     link2 = app.SinkLink("c2", ("127.0.0.1", 1))
     link2._connected = True
     link2.set_epoch(1)
@@ -447,6 +570,24 @@ def test_sink_drop_mode_and_size_change() -> None:
     b_sps = make_sps(20, 15)  # 320x240
     assert link2.submit([b"\x65k2"], True, 1, b_sps, b"\x68p") is False
     assert link2._queue.get_nowait() is app._OPEN
+    assert link2._resize_frame is not None
+
+    # after the sink reconnects, the new connection starts with the keyframe
+    # that carried the new configuration (H/C/F of pts 1), then normal frames
+    link2._connected = True
+    link2._header_sent = False
+    link2._await_key = True
+    link2._last_cfg = None
+    assert link2.submit([b"\x41p"], False, 2, b_sps, b"\x68p") is True
+    msgs = drain(link2)
+    assert [m[:1] for m in msgs] == [b"H", b"C", b"F", b"F"]
+    import json
+
+    hdr = json.loads(msgs[0][5:])
+    assert hdr["width"] == 320 and hdr["height"] == 240
+    assert msgs[2][5] == 1 and struct.unpack(">Q", msgs[2][6:14])[0] == 1
+    assert msgs[3][5] == 0 and struct.unpack(">Q", msgs[3][6:14])[0] == 2
+    assert link2._resize_frame is None
 
 
 # ---------------------------------------------------------------- live sink

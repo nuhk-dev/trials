@@ -1,20 +1,15 @@
 # How it stays correct
-
-- One asyncio task per camera: session failures, backoff (1s doubling to 30s, reset
-  to 1s after a session that delivered) and the recorder link never cross cameras.
-- One TCP connection per camera; a pump task frames `$|channel|len` packets and RTSP
-  text messages in order, responses are matched to requests by CSeq, camera requests
-  get 501, and any framing/parse error ends the session.
-- Auth: 401 is answered once (Digest preferred over Basic, MD5, qop=auth when offered),
-  a `stale=true` challenge refreshes the nonce and retries the same request once;
-  the credential is then sent on every request of that connection.
-- SDP: first `m=video` whose rtpmap is H264/90000; control resolved per RFC 3986 against
-  Content-Base/Content-Location/described URL; `*` means the base.
-- Frames: RTP v2 only (CSRCs/extension/padding parsed), wrong PT/SSRC ignored; single NAL,
-  STAP-A, FU-A; a gap loses the incomplete in-progress frame and the next frame, and later
-  frames are held until a keyframe; SPS/PPS become the config, empty-after-strip is not a frame.
-- PTS = timestamp minus first-RTCP-SR RTP timestamp (32-bit unwrapped), negative dropped;
-  nothing ships before the SR, whose NTP time gives the epoch.
-- Sink: ordered queue per session; >8 MB waiting (queue + transport buffer) drops until a
-  keyframe fits; reconnects every second starting with H/C/keyframe; SPS size change reopens
-  it; session end flushes ≤1 s then closes. Keepalive GET_PARAMETER at timeout/3.
+- One task + TCP connection per camera; failures, backoff and the recorder link never cross cameras.
+- Framing/parse errors end the session; camera requests get 501; responses matched by CSeq.
+- 401 answered once (Digest over Basic, MD5, qop=auth when offered); stale=true retries once; credentials after that.
+- SDP: first m=video with H264/90000; controls per RFC 3986 vs Content-Base/-Location/described URL, `*`=base.
+- A gap or unsupported payload type loses its frame (on a gap also the frame in progress
+  and the one whose packet follows); later frames held until a complete keyframe.
+- A frame empty after stripping SPS/PPS is not a frame; later SPS/PPS replace the config.
+- SPS size per H.264 7.4.3 incl. scaling lists and CropUnitY=(2−frame_mbs_only)·SubHeightC
+  (interlaced chroma crops count 4-row field units).
+- PTS = RTP timestamp minus the first SR's (32-bit unwrapped); nothing ships before the SR; epoch = SR NTP ms.
+- Negative PTS dropped; output starts at a keyframe.
+- Sink: >8 MB queued drops to a fitting keyframe; reconnect every second, starting H/C/keyframe.
+- A frame-size change reopens the connection; the keyframe carrying the new SPS starts the new one.
+- Session end flushes ≤1 s then closes; keepalive GET_PARAMETER at one third of the session timeout.

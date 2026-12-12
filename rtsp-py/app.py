@@ -98,9 +98,8 @@ def sps_dimensions(nal: bytes) -> Optional[tuple[int, int]]:
             r.ue()  # bit_depth_luma_minus8
             r.ue()  # bit_depth_chroma_minus8
             r.u(1)  # qpprime_y_zero_transform_bypass_flag
-            if r.u(1):  # seq_scaling_matrix_present_flag
-                count = 8 if chroma != 3 else 12
-                for i in range(count):
+            if r.u(1):  # seq_scaling_matrix_present_flag: 8 lists (6x 4x4, 2x 8x8)
+                for i in range(8):
                     if r.u(1):
                         size = 16 if i < 6 else 64
                         last = nxt = 8
@@ -136,8 +135,12 @@ def sps_dimensions(nal: bytes) -> Optional[tuple[int, int]]:
             crop_b = r.ue()
         sub_w = {0: 1, 1: 2, 2: 2, 3: 1}.get(chroma, 2)
         sub_h = {0: 1, 1: 2, 2: 1, 3: 1}.get(chroma, 2)
+        # CropUnitX = SubWidthC; CropUnitY = (2 - frame_mbs_only_flag) * SubHeightC
+        # (interlaced chroma crops are in field rows: 1080i needs a factor of 4).
         width -= sub_w * (crop_l + crop_r)
-        height = height * (2 - frame_mbs_only) - sub_h * (crop_t + crop_b)
+        height = height * (2 - frame_mbs_only) - (2 - frame_mbs_only) * sub_h * (
+            crop_t + crop_b
+        )
         if width <= 0 or height <= 0:
             return None
         return width, height
@@ -535,6 +538,17 @@ def build_f(nalus: list[bytes], key: bool, pts: int) -> bytes:
 _OPEN = object()  # queue sentinel: reopen the connection (frame size changed)
 
 
+@dataclass
+class SavedFrame:
+    """Keyframe carried over from an old connection after a resize."""
+
+    nalus: list[bytes]
+    key: bool
+    pts: int
+    sps: Optional[bytes]
+    pps: Optional[bytes]
+
+
 class SinkLink:
     """One recorder TCP connection per camera session, with backpressure."""
 
@@ -552,6 +566,7 @@ class SinkLink:
         self._width = 0
         self._height = 0
         self._closed = False
+        self._resize_frame: Optional[SavedFrame] = None
         self._task: Optional[asyncio.Task[None]] = None
         self._writer: Optional[asyncio.StreamWriter] = None
 
@@ -575,6 +590,12 @@ class SinkLink:
         """Queue one frame; returns True if it was enqueued."""
         if self._closed or not self._connected:
             return False
+        if self._resize_frame is not None and not self._header_sent:
+            # fresh connection after a frame-size change: the keyframe that
+            # carried the new configuration opens it, H/C and all
+            rf = self._resize_frame
+            self._resize_frame = None
+            self._send(rf.nalus, rf.key, rf.pts, rf.sps, rf.pps)
         if self._await_key and not key:
             return False
         frame = build_f(nalus, key, pts)
@@ -598,13 +619,35 @@ class SinkLink:
             self._last_cfg = cfg
         elif cfg != self._last_cfg:
             if dims is not None and dims != (self._width, self._height):
+                # size changed: reopen the connection; this keyframe is the
+                # first frame on the new one, so carry it over
+                if self._header_sent and key:
+                    self._resize_frame = SavedFrame(nalus, key, pts, sps, pps)
                 self._queue.put_nowait(_OPEN)
                 return False
             self._enqueue(build_c(sps, pps))
             self._last_cfg = cfg
         self._enqueue(frame)
-        self._await_key = False  # only the first frame on a connection must be a keyframe
+        # only the first frame on a connection must be a keyframe
+        self._await_key = False
         return True
+
+    def _send(
+        self, nalus: list[bytes], key: bool, pts: int,
+        sps: Optional[bytes], pps: Optional[bytes],
+    ) -> None:
+        """First frame of a new connection: H + C + F."""
+        if self._epoch is None:
+            return
+        dims = sps_dimensions(sps) if sps else None
+        w, h = dims if dims is not None else (self._width, self._height)
+        self._width, self._height = w, h
+        self._enqueue(build_h(self._camera, self._epoch, w, h))
+        self._enqueue(build_c(sps, pps))
+        self._header_sent = True
+        self._last_cfg = (sps, pps)
+        self._enqueue(build_f(nalus, key, pts))
+        self._await_key = False
 
     def _enqueue(self, item: bytes) -> None:
         self._pending += len(item)
@@ -919,7 +962,9 @@ class Session:
 
     # -- RTSP requests -----------------------------------------------------
 
-    def _build_request(self, method: str, url: str, extra: list[tuple[str, str]]) -> tuple[int, bytes]:
+    def _build_request(
+        self, method: str, url: str, extra: list[tuple[str, str]]
+    ) -> tuple[int, bytes]:
         self._last_cseq += 1
         cseq = self._last_cseq
         lines = [f"{method} {url} RTSP/1.0", f"CSeq: {cseq}"]
@@ -1013,7 +1058,11 @@ class Session:
             or self.cfg.url
         ).strip()
         media_url = resolve_url(base, sdp.media_control if sdp.media_control else "*")
-        aggregate = resolve_url(base, sdp.session_control) if sdp.session_control else self.cfg.url
+        aggregate = (
+            resolve_url(base, sdp.session_control)
+            if sdp.session_control
+            else self.cfg.url
+        )
         if sdp.sps:
             self._sps = sdp.sps
         if sdp.pps:
@@ -1153,13 +1202,19 @@ class Session:
                 self._sps = n
             elif t == 8:
                 self._pps = n
+        if au.lost:
+            # a lost frame (even a lost keyframe, even one that only held
+            # an unusable payload type) takes every later frame with it,
+            # up to a keyframe that is not lost
+            self._resync = True
+            return
         body = [n for n in au.nalus if (n[0] & 0x1F) not in (7, 8)]
         if not body:
             return  # a frame with nothing else in it is not a frame
         key = any((n[0] & 0x1F) == 5 for n in au.nalus)
-        if au.lost or self._resync:
+        if self._resync:
             if not key:
-                return  # lost frames take later frames down until a keyframe
+                return
             self._resync = False
         if self._sr is None:
             assert self._sink is not None
@@ -1237,7 +1292,9 @@ async def main() -> None:
     port = int(os.environ.get("PORT", "0") or "0")
     if port > 0:
 
-        async def idle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        async def idle(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
             with contextlib.suppress(Exception):
                 await reader.read(1)
             with contextlib.suppress(Exception):
