@@ -37,13 +37,28 @@ ROLES: frozenset[str] = frozenset(("admin", "member", "device"))
 MAX_BODY = 64 * 1024
 IDEM_TTL_SECONDS = 24 * 3600
 ADV_LOCK = 72072042
-DB_TIMEOUT_SECONDS = 1.8
-CONNECT_TIMEOUT_SECONDS = 1.2
+CONNECT_TIMEOUT_SECONDS = 1.2   # a connection attempt must not outlast the 2 s 503 budget
+ACQUIRE_TIMEOUT_SECONDS = 5.0   # waiting for a free pooled connection while the db is up
+DB_TIMEOUT_SECONDS = 20.0       # outer guard; command_timeout bounds each query
 MAX_DB_CONNECTIONS = 10
 
-_sem = asyncio.Semaphore(MAX_DB_CONNECTIONS)
+# sqlstate classes that mean "the database is not answering right now"
+DB_DOWN_SQLSTATES = frozenset((
+    "08000",  # exception_on_connection
+    "08003",  # connection_does_not_exist
+    "08006",  # connection_failure
+    "53300",  # too_many_connections
+    "57P01",  # admin_shutdown
+    "57P02",  # crash_shutdown
+    "57P03",  # cannot_connect_now (server still starting)
+    "42P01",  # undefined_table (first requests before the bootstrap created it)
+))
 
 EVENT_SELECT = "SELECT id, camera, at, kind, labels, note, version FROM events WHERE id=$1"
+EVENT_UPDATE = (
+    "UPDATE events SET note=$2, version=version+1 WHERE id=$1 AND version=$3"
+    " RETURNING id, camera, at, kind, labels, note, version"
+)
 
 
 def dsn() -> str:
@@ -69,37 +84,81 @@ class ApiError(Exception):
 
 def _is_db_down(exc: BaseException) -> bool:
     if isinstance(exc, (OSError, asyncio.TimeoutError, asyncpg.exceptions.InterfaceError)):
-        return True  # OSError covers TimeoutError, refused, dns, reset
+        return True  # OSError covers refused, dns, reset; TimeoutError covers connect/query stalls
     if isinstance(exc, asyncpg.exceptions.PostgresError):
-        name = type(exc).__name__
-        return name in ("UndefinedTableError", "TooManyConnectionsError", "TooManyConnections")
+        return exc.sqlstate in DB_DOWN_SQLSTATES
     return False
 
 
+def db_down_error(exc: BaseException) -> ApiError:
+    return ApiError(503, "database unavailable")
+
+
+class PoolHolder:
+    """The pool plus its lock, bound to the event loop that created them."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop = loop
+        self.lock = asyncio.Lock()
+        self.pool: asyncpg.Pool | None = None
+
+
+_holder: PoolHolder | None = None
+
+
+async def get_pool() -> asyncpg.Pool:
+    """One lazily created pool per event loop; never more than MAX_DB_CONNECTIONS."""
+    global _holder
+    loop = asyncio.get_running_loop()
+    holder = _holder
+    if holder is None or holder.loop is not loop:
+        # no await between check and set, so exactly one holder per loop
+        holder = _holder = PoolHolder(loop)
+    if holder.pool is None:
+        async with holder.lock:
+            if holder.pool is None:
+                holder.pool = await asyncpg.create_pool(
+                    dsn(),
+                    min_size=0,
+                    max_size=MAX_DB_CONNECTIONS,
+                    timeout=CONNECT_TIMEOUT_SECONDS,
+                    command_timeout=15.0,
+                    max_inactive_connection_lifetime=300.0,
+                )
+    return holder.pool
+
+
+async def close_pool() -> None:
+    holder = _holder
+    if holder is not None and holder.pool is not None:
+        pool, holder.pool = holder.pool, None
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(pool.close(), timeout=5.0)
+
+
 async def db(fn: Callable[[asyncpg.Connection], Awaitable[T]]) -> T:
-    """Run *fn* on a fresh connection, at most MAX_DB_CONNECTIONS at a time.
+    """Run *fn* on a pooled connection.
 
     Maps any database outage to a 503 so requests answer quickly while the
-    database is unreachable, and recover as soon as it answers again.
+    database is unreachable, expires the stale pooled connections, and the
+    next request reconnects as soon as the database answers again.
     """
-    acquired = False
-    conn: asyncpg.Connection | None = None
+    try:
+        pool = await get_pool()
+    except Exception as exc:
+        if _is_db_down(exc):
+            raise db_down_error(exc) from exc
+        raise
     try:
         async with asyncio.timeout(DB_TIMEOUT_SECONDS):
-            await _sem.acquire()
-            acquired = True
-            conn = await asyncpg.connect(dsn(), timeout=CONNECT_TIMEOUT_SECONDS, command_timeout=5.0)
-            return await fn(conn)
+            async with pool.acquire(timeout=ACQUIRE_TIMEOUT_SECONDS) as conn:
+                return await fn(conn)
     except BaseException as exc:
         if _is_db_down(exc):
-            raise ApiError(503, "database unavailable") from exc
-        raise
-    finally:
-        if conn is not None:
             with contextlib.suppress(Exception):
-                await conn.close()
-        if acquired:
-            _sem.release()
+                await pool.expire_connections()
+            raise db_down_error(exc) from exc
+        raise
 
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
@@ -159,9 +218,12 @@ async def ensure_admin() -> None:
 
 
 async def _ensure_loop() -> None:
+    schema_ready = False
     while True:
         try:
-            await ensure_schema()
+            if not schema_ready:
+                await ensure_schema()
+                schema_ready = True
             await ensure_admin()
             await asyncio.sleep(2.0)
         except Exception:
@@ -177,6 +239,8 @@ async def lifespan(app: Starlette) -> AsyncIterator[None]:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+        with contextlib.suppress(Exception):
+            await close_pool()
 
 
 # --------------------------------------------------------------------------
@@ -327,41 +391,28 @@ async def read_json_body(request: Request) -> Any:
         raise _bad("body must be JSON")
 
 
-async def get_user(request: Request) -> dict[str, str]:
+def caller_name(request: Request) -> str:
+    """The X-User header, checked before any database work."""
     name = request.headers.get("x-user")
     if name is None or not USER_RE.fullmatch(name):
         raise ApiError(401, "unknown user")
-    row = await db(lambda conn: conn.fetchrow("SELECT id, role FROM users WHERE id=$1", name))
+    return name
+
+
+async def load_role(conn: asyncpg.Connection, name: str) -> str | None:
+    row = await conn.fetchrow("SELECT role FROM users WHERE id=$1", name)
+    return None if row is None else row["role"]
+
+
+async def load_principal(
+    conn: asyncpg.Connection, name: str
+) -> tuple[str, dict[str, str]] | None:
+    """Role and grants of *name*, or None when the user does not exist."""
+    row = await conn.fetchrow("SELECT role FROM users WHERE id=$1", name)
     if row is None:
-        raise ApiError(401, "unknown user")
-    return {"id": name, "role": row["role"]}
-
-
-async def require_admin(request: Request) -> dict[str, str]:
-    user = await get_user(request)
-    if user["role"] != "admin":
-        raise ApiError(403, "admin only")
-    return user
-
-
-async def fetch_grants(user_id: str) -> dict[str, str]:
-    rows = await db(
-        lambda conn: conn.fetch('SELECT camera, level FROM grants WHERE "user"=$1', user_id)
-    )
-    return {r["camera"]: r["level"] for r in rows}
-
-
-async def require_access(user: dict[str, str], camera: str, manage: bool) -> None:
-    if user["role"] == "admin":
-        return
-    grants = await fetch_grants(user["id"])
-    if not has_access(grants, camera, manage):
-        raise ApiError(403, "not allowed")
-
-
-async def fetch_event(event_id: str) -> dict[str, Any] | None:
-    row = await db(lambda conn: conn.fetchrow(EVENT_SELECT, event_id))
-    return None if row is None else event_from_row(row)
+        return None
+    grows = await conn.fetch('SELECT camera, level FROM grants WHERE "user"=$1', name)
+    return row["role"], {g["camera"]: g["level"] for g in grows}
 
 
 async def insert_event(conn: asyncpg.Connection, data: dict[str, Any]) -> dict[str, Any]:
@@ -383,43 +434,43 @@ def body_hash(data: dict[str, Any]) -> str:
 async def post_event_tx(
     conn: asyncpg.Connection, uid: str, key: str | None, digest: str, data: dict[str, Any]
 ) -> dict[str, Any]:
-    async with conn.transaction():
-        if key is None:
-            return await insert_event(conn, data)
-        for _ in range(3):
-            inserted = await conn.fetchrow(
-                'INSERT INTO idempotency ("user","key",event_id,hash)'
-                " VALUES ($1,$2,'',$3) ON CONFLICT (\"user\",\"key\") DO NOTHING"
-                " RETURNING event_id",
-                uid, key, digest,
+    """Caller must be inside a transaction."""
+    if key is None:
+        return await insert_event(conn, data)
+    for _ in range(3):
+        inserted = await conn.fetchrow(
+            'INSERT INTO idempotency ("user","key",event_id,hash)'
+            " VALUES ($1,$2,'',$3) ON CONFLICT (\"user\",\"key\") DO NOTHING"
+            " RETURNING event_id",
+            uid, key, digest,
+        )
+        if inserted is not None:
+            event = await insert_event(conn, data)
+            await conn.execute(
+                'UPDATE idempotency SET event_id=$3 WHERE "user"=$1 AND "key"=$2',
+                uid, key, event["id"],
             )
-            if inserted is not None:
-                event = await insert_event(conn, data)
-                await conn.execute(
-                    'UPDATE idempotency SET event_id=$3 WHERE "user"=$1 AND "key"=$2',
-                    uid, key, event["id"],
-                )
-                return event
-            old = await conn.fetchrow(
-                'SELECT event_id, hash, created_at FROM idempotency WHERE "user"=$1 AND "key"=$2',
-                uid, key,
+            return event
+        old = await conn.fetchrow(
+            'SELECT event_id, hash, created_at FROM idempotency WHERE "user"=$1 AND "key"=$2',
+            uid, key,
+        )
+        if old is None:
+            continue  # expired and deleted by a rival; retry the insert
+        if time.time() - old["created_at"].timestamp() > IDEM_TTL_SECONDS:
+            await conn.execute('DELETE FROM idempotency WHERE "user"=$1 AND "key"=$2', uid, key)
+            continue
+        if old["hash"] != digest:
+            raise ApiError(409, "idempotency key was used with a different body")
+        row = await conn.fetchrow(EVENT_SELECT, old["event_id"])
+        if row is None:  # the stored event was deleted; store a new one
+            event = await insert_event(conn, data)
+            await conn.execute(
+                'UPDATE idempotency SET event_id=$3, created_at=now() WHERE "user"=$1 AND "key"=$2',
+                uid, key, event["id"],
             )
-            if old is None:
-                continue  # expired and deleted by a rival; retry the insert
-            if time.time() - old["created_at"].timestamp() > IDEM_TTL_SECONDS:
-                await conn.execute('DELETE FROM idempotency WHERE "user"=$1 AND "key"=$2', uid, key)
-                continue
-            if old["hash"] != digest:
-                raise ApiError(409, "idempotency key was used with a different body")
-            row = await conn.fetchrow(EVENT_SELECT, old["event_id"])
-            if row is None:  # the stored event was deleted; store a new one
-                event = await insert_event(conn, data)
-                await conn.execute(
-                    'UPDATE idempotency SET event_id=$3, created_at=now() WHERE "user"=$1 AND "key"=$2',
-                    uid, key, event["id"],
-                )
-                return event
-            return event_from_row(row)
+            return event
+        return event_from_row(row)
     raise ApiError(409, "idempotency contention; retry")
 
 
@@ -428,35 +479,44 @@ async def post_event_tx(
 # --------------------------------------------------------------------------
 
 async def me(request: Request) -> Response:
-    user = await get_user(request)
-    rows = await db(
-        lambda conn: conn.fetch(
-            'SELECT camera, level FROM grants WHERE "user"=$1 ORDER BY camera', user["id"]
-        )
-    )
-    return JSONResponse({
-        "user": user["id"],
-        "role": user["role"],
-        "grants": [{"camera": r["camera"], "level": r["level"]} for r in rows],
-    })
+    name = caller_name(request)
+
+    async def _op(conn: asyncpg.Connection) -> dict[str, Any]:
+        p = await load_principal(conn, name)
+        if p is None:
+            raise ApiError(401, "unknown user")
+        role, grants = p
+        return {
+            "user": name,
+            "role": role,
+            "grants": [{"camera": c, "level": grants[c]} for c in sorted(grants)],
+        }
+
+    return JSONResponse(await db(_op))
 
 
 async def put_user(request: Request) -> Response:
-    admin = await require_admin(request)
+    name = caller_name(request)
     uid = request.path_params["uid"]
     if not USER_RE.fullmatch(uid):
         raise _bad("bad user id")
     role = validate_user_body(await read_json_body(request))
 
-    async def _tx(conn: asyncpg.Connection) -> None:
+    async def _op(conn: asyncpg.Connection) -> None:
         async with conn.transaction():
+            caller = await load_role(conn, name)
+            if caller is None:
+                raise ApiError(401, "unknown user")
+            if caller != "admin":
+                raise ApiError(403, "admin only")
             # lock all admin rows first (a consistent order across copies),
             # so "last admin" checks are race proof
             admins = await conn.fetch("SELECT id FROM users WHERE role='admin' FOR UPDATE")
             row = await conn.fetchrow("SELECT role FROM users WHERE id=$1 FOR UPDATE", uid)
             if row is None:
                 await conn.execute(
-                    "INSERT INTO users (id, role) VALUES ($1,$2) ON CONFLICT (id) DO UPDATE SET role=EXCLUDED.role",
+                    "INSERT INTO users (id, role) VALUES ($1,$2)"
+                    " ON CONFLICT (id) DO UPDATE SET role=EXCLUDED.role",
                     uid, role,
                 )
                 return
@@ -470,16 +530,21 @@ async def put_user(request: Request) -> Response:
                     raise ApiError(409, "user has a manage grant; cannot be a device")
             await conn.execute("UPDATE users SET role=$2 WHERE id=$1", uid, role)
 
-    await db(_tx)
+    await db(_op)
     return JSONResponse({})
 
 
 async def delete_user(request: Request) -> Response:
-    admin = await require_admin(request)
+    name = caller_name(request)
     uid = request.path_params["uid"]
 
-    async def _tx(conn: asyncpg.Connection) -> None:
+    async def _op(conn: asyncpg.Connection) -> None:
         async with conn.transaction():
+            caller = await load_role(conn, name)
+            if caller is None:
+                raise ApiError(401, "unknown user")
+            if caller != "admin":
+                raise ApiError(403, "admin only")
             admins = await conn.fetch("SELECT id FROM users WHERE role='admin' FOR UPDATE")
             row = await conn.fetchrow("SELECT role FROM users WHERE id=$1 FOR UPDATE", uid)
             if row is None:
@@ -488,16 +553,21 @@ async def delete_user(request: Request) -> Response:
                 raise ApiError(409, "cannot delete the last admin")
             await conn.execute("DELETE FROM users WHERE id=$1", uid)  # grants cascade
 
-    await db(_tx)
+    await db(_op)
     return JSONResponse({})
 
 
 async def put_grant(request: Request) -> Response:
-    admin = await require_admin(request)
+    name = caller_name(request)
     user, camera, level = validate_grant_body(await read_json_body(request))
 
-    async def _tx(conn: asyncpg.Connection) -> None:
+    async def _op(conn: asyncpg.Connection) -> None:
         async with conn.transaction():
+            caller = await load_role(conn, name)
+            if caller is None:
+                raise ApiError(401, "unknown user")
+            if caller != "admin":
+                raise ApiError(403, "admin only")
             row = await conn.fetchrow("SELECT role FROM users WHERE id=$1 FOR UPDATE", user)
             if row is None:
                 raise _bad("no such user")
@@ -509,94 +579,131 @@ async def put_grant(request: Request) -> Response:
                 user, camera, level,
             )
 
-    await db(_tx)
+    await db(_op)
     return JSONResponse({})
 
 
 async def delete_grant(request: Request) -> Response:
-    admin = await require_admin(request)
+    name = caller_name(request)
     user, camera = validate_grant_delete_body(await read_json_body(request))
 
-    async def _tx(conn: asyncpg.Connection) -> int:
+    async def _op(conn: asyncpg.Connection) -> int:
+        caller = await load_role(conn, name)
+        if caller is None:
+            raise ApiError(401, "unknown user")
+        if caller != "admin":
+            raise ApiError(403, "admin only")
         result = await conn.execute(
             'DELETE FROM grants WHERE "user"=$1 AND camera=$2', user, camera
         )
         return int(result.rsplit(" ", 1)[-1])
 
-    removed = await db(_tx)
+    removed = await db(_op)
     if removed == 0:
         raise ApiError(404, "no such grant")
     return JSONResponse({})
 
 
 async def post_event(request: Request) -> Response:
-    user = await get_user(request)
+    name = caller_name(request)
     data = validate_event_body(await read_json_body(request))
-    await require_access(user, data["camera"], manage=True)
     key = request.headers.get("idempotency-key")
     if key is not None and not (1 <= len(key) <= 100):
         raise _bad("Idempotency-Key must be 1 to 100 characters")
     digest = body_hash(data)
-    event = await db(lambda conn: post_event_tx(conn, user["id"], key, digest, data))
+
+    async def _op(conn: asyncpg.Connection) -> dict[str, Any]:
+        async with conn.transaction():
+            p = await load_principal(conn, name)
+            if p is None:
+                raise ApiError(401, "unknown user")
+            role, grants = p
+            if role != "admin" and not has_access(grants, data["camera"], manage=True):
+                raise ApiError(403, "not allowed")
+            return await post_event_tx(conn, name, key, digest, data)
+
+    event = await db(_op)
     return JSONResponse(event, status_code=201)
 
 
 async def get_event(request: Request) -> Response:
-    user = await get_user(request)
-    event = await fetch_event(request.path_params["eid"])
-    if event is None:
-        raise ApiError(404, "no such event")
-    if user["role"] != "admin":
-        grants = await fetch_grants(user["id"])
-        if not has_access(grants, event["camera"], manage=False):
+    name = caller_name(request)
+    eid = request.path_params["eid"]
+
+    async def _op(conn: asyncpg.Connection) -> dict[str, Any]:
+        p = await load_principal(conn, name)
+        if p is None:
+            raise ApiError(401, "unknown user")
+        role, grants = p
+        row = await conn.fetchrow(EVENT_SELECT, eid)
+        if row is None:
             raise ApiError(404, "no such event")  # hidden, like a missing one
-    return JSONResponse(event)
+        event = event_from_row(row)
+        if role != "admin" and not has_access(grants, event["camera"], manage=False):
+            raise ApiError(404, "no such event")  # hidden, like a missing one
+        return event
+
+    return JSONResponse(await db(_op))
 
 
 async def patch_event(request: Request) -> Response:
-    user = await get_user(request)
-    event = await fetch_event(request.path_params["eid"])
-    if event is None:
-        raise ApiError(404, "no such event")
-    await require_access(user, event["camera"], manage=True)
-    note = validate_patch_body(await read_json_body(request))
-    if_match = request.headers.get("if-match")
-    if if_match is None:
-        raise ApiError(428, "If-Match is required")
-    version = parse_query_int(if_match.strip().strip('"'), "If-Match")
-    if version != event["version"]:
-        raise ApiError(412, "version is not current")
+    name = caller_name(request)
+    eid = request.path_params["eid"]
+    obj = await read_json_body(request)  # read before touching the pool
 
-    async def _tx(conn: asyncpg.Connection) -> asyncpg.Record | None:
-        return await conn.fetchrow(
-            "UPDATE events SET note=$2, version=version+1 WHERE id=$1 AND version=$3 RETURNING id, camera, at, kind, labels, note, version",
-            event["id"], note, version,
-        )
+    async def _op(conn: asyncpg.Connection) -> dict[str, Any]:
+        async with conn.transaction():
+            p = await load_principal(conn, name)
+            if p is None:
+                raise ApiError(401, "unknown user")
+            role, grants = p
+            row = await conn.fetchrow(EVENT_SELECT, eid)
+            if row is None:
+                raise ApiError(404, "no such event")
+            event = event_from_row(row)
+            if role != "admin" and not has_access(grants, event["camera"], manage=True):
+                raise ApiError(403, "not allowed")
+            note = validate_patch_body(obj)
+            if_match = request.headers.get("if-match")
+            if if_match is None:
+                raise ApiError(428, "If-Match is required")
+            version = parse_query_int(if_match.strip().strip('"'), "If-Match")
+            if version != event["version"]:
+                raise ApiError(412, "version is not current")
+            new = await conn.fetchrow(EVENT_UPDATE, event["id"], note, version)
+            if new is None:  # lost a race against another change
+                raise ApiError(412, "version is not current")
+            return event_from_row(new)
 
-    row = await db(_tx)
-    if row is None:  # lost a race against another change
-        raise ApiError(412, "version is not current")
-    return JSONResponse(event_from_row(row))
+    return JSONResponse(await db(_op))
 
 
 async def delete_event(request: Request) -> Response:
-    user = await get_user(request)
-    event = await fetch_event(request.path_params["eid"])
-    if event is None:
-        raise ApiError(404, "no such event")
-    await require_access(user, event["camera"], manage=True)
+    name = caller_name(request)
+    eid = request.path_params["eid"]
 
-    async def _tx(conn: asyncpg.Connection) -> int:
-        result = await conn.execute("DELETE FROM events WHERE id=$1", event["id"])
-        return int(result.rsplit(" ", 1)[-1])
+    async def _op(conn: asyncpg.Connection) -> int:
+        async with conn.transaction():
+            p = await load_principal(conn, name)
+            if p is None:
+                raise ApiError(401, "unknown user")
+            role, grants = p
+            row = await conn.fetchrow(EVENT_SELECT, eid)
+            if row is None:
+                raise ApiError(404, "no such event")
+            event = event_from_row(row)
+            if role != "admin" and not has_access(grants, event["camera"], manage=True):
+                raise ApiError(403, "not allowed")
+            result = await conn.execute("DELETE FROM events WHERE id=$1", event["id"])
+            return int(result.rsplit(" ", 1)[-1])
 
-    if await db(_tx) == 0:
+    if await db(_op) == 0:
         raise ApiError(404, "no such event")
     return JSONResponse({})
 
 
 async def list_events(request: Request) -> Response:
-    user = await get_user(request)
+    name = caller_name(request)
     qp = request.query_params
     camera = qp.get("camera") or None
     kind = qp.get("kind") or None
@@ -616,52 +723,54 @@ async def list_events(request: Request) -> Response:
         raise _bad("limit must be between 1 and 500")
     cursor: tuple[int, str] | None = decode_cursor(after) if after is not None else None
 
-    cam_list: list[str] | None = None
-    if user["role"] != "admin":
-        grants = await fetch_grants(user["id"])
-        if camera is not None:
-            if not has_access(grants, camera, manage=False):
-                raise ApiError(403, "not allowed")
-        elif has_access(grants, "*", manage=False):
-            pass  # a '*' grant lets the caller view every camera
-        else:
-            cam_list = sorted(grants.keys())
+    async def _op(conn: asyncpg.Connection) -> dict[str, Any]:
+        p = await load_principal(conn, name)
+        if p is None:
+            raise ApiError(401, "unknown user")
+        role, grants = p
+        # non-admins see only cameras they hold some grant on; a camera
+        # filter outside that set just matches nothing (empty page, 200)
+        cam_list: list[str] | None = None
+        if role != "admin" and not has_access(grants, "*", manage=False):
+            cam_list = sorted(grants)
             if not cam_list:
-                return JSONResponse({"events": [], "next": None})
+                return {"events": [], "next": None}
 
-    conds: list[str] = []
-    args: list[Any] = []
+        conds: list[str] = []
+        args: list[Any] = []
 
-    def arg(value: Any, cast: str = "") -> str:
-        args.append(value)
-        return f"${len(args)}{('::' + cast) if cast else ''}"
+        def arg(value: Any, cast: str = "") -> str:
+            args.append(value)
+            return f"${len(args)}{('::' + cast) if cast else ''}"
 
-    if camera is not None:
-        conds.append(f"camera = {arg(camera)}")
-    if kind is not None:
-        conds.append(f"kind = {arg(kind)}")
-    if from_ms is not None:
-        conds.append(f"at >= {arg(from_ms, 'bigint')}")
-    if to_ms is not None:
-        conds.append(f"at < {arg(to_ms, 'bigint')}")
-    if cam_list is not None:
-        conds.append(f"camera = ANY({arg(cam_list, 'text[]')})")
-    if cursor is not None:
-        a, i = cursor
-        conds.append(f"(at, id) < ({arg(a, 'bigint')}, {arg(i)})")
+        if camera is not None:
+            conds.append(f"camera = {arg(camera)}")
+        if kind is not None:
+            conds.append(f"kind = {arg(kind)}")
+        if from_ms is not None:
+            conds.append(f"at >= {arg(from_ms, 'bigint')}")
+        if to_ms is not None:
+            conds.append(f"at < {arg(to_ms, 'bigint')}")
+        if cam_list is not None:
+            conds.append(f"camera = ANY({arg(cam_list, 'text[]')})")
+        if cursor is not None:
+            a, i = cursor
+            conds.append(f"(at, id) < ({arg(a, 'bigint')}, {arg(i)})")
 
-    sql = "SELECT id, camera, at, kind, labels, note, version FROM events"
-    if conds:
-        sql += " WHERE " + " AND ".join(conds)
-    # newest first; ties broken by id, an order no later insert can change.
-    sql += f" ORDER BY at DESC, id DESC LIMIT {arg(limit + 1)}"
+        sql = EVENT_SELECT.replace(" WHERE id=$1", "")
+        if conds:
+            sql += " WHERE " + " AND ".join(conds)
+        # newest first; ties broken by id, an order no later insert can change.
+        sql += f" ORDER BY at DESC, id DESC LIMIT {arg(limit + 1)}"
 
-    rows = await db(lambda conn: conn.fetch(sql, *args))
-    page = rows[:limit]
-    nxt: str | None = None
-    if len(rows) > limit and page:
-        nxt = encode_cursor(int(page[-1]["at"]), page[-1]["id"])
-    return JSONResponse({"events": [event_from_row(r) for r in page], "next": nxt})
+        rows = await conn.fetch(sql, *args)
+        page = rows[:limit]
+        nxt: str | None = None
+        if len(rows) > limit and page:
+            nxt = encode_cursor(int(page[-1]["at"]), page[-1]["id"])
+        return {"events": [event_from_row(r) for r in page], "next": nxt}
+
+    return JSONResponse(await db(_op))
 
 
 # --------------------------------------------------------------------------

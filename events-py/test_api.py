@@ -210,6 +210,48 @@ class TestList:
         _run(t())
 
 
+class TestVisibility:
+    """A member's listing is restricted by grants; a camera filter outside
+    the grant set yields an empty page (200), never 403."""
+
+    def test_listing_restricted_to_grants(self) -> None:
+        async def t() -> None:
+            async with _client("admin") as admin, _client("m") as m:
+                assert (await admin.put("/users/m", json={"role": "member"})).status_code == 200
+                ev_a = (await admin.post("/events", json=_mk(camera="a"))).json()
+                ev_b = (await admin.post("/events", json=_mk(camera="b"))).json()
+                assert (await admin.put("/grants", json={"user": "m", "camera": "a", "level": "view"})).status_code == 200
+                r = await m.get("/events", params={"limit": 500})
+                assert r.status_code == 200
+                assert [e["id"] for e in r.json()["events"]] == [ev_a["id"]]
+                assert (await m.get(f"/events/{ev_a['id']}")).status_code == 200
+                assert (await m.get(f"/events/{ev_b['id']}")).status_code == 404
+                assert (await m.get("/events/999999999")).status_code == 404
+                # the filter for a camera with no grant is an empty 200 page
+                r = await m.get("/events", params={"camera": "b", "limit": 500})
+                assert r.status_code == 200 and r.json() == {"events": [], "next": None}
+                # view does not let you write
+                assert (await m.post("/events", json=_mk(camera="a"))).status_code == 403
+                assert (await m.patch(f"/events/{ev_a['id']}", json={"note": "n"},
+                                      headers={"If-Match": "1"})).status_code == 403
+                assert (await m.delete(f"/events/{ev_a['id']}")).status_code == 403
+                assert (await admin.get(f"/events/{ev_a['id']}")).json()["version"] == 1
+                # members never touch users or grants
+                assert (await m.put("/users/x", json={"role": "member"})).status_code == 403
+                assert (await m.put("/grants", json={"user": "m", "camera": "a", "level": "manage"})).status_code == 403
+                assert (await m.request("DELETE", "/users/m")).status_code == 403
+        _run(t())
+
+    def test_no_grants_sees_empty_listing(self) -> None:
+        async def t() -> None:
+            async with _client("admin") as admin, _client("m") as m:
+                await admin.put("/users/m", json={"role": "member"})
+                await admin.post("/events", json=_mk())
+                r = await m.get("/events")
+                assert r.status_code == 200 and r.json() == {"events": [], "next": None}
+        _run(t())
+
+
 class TestUsersAndAdmin:
     def test_last_admin(self) -> None:
         async def t() -> None:
