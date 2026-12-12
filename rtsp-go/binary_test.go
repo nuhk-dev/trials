@@ -841,7 +841,7 @@ func TestBinaryRecorderDown(t *testing.T) {
 
 	st := &streamer{c: cam.streamConn(t), chRTP: 0, chRTCP: 1, seq: 0, base: 1000}
 	st.sr()
-	for i := 0; i < 100; i++ {
+	for i := 0; i < 150; i++ {
 		st.frame(i, 10)
 		time.Sleep(30 * time.Millisecond)
 	}
@@ -854,7 +854,7 @@ func TestBinaryRecorderDown(t *testing.T) {
 	msgs := r.waitClosed(t, 0, 8*time.Second)
 	sps := buildSPS(66, 320, 240, 0, 0, 0, 0, 1)
 	pps := []byte{0x68, 0xCE, 0x3C, 0x80}
-	checkWire(t, msgs, "drive", 320, 240, 100, 10, sps, pps)
+	checkWire(t, msgs, "drive", 320, 240, 150, 10, sps, pps)
 	if errs := cam.errors(); len(errs) > 0 {
 		t.Fatalf("camera protocol errors: %v", errs)
 	}
