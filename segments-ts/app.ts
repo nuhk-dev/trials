@@ -157,7 +157,10 @@ class Seg {
   dead = false; // the disk lost the segment's first sample; it can never be named
   headE = -1; // end offset of the first fragment, to notice the head being lost
   gen = 0; // bumped whenever the tail is rolled back, to discard in-flight writes
+  lastRec: SampleIn | null = null; // last frame we meant to record, durable or not
   pending: SampleIn[] = [];
+  hold: SampleIn | null = null; // last frame, kept out of a flush until its duration is known
+  lost: SampleIn[] = []; // frames a full disk refused, kept for a retry
   frags: Frag[] = [];
   q: Promise<void> = Promise.resolve(); // writes, truncates, renames
   sq: Promise<void> = Promise.resolve(); // fsyncs, on their own chain so a hung fsync cannot block appends
@@ -230,9 +233,31 @@ async function ensureHandle(seg: Seg): Promise<FileHandle | null> {
   }
 }
 
+const RETRY_CAP = 4 * 1024 * 1024; // keep at most this many refused bytes per segment
+
+function stashLost(seg: Seg, arr: SampleIn[]): void {
+  if (seg.dead || arr.length === 0) return;
+  // refused frames wait in PTS order, so the retry can never shuffle the file
+  seg.lost = seg.lost.concat(arr).sort((a, b) => (a.pts < b.pts ? -1 : a.pts > b.pts ? 1 : 0));
+  let b = 0;
+  for (const f of seg.lost) b += f.data.length;
+  // keep the oldest (the segment's head and the oldest gap); the newest are
+  // the ones the next frame's write will bring space for
+  while (seg.lost.length > 1 && b > RETRY_CAP) b -= (seg.lost.pop() as SampleIn).data.length;
+}
+
 function flushPending(seg: Seg): void {
-  if (seg.pending.length === 0) return;
-  const arr = seg.pending.splice(0, seg.pending.length);
+  if (seg.hold !== null) { seg.pending.unshift(seg.hold); seg.hold = null; }
+  if (seg.pending.length === 0 && seg.lost.length === 0) return;
+  // a final frame whose duration is still unknown stays pending
+  if (seg.pending.length > 0 && (seg.pending[seg.pending.length - 1] as SampleIn).dur < 0) {
+    seg.hold = seg.pending.pop() as SampleIn;
+  }
+  const arr = seg.lost.splice(0, seg.lost.length).concat(seg.pending.splice(0, seg.pending.length));
+  if (arr.length === 0) {
+    if (seg.hold !== null) { seg.pending.push(seg.hold); seg.hold = null; }
+    return;
+  }
   const samples: SampleDesc[] = arr.map((f) => ({ dur: f.dur, flags: f.key ? SYNC_FLAGS : NONSYNC_FLAGS, size: f.data.length }));
   const payload = Buffer.concat(arr.map((f) => f.data));
   const base = Number(arr[0]!.pts - seg.firstPts);
@@ -240,11 +265,13 @@ function flushPending(seg: Seg): void {
   seg.prevDur = samples[samples.length - 1]!.dur;
   seg.queue(async () => {
     if (seg.renamed || seg.dead) return;
+    // never append past refused older frames: they wait in `lost` until a
+    // write succeeds, so keep them ahead of this batch
+    if (seg.lost.length > 0) { stashLost(seg, arr); return; }
+    const wasEmpty = seg.written === 0;
     const fh = await ensureHandle(seg);
     if (fh === null) {
-      // disk full: these frames are lost, nothing else. If the segment never
-      // recorded a durable byte, its head is gone: wait for a new keyframe.
-      if (seg.synced === 0 && seg.written === 0 && seg.headE < 0) discardSeg(seg);
+      stashLost(seg, arr); // disk full: kept for a retry when space returns
       return;
     }
     const gen = seg.gen;
@@ -253,6 +280,12 @@ function flushPending(seg: Seg): void {
       if (seg.appended === 0) await writeAll(seg, fh, Buffer.concat([FTYP, seg.moov]), gen);
       const frag = buildFragment(seg.seq + 1, base, samples, payload);
       await writeAll(seg, fh, frag, gen);
+      if (wasEmpty && !arr[0]!.key) {
+        // the segment's keyframe was lost and cannot be written; a file
+        // starting here could never satisfy the format
+        discardSeg(seg);
+        return;
+      }
       seg.seq++;
       if (seg.headE < 0) seg.headE = seg.appended;
       seg.frags.push({ e: seg.appended, seq: seg.seq, dur: sum, n: arr.length });
@@ -260,14 +293,13 @@ function flushPending(seg: Seg): void {
       seg.totalDur += sum;
       if (seg.done) driveSync(seg);
     } catch {
-      // Disk problem, or a rollback happened while this write was in flight:
-      // the frames are lost, nothing else. Cut the file back to the last
-      // byte that is counted, so the next append starts at a box boundary.
+      if (seg.dead || seg.renamed) return;
+      // Disk problem, or a rollback happened while this write was in flight.
+      // Cut the file back to the last byte that is counted so the next append
+      // starts at a box boundary, and keep these frames for a retry.
       try { await fh.truncate(seg.appended); } catch { /* the next attempt fixes it */ }
-      // If nothing of this segment was ever certified and the first frame is
-      // gone, its head would never be its starting keyframe: discard it and
-      // record into a fresh segment at the next keyframe.
-      if (seg.synced === 0 && seg.written === 0 && seg.headE < 0) discardSeg(seg);
+      stashLost(seg, arr);
+      if (seg.done) tryClose(seg); // a closed segment names what made it
     }
   });
 }
@@ -320,6 +352,10 @@ function reconcileTo(seg: Seg, target: number): void {
 function discardSeg(seg: Seg): void {
   if (seg.dead || seg.renamed) return;
   seg.dead = true;
+  seg.pending = [];
+  seg.hold = null;
+  seg.lost = [];
+  seg.lastRec = null;
   segs.delete(seg);
   seg.queue(async () => {
     if (seg.fh !== null) { try { await seg.fh.close(); } catch { /* ignore */ } seg.fh = null; }
@@ -356,6 +392,8 @@ function driveSync(seg: Seg): void {
       } else if (a > seg.synced) {
         seg.synced = a;
       }
+      // space is good again: retry any frames a full disk refused
+      if (seg.lost.length > 0) flushPending(seg);
       if (seg.done) tryClose(seg);
     } catch {
       // fsync failed: nothing is certified, but nothing is lost either —
@@ -408,17 +446,15 @@ function tryClose(seg: Seg): void {
 function finalize(seg: Seg, why: 'end' | 'jump' | 'boundary' | 'config', nextPts?: bigint): void {
   if (seg.done) return;
   seg.done = true;
-  if (seg.pending.length > 0) {
-    const p = seg.pending[seg.pending.length - 1]!;
-    if (p.dur < 0) {
-      // The last sample takes the gap to the next frame if that frame follows
-      // within 5 s in the same timeline; the previous duration otherwise.
-      p.dur = why === 'boundary' && nextPts !== undefined && nextPts - p.pts > 0n && nextPts - p.pts <= GAP
-        ? Number(nextPts - p.pts)
-        : (seg.prevDur >= 0 ? seg.prevDur : DEF_DUR);
-    }
-    flushPending(seg);
+  const p = seg.lastRec;
+  if (p !== null && p.dur < 0) {
+    // The last sample takes the gap to the next frame if that frame follows
+    // within 5 s in the same timeline; the previous duration otherwise.
+    p.dur = why === 'boundary' && nextPts !== undefined && nextPts - p.pts > 0n && nextPts - p.pts <= GAP
+      ? Number(nextPts - p.pts)
+      : (seg.prevDur >= 0 ? seg.prevDur : DEF_DUR);
   }
+  flushPending(seg); // includes refused frames kept for a retry and the held tail
   seg.queue(async () => {
     if (seg.renamed || seg.dead) return;
     if (seg.appended === seg.synced) tryClose(seg);
@@ -591,12 +627,13 @@ function onFrame(cam: Cam, b: Buffer): boolean {
     segs.add(seg);
     cam.seg = seg;
   }
-  const prev = seg.pending[seg.pending.length - 1];
-  if (prev !== undefined) {
-    prev.dur = Number(pts - prev.pts);
-    flushPending(seg);
-  }
-  seg.pending.push({ pts, key, data: Buffer.from(b.subarray(9)), dur: -1 });
+  // the previous frame's duration is the gap to this one — the next frame
+  // that was *sent*, whether or not it itself could be written
+  if (seg.lastRec !== null && seg.lastRec.dur < 0) seg.lastRec.dur = Number(pts - seg.lastRec.pts);
+  flushPending(seg);
+  const s: SampleIn = { pts, key, data: Buffer.from(b.subarray(9)), dur: -1 };
+  seg.pending.push(s);
+  seg.lastRec = s;
   return true;
 }
 

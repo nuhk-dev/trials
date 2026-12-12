@@ -158,6 +158,11 @@ test('disk full (fsync model): resumes, keeps what was written, all names right'
     for (let g = 100; g < 250; g++) {
       assert.ok(seen.has(g * 3600), `frame ${g} pts ${g * 3600} sent after space returned not recorded`);
     }
+    // the segment refused while the disk was full must be complete once
+    // space returned: its window forms one exact 2 s file
+    const refused = Array.from({ length: 50 }, (_, j) => 180000 + j * 3600);
+    assert.equal(refused.filter((p) => seen.has(p)).length, 50, 'refused window incomplete');
+    assert.match(seen.get(refused[25]!)!, /-2000\.mp4$/, `refused window named ${seen.get(refused[25]!)}`);
     // and they form complete 2 s segments
     for (let w = 360000; w < 900000; w += 180000) {
       const win = Array.from({ length: 50 }, (_, j) => w + j * 3600);
@@ -234,6 +239,10 @@ test('disk full (write model via loader): nothing written while full, all after'
     for (let g = 50; g < 150; g++) {
       assert.ok(seen.has(g * 3600), `frame ${g} sent while there was space again not recorded`);
     }
+    // the refused frames were kept and went out in order once space returned
+    const win0 = Array.from({ length: 50 }, (_, j) => j * 3600);
+    assert.equal(win0.filter((p) => seen.has(p)).length, 50, 'refused frames not recovered');
+    assert.match(seen.get(win0[25]!)!, /-2000\.mp4$/, `recovered window named ${seen.get(win0[25]!)}`);
     const win = Array.from({ length: 50 }, (_, j) => (100 + j) * 3600);
     assert.equal(win.filter((p) => seen.has(p)).length, 50, 'late window incomplete');
     assert.match(seen.get(win[25]!)!, /-2000\.mp4$/);

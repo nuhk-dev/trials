@@ -217,12 +217,21 @@ maybe('disk full: space returns -> all later frames recorded, all segments named
     for (let g = 200; g < 250; g++) {
       assert.ok(seen.has(g * 3600), `frame ${g} pts ${g * 3600} (sent >2 s after space returned) not recorded`);
     }
-    // windows fully sent after the 2 s grace: frames 200..249 -> one -2000 segment
-    const win = Array.from({ length: 50 }, (_, j) => (200 + j) * 3600);
+    // the first window was written while there was space: complete file
+    const win0 = Array.from({ length: 50 }, (_, j) => j * 3600);
+    assert.equal(win0.filter((p) => seen.has(p)).length, 50, 'first window lost frames');
+    assert.match(seen.get(win0[25]!)!, /-2000\.mp4$/, `first window named ${seen.get(win0[25]!)}`);
+    // the window that was refused while the disk was full must still be
+    // recorded once space returned (kept for a retry), as a complete 2 s file
+    const win = Array.from({ length: 50 }, (_, j) => (50 + j) * 3600);
     const have = win.filter((p) => seen.has(p));
-    assert.equal(have.length, 50, `late window incomplete: ${have.length}/50; files: ${files.map((f) => f.name).join(',')}`);
+    assert.equal(have.length, 50, `refused window incomplete: ${have.length}/50; files: ${files.map((f) => f.name).join(',')}`);
     const inFile = seen.get(win[25]!)!;
-    assert.match(inFile, /-2000\.mp4$/, `late window segment named ${inFile}`);
+    assert.match(inFile, /-2000\.mp4$/, `refused window segment named ${inFile}`);
+    // windows fully sent after the 2 s grace: frames 200..249 -> one -2000 segment
+    const late = Array.from({ length: 50 }, (_, j) => (200 + j) * 3600);
+    assert.equal(late.filter((p) => seen.has(p)).length, 50, 'late window incomplete');
+    assert.match(seen.get(late[25]!)!, /-2000\.mp4$/);
   } finally {
     disk.free();
     proc.kill('SIGKILL');
