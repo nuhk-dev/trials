@@ -84,7 +84,9 @@ impl Rconn {
         uri: &str,
         extra: &[(&str, &str)],
     ) -> Result<RtspMessage, ()> {
-        let mut retried = false;
+        // One resend per challenge change: the first 401 answers "who are
+        // you", a stale/new nonce or an upgraded scheme answers the replay.
+        let mut retries = 0u8;
         loop {
             self.cseq += 1;
             let cs = self.cseq.to_string();
@@ -117,17 +119,25 @@ impl Rconn {
             if (200..300).contains(&st) {
                 return Ok(msg);
             }
-            if st == 401 && !retried {
-                retried = true;
+            if st == 401 && retries < 2 {
                 let usable = self.auth.as_ref().map(|a| a.usable()).unwrap_or(false);
                 if usable {
                     if let Some(h) = msg.header_all("www-authenticate") {
                         let chs = auth::parse_challenges(&h);
                         if let Some(ch) = auth::pick(&chs) {
-                            let fresh = self.challenge.is_none();
-                            if fresh || ch.stale {
+                            let changed = match &self.challenge {
+                                None => true,
+                                Some(cur) => {
+                                    ch.stale
+                                        || cur.scheme != ch.scheme
+                                        || cur.nonce != ch.nonce
+                                        || cur.qop_auth != ch.qop_auth
+                                }
+                            };
+                            if changed {
+                                retries += 1;
                                 self.challenge = Some(ch);
-                                continue; // resend once, with the new nonce
+                                continue; // resend, with the new nonce/scheme
                             }
                         }
                     }
@@ -523,7 +533,11 @@ pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
                                     } else if pending_ka.is_some() && pending_ka == m.cseq() {
                                         pending_ka = None;
                                         let st = m.status().unwrap_or(0);
-                                        if !(200..300).contains(&st) {
+                                        // 501 means GET_PARAMETER is not
+                                        // supported; the session is still
+                                        // kept alive by the request itself.
+                                        let ok = (200..300).contains(&st) || st == 501;
+                                        if !ok {
                                             let mut handled = false;
                                             if st == 401 && !ka_retried {
                                                 let usable = auth.as_ref().map(|a| a.usable()).unwrap_or(false);
@@ -531,7 +545,16 @@ pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
                                                     if let Some(h) = m.header_all("www-authenticate") {
                                                         let chs = auth::parse_challenges(&h);
                                                         if let Some(ch) = auth::pick(&chs) {
-                                                            if challenge.is_none() || ch.stale {
+                                                            let changed = match &challenge {
+                                                                None => true,
+                                                                Some(cur) => {
+                                                                    ch.stale
+                                                                        || cur.scheme != ch.scheme
+                                                                        || cur.nonce != ch.nonce
+                                                                        || cur.qop_auth != ch.qop_auth
+                                                                }
+                                                            };
+                                                            if changed {
                                                                 challenge = Some(ch);
                                                                 ka_retried = true;
                                                                 send_keepalive(&mut auth, &challenge, &mut cseq, &sid, &aggregate, &mut outbox, &mut pending_ka);
