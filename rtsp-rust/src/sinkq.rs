@@ -79,29 +79,51 @@ impl SinkQueue {
     }
 
     /// If more than 8 MB is waiting, drop frames until a keyframe that fits.
-    pub fn trim(&mut self) {
-        while self.total > LIMIT {
-            let mut suffix = 0usize;
-            let mut idx: Option<usize> = None;
-            for (i, o) in self.q.iter().enumerate().rev() {
-                suffix += o.remaining();
-                if o.kind == Kind::F && o.key && suffix <= LIMIT {
-                    idx = Some(i);
-                }
-            }
-            if let Some(i) = idx {
-                for _ in 0..i {
-                    let o = self.q.pop_front().unwrap();
-                    self.total -= o.remaining();
-                }
+    /// Returns whether it dropped the (not-yet-sent) `H` / `C` prefix, so the
+    /// caller can re-send it ahead of the kept frames. The front message may
+    /// be partially handed to the socket already; dropping it would desync
+    /// the recorder stream, so it is kept and trimming starts after it.
+    pub fn trim(&mut self) -> (bool, bool) {
+        let (mut dh, mut dc) = (false, false);
+        if self.total <= LIMIT {
+            return (dh, dc);
+        }
+        let keep_head = self.q.front().map_or(false, |o| o.off > 0);
+        let start = usize::from(keep_head);
+        if self.q.len() <= start {
+            return (dh, dc);
+        }
+        // Rightmost keyframe whose suffix fits.
+        let mut suffix = 0usize;
+        let mut cut: Option<usize> = None;
+        for (i, o) in self.q.iter().enumerate().rev() {
+            suffix += o.remaining();
+            if o.kind == Kind::F && o.key && i >= start && suffix <= LIMIT {
+                cut = Some(i);
                 break;
             }
-            if self.q.len() <= 1 {
-                break; // a single message that cannot fit: nothing else to drop
-            }
-            let o = self.q.pop_front().unwrap();
-            self.total -= o.remaining();
         }
+        let cut = cut.unwrap_or_else(|| {
+            // No fitting keyframe: drop the oldest whole messages until the
+            // remainder fits, keeping at least the newest message.
+            let mut rem = self.total;
+            let mut i = start;
+            while rem > LIMIT && i + 1 < self.q.len() {
+                rem -= self.q[i].remaining();
+                i += 1;
+            }
+            i
+        });
+        for _ in start..cut {
+            let o = self.q.remove(start).unwrap();
+            self.total -= o.remaining();
+            match o.kind {
+                Kind::H => dh = true,
+                Kind::C => dc = true,
+                Kind::F => {}
+            }
+        }
+        (dh, dc)
     }
 }
 
@@ -204,6 +226,24 @@ mod tests {
     }
 
     #[test]
+    fn trim_reports_dropped_prefix() {
+        let big = LIMIT / 2 + 1;
+        let mut q = SinkQueue::default();
+        q.push(Out::new(Kind::H, false, vec![b'H'; 40]));
+        q.push(Out::new(Kind::C, false, vec![b'C'; 40]));
+        q.push(f(false, big));
+        q.push(f(true, 100));
+        q.push(f(false, big));
+        assert!(q.total > LIMIT);
+        let (dh, dc) = q.trim();
+        assert!(dh && dc, "H and C before the keyframe were dropped");
+        assert_eq!(q.q.len(), 2);
+        assert_eq!(q.q[0].kind, Kind::F);
+        assert!(q.q[0].key);
+        assert!(q.total <= LIMIT);
+    }
+
+    #[test]
     fn trim_no_key_drops_front() {
         let big = LIMIT / 2 + 1;
         let mut q = SinkQueue::default();
@@ -221,5 +261,20 @@ mod tests {
         q.push(f(true, LIMIT + 10));
         q.trim();
         assert_eq!(q.q.len(), 1);
+    }
+
+    #[test]
+    fn trim_keeps_partially_sent_front() {
+        let mut q = SinkQueue::default();
+        let mut head = f(true, LIMIT / 2 + 80);
+        head.off = 100; // 100 bytes already handed to the socket
+        q.push(head);
+        q.push(f(false, LIMIT / 2 + 80));
+        assert!(q.total > LIMIT);
+        let (dh, dc) = q.trim();
+        assert!(!dh && !dc);
+        // the partially written head must survive untouched
+        assert_eq!(q.q.len(), 2);
+        assert_eq!(q.q[0].off, 100);
     }
 }

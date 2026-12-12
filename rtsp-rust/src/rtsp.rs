@@ -18,6 +18,26 @@ impl RtspMessage {
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.as_str())
     }
+    /// All values of a repeated header (e.g. two `WWW-Authenticate` lines, one
+    /// per scheme) joined so a challenge parser sees every offer.
+    pub fn header_all(&self, name: &str) -> Option<String> {
+        let mut it = self
+            .headers
+            .iter()
+            .filter(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str());
+        let first = it.next()?;
+        Some(it.fold(first.to_string(), |mut a, v| {
+            a.push_str(", ");
+            a.push_str(v);
+            a
+        }))
+    }
+    /// True if the first line looks like an RTSP request (method uri version).
+    pub fn is_request(&self) -> bool {
+        let parts: Vec<&str> = self.first.split_whitespace().collect();
+        parts.len() >= 3 && parts[2].starts_with("RTSP/")
+    }
     pub fn is_response(&self) -> bool {
         self.first.starts_with("RTSP/")
     }

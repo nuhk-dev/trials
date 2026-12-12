@@ -121,8 +121,8 @@ impl Rconn {
                 retried = true;
                 let usable = self.auth.as_ref().map(|a| a.usable()).unwrap_or(false);
                 if usable {
-                    if let Some(h) = msg.header("www-authenticate") {
-                        let chs = auth::parse_challenges(h);
+                    if let Some(h) = msg.header_all("www-authenticate") {
+                        let chs = auth::parse_challenges(&h);
                         if let Some(ch) = auth::pick(&chs) {
                             let fresh = self.challenge.is_none();
                             if fresh || ch.stale {
@@ -134,6 +134,24 @@ impl Rconn {
                 }
             }
             return Err(());
+        }
+    }
+}
+
+/// Best-effort write of everything queued for the recorder, bounded in time.
+async fn flush_sink(w: &mut Option<OwnedWriteHalf>, sq: &mut SinkQueue) {
+    if w.is_none() {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(900);
+    while !sq.q.is_empty() {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match tokio::time::timeout(deadline - now, drain_pending(w, sq)).await {
+            Ok(Ok(())) => {}
+            _ => break,
         }
     }
 }
@@ -352,7 +370,7 @@ pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
     let mut last_ka = Instant::now();
     let mut last_rtp = Instant::now();
     let mut end = false;
-    let mut size_change = false;
+    let size_change = false; // size changes switch the recorder connection, not the session
     let mut session_dims: Option<(u32, u32)> = None;
     let mut tmp = [0u8; 65536];
 
@@ -406,12 +424,24 @@ pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
                                                     let dims = acc.cfg.dims();
                                                     if sps_changed {
                                                         match (session_dims, dims) {
-                                                            (Some(d), Some(n)) if d != n => {
-                                                                size_change = true;
-                                                                end = true;
-                                                                break;
+                                                            (None, Some(d0)) => session_dims = Some(d0),
+                                                            (Some(od), Some(nd)) if od != nd => {
+                                                                // Frame size change: finish this recorder
+                                                                // connection and open a new one; its first
+                                                                // frame will be a keyframe with a new H/C.
+                                                                flush_sink(&mut sink_wr, &mut sq).await;
+                                                                drop(sink_wr.take());
+                                                                sq.clear();
+                                                                h_queued = false;
+                                                                c_queued_gen = None;
+                                                                h_bytes = None;
+                                                                need_key = true;
+                                                                sink_dirty = false;
+                                                                sink_retry_at = None;
+                                                                connecting =
+                                                                    Some(Box::pin(connect_addr(sink_addr.to_string())));
+                                                                session_dims = Some(nd);
                                                             }
-                                                            (None, Some(d)) => session_dims = Some(d),
                                                             _ => {}
                                                         }
                                                     }
@@ -431,6 +461,9 @@ pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
                                                     if need_key && !f2.key {
                                                         continue; // first frame on a recorder connection is a keyframe
                                                     }
+                                                    if sq.total > sinkq::LIMIT && !f2.key {
+                                                        continue; // over budget: wait for a keyframe that fits
+                                                    }
                                                     need_key = false;
                                                     passed_frame = true;
                                                     if let Some(hb) = h_bytes.clone() {
@@ -445,26 +478,29 @@ pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
                                                             c_queued_gen = Some(cfg_gen);
                                                         }
                                                     }
-                                                    if sq.total > sinkq::LIMIT && !f2.key {
-                                                        // over budget: drop until a keyframe that fits
-                                                    } else {
-                                                        sq.push(sinkq::f_msg(f2.key, pts, &f2.nals));
-                                                        sq.trim();
-                                                        if c_queued_gen.is_some() && !sq.has_c() {
-                                                            c_queued_gen = None;
-                                                        }
+                                                    sq.push(sinkq::f_msg(f2.key, pts, &f2.nals));
+                                                    let (dh, dc) = sq.trim();
+                                                    if dh {
+                                                        h_queued = false;
                                                     }
-                                                    // make sure the H/C prefix survived any trimming
-                                                    if !sq.has_h() {
-                                                        if let Some(hb) = h_bytes.clone() {
-                                                            sq.prepend(Out::new(Kind::H, false, hb));
-                                                            h_queued = true;
-                                                        }
+                                                    if dc {
+                                                        c_queued_gen = None;
                                                     }
-                                                    if c_queued_gen != Some(cfg_gen) {
-                                                        if let Some(pps) = acc.cfg.pps.as_ref() {
-                                                            sq.prepend(sinkq::c_msg(&acc.cfg.sps, pps));
-                                                            c_queued_gen = Some(cfg_gen);
+                                                    // If trimming dropped the not-yet-sent H/C prefix,
+                                                    // re-queue it ahead of the kept frames: prepend C
+                                                    // first so H ends up at the very front.
+                                                    if (dh || dc) && !sq.q.is_empty() {
+                                                        if c_queued_gen != Some(cfg_gen) {
+                                                            if let Some(pps) = acc.cfg.pps.as_ref() {
+                                                                sq.prepend(sinkq::c_msg(&acc.cfg.sps, pps));
+                                                                c_queued_gen = Some(cfg_gen);
+                                                            }
+                                                        }
+                                                        if !h_queued {
+                                                            if let Some(hb) = h_bytes.clone() {
+                                                                sq.prepend(Out::new(Kind::H, false, hb));
+                                                                h_queued = true;
+                                                            }
                                                         }
                                                     }
                                                     if sink_wr.is_some() && !sq.q.is_empty() {
@@ -477,6 +513,10 @@ pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
                                 }
                                 Event::Msg(m) => {
                                     if !m.is_response() {
+                                        if !m.is_request() {
+                                            end = true; // unreadable garbage: session over
+                                            break;
+                                        }
                                         // a request from the camera: answer it
                                         outbox.push_back((rtsp::reply(m.cseq(), 501, "Not Implemented"), 0));
                                         outbox_dirty = true;
@@ -488,8 +528,8 @@ pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
                                             if st == 401 && !ka_retried {
                                                 let usable = auth.as_ref().map(|a| a.usable()).unwrap_or(false);
                                                 if usable {
-                                                    if let Some(h) = m.header("www-authenticate") {
-                                                        let chs = auth::parse_challenges(h);
+                                                    if let Some(h) = m.header_all("www-authenticate") {
+                                                        let chs = auth::parse_challenges(&h);
                                                         if let Some(ch) = auth::pick(&chs) {
                                                             if challenge.is_none() || ch.stale {
                                                                 challenge = Some(ch);
@@ -589,19 +629,7 @@ pub async fn session(cam: &Camera, sink_addr: &str) -> Outcome {
     }
 
     // Session over: flush what is queued to the recorder, then close (within 1 s).
-    if sink_wr.is_some() {
-        let deadline = Instant::now() + Duration::from_millis(900);
-        while !sq.q.is_empty() {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            match tokio::time::timeout(deadline - now, drain_pending(&mut sink_wr, &mut sq)).await {
-                Ok(Ok(())) => {}
-                _ => break,
-            }
-        }
-    }
+    flush_sink(&mut sink_wr, &mut sq).await;
     drop(sink_wr);
 
     Outcome {
