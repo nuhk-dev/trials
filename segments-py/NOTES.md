@@ -1,17 +1,15 @@
 # How it stays correct
-
-- Segments are dot files until complete, then renamed after fsync of file
-  and directory; a named file is never edited and survives power cuts.
-- One writer lock per connection: timer flush, size flush and the close tail
-  each append one moof+mdat under it, so mfhd seq rises 1, 2, 3… and
-  fragments never interleave or share a number.
-- Sample flags (ISO/IEC 14496-12): non-sync bit 27 = 0 for keyframes, 1 for
-  others, so sync samples are exactly the keyframes.
-- Durations commit only when the successor arrives; a 0.4 s flush writes all
-  committed frames + fsync (inside the 1 s / 2 s crash budgets); the last
-  buffered frame may be lost, as the rules allow.
-- On restart recover() truncates torn tails, names the durable part, and
-  deletes dots with nothing durable; live close() does the same.
-- Disk full: a failed append is truncated back to the last good offset before
-  retry, so partial bytes never corrupt a fragment; the timer resumes within
-  0.4 s of space returning, without dropping the connection.
+- Segments are dot files until complete, then renamed after fsyncing file
+  and directory; named files are never edited, so a power cut cannot lose
+  or change one. Crash recovery truncates to the last intact moof/mdat
+  pair, names the durable part, deletes dots with nothing durable.
+- One lock per segment serializes every append (timer flush, size flush,
+  finalizer): mfhd seqs rise 1, 2, 3…, and a cut or close landing while a
+  flush is in flight can never duplicate a fragment or interleave bytes.
+- sample_is_non_sync_sample is bit 16 of the ISO/IEC 14496-12 sample flags
+  (mp4box.js (v >> 16) & 1, ffmpeg 0x01010000): only non-keyframes set it.
+- Durations commit when the next frame arrives; a 0.4 s flush writes the
+  committed frames and fsyncs, inside the 1 s / 2 s crash budgets.
+- Disk full: a failed append truncates to the last good offset, its frames
+  rejoin the queue, and recording retries within 0.4 s without dropping
+  the connection.

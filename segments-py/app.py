@@ -30,11 +30,12 @@ FLUSH_BYTES = 1 << 20           # flush early once this much is buffered
 FULL_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EFBIG, errno.EXFULL})
 CAMERA_RE = re.compile(r"\A[a-z0-9-]{1,40}\Z")
 DOT_RE = re.compile(r"\A\.rec-(\d+)-(\d+)-(\d+)-(\d+)\Z")
-# ISO/IEC 14496-12 sample flags: bit 27 = sample_is_non_sync_sample,
-# bits 26-24 = sample_depends_on. A keyframe must have bit 27 clear, a
-# non-keyframe set, or readers (and the file check) see it as a sync sample.
-KEY_FLAGS = 0x02000000          # non_sync=0 (sync), sample_depends_on=2
-NONKEY_FLAGS = 0x09000000       # non_sync=1, sample_depends_on=1
+# ISO/IEC 14496-12 SampleFlags: sample_is_non_sync_sample is BIT 16
+# (mp4box.js reads (value >> 16) & 1; ffmpeg writes keyframes as 0x02000000
+# and delta frames as 0x01010000). sample_depends_on sits at bits 25-24:
+# 2 = "does not depend" (keyframe), 1 = "depends" (non-keyframe).
+KEY_FLAGS = 0x02000000          # non_sync(bit16)=0 (sync), depends_on=2
+NONKEY_FLAGS = 0x01010000       # non_sync(bit16)=1, depends_on=1
 _PID = os.getpid()
 
 
@@ -435,6 +436,10 @@ class Segment:
     frag_seq: int = 0
     total_dur: int = 0
     buf_bytes: int = 0
+    # every append to this segment's file (timer flush, size flush, the
+    # finalizer of a detached segment) holds this lock: fragment sequence
+    # numbers never repeat and moof/mdat pairs never interleave.
+    wlock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     @property
     def start(self) -> int:
@@ -449,9 +454,9 @@ class Segment:
 class CamConn:
     """One camera connection's protocol + recording state machine.
 
-    Every byte written to a segment goes through `_wlock`, so a timer flush,
-    a size-triggered flush and the close-time tail write can never interleave
-    two fragments or reuse an mfhd sequence number."""
+    Every byte written to a segment goes through that segment's `wlock`, so
+    a timer flush, a size-triggered flush and a finalizer (cut or close) can
+    never interleave two fragments or reuse an mfhd sequence number."""
 
     def __init__(self, srv: "Server", camera: str, epoch: int, width: int,
                  height: int, writer: asyncio.StreamWriter) -> None:
@@ -468,7 +473,6 @@ class CamConn:
         self._closed = False
         self._timer: asyncio.Task[None] | None = None
         self._flush_task: asyncio.Task[None] | None = None
-        self._wlock = asyncio.Lock()
         self._fsync_running = False
         self._fsync_dirty = False
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -482,12 +486,14 @@ class CamConn:
         self._tasks.add(t)
         t.add_done_callback(self._tasks.discard)
 
-    def _spawn_finalizer(self, coro: Coroutine[Any, Any, Any]) -> None:
+    def _spawn_finalizer(self, coro: Coroutine[Any, Any, Any]
+                         ) -> asyncio.Task[None]:
         # not cancelled by close(): a segment must reach its name even when
         # the connection died while the disk was full
         t = asyncio.create_task(coro)
         self._finalizers.add(t)
         t.add_done_callback(self._finalizers.discard)
+        return t
 
     # -- config --------------------------------------------------------------
 
@@ -588,6 +594,8 @@ class CamConn:
         if seg is None:
             return
         if seg.pending:
+            # a cut by a frame (keyframe / 60 s) makes it the last frame's
+            # duration; a timeline break or close uses the previous gap
             seg.pending[-1].dur = gap if gap is not None else seg.fallback
         self.seg = None
         self._spawn_finalizer(self._finalize(seg))
@@ -596,15 +604,20 @@ class CamConn:
         seg = self.seg
         if seg is None or len(seg.pending) < 2:
             return
-        async with self._wlock:
-            seg = self.seg  # re-check: close() may have taken it in between
-            if seg is None or len(seg.pending) < 2:
+        async with seg.wlock:
+            # re-check: a cut or close may have taken this segment over while
+            # we waited for the lock (its finalizer owns the rest)
+            if self.seg is not seg or len(seg.pending) < 2:
                 return
             batch = seg.pending[:-1]
             seg.pending = seg.pending[-1:]
             seg.buf_bytes = 0
-            if await self._write_locked(seg, batch) and seg is self.seg:
-                self._kick_fsync()
+            if await self._write_locked(seg, batch):
+                if self.seg is seg:
+                    self._kick_fsync()
+            else:
+                # disk full: keep the frames for the next retry
+                seg.pending = batch + seg.pending
 
     async def _timer_loop(self) -> None:
         try:
@@ -626,8 +639,7 @@ class CamConn:
             return
 
     async def _write_locked(self, seg: Segment, batch: list[Frame]) -> bool:
-        """Append one moof+mdat; the caller must hold `_wlock` (or own the
-        segment outright, as the finalizer of a detached segment does)."""
+        """Append one moof+mdat; the caller must hold `seg.wlock`."""
         samples: list[tuple[int, int, int]] = [
             (f.dur if f.dur is not None else FALLBACK_DUR, len(f.data),
              KEY_FLAGS if f.key else NONKEY_FLAGS) for f in batch]
@@ -665,63 +677,54 @@ class CamConn:
 
     async def _finalize(self, seg: Segment) -> None:
         """Flush the committed tail, fsync, rename; retry while the disk is
-        full. Only ever touches a segment no live path can write to."""
-        if seg.pending:
+        full. Holds the segment lock so it serializes with any flush still in
+        flight, then owns the segment outright."""
+        async with seg.wlock:
+            if seg.pending:
+                tries = 0
+                while seg.pending:
+                    if await self._write_locked(seg, seg.pending):
+                        seg.pending = []
+                        break
+                    tries += 1
+                    if tries % 40 == 0:
+                        _log(f"waiting for disk space to flush {seg.w.path}")
+                    await asyncio.sleep(0.25)
+            if seg.frag_seq == 0:
+                seg.w.discard()      # nothing durable in it: no valid segment
+                return
+            name = seg.final_name
             tries = 0
-            while seg.pending:
-                if await self._write_locked(seg, seg.pending):
-                    seg.pending = []
-                    break
+            while seg.w.opened:
+                target = os.path.join(seg.w.camdir, name)
+                if os.path.exists(target):
+                    _log(f"refusing to overwrite existing {target}")
+                    seg.w.discard()
+                    return
+                if await asyncio.to_thread(seg.w.finalize, name):
+                    return
                 tries += 1
                 if tries % 40 == 0:
-                    _log(f"waiting for disk space to flush {seg.w.path}")
+                    _log(f"waiting to rename {seg.w.path} -> {name}")
                 await asyncio.sleep(0.25)
-        if seg.frag_seq == 0:
-            seg.w.discard()      # nothing durable in it: no valid segment
-            return
-        name = seg.final_name
-        tries = 0
-        while seg.w.opened:
-            target = os.path.join(seg.w.camdir, name)
-            if os.path.exists(target):
-                _log(f"refusing to overwrite existing {target}")
-                seg.w.discard()
-                return
-            if await asyncio.to_thread(seg.w.finalize, name):
-                return
-            tries += 1
-            if tries % 40 == 0:
-                _log(f"waiting to rename {seg.w.path} -> {name}")
-            await asyncio.sleep(0.25)
 
     async def close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        if self._flush_task is not None:
-            # let an in-flight flush finish: its worker thread completes the
-            # append regardless of cancellation, so cancelling here would let
-            # this method reuse the fragment's sequence number
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._flush_task
         seg = self.seg
         self.seg = None
         _ev(f"close:seg={'y' if seg else 'n'}")
         if seg is not None:
-            async with self._wlock:  # waits out any timer flush on this seg
-                wrote = not seg.pending
-                if seg.pending:
-                    seg.pending[-1].dur = seg.fallback
-                    wrote = await self._write_locked(seg, seg.pending)
-                    if wrote:
-                        seg.pending = []
-                if not wrote:
-                    self._spawn_finalizer(self._finalize(seg))
-                elif seg.frag_seq == 0:
-                    seg.w.discard()      # nothing durable in it at all
-                elif not await asyncio.to_thread(seg.w.finalize,
-                                                 seg.final_name):
-                    self._spawn_finalizer(self._finalize(seg))
+            # last frame: no successor in this timeline -> previous gap
+            if seg.pending:
+                seg.pending[-1].dur = seg.fallback
+            task = self._spawn_finalizer(self._finalize(seg))
+            # the segment must have its name within 1 s of the connection
+            # ending; give the finalizer most of that, then let it finish in
+            # the background (disk full)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(task), 0.9)
         if self._timer is not None:
             self._timer.cancel()
         for t in list(self._tasks):

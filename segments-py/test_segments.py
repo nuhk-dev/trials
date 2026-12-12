@@ -244,9 +244,10 @@ def test_structure_and_single_segment(tmp_path: Path) -> None:
         assert durs == [STEP] * 10  # last frame: connection end -> fallback
         flags = [f for _, _, f in frags[0]["samples"]]
         assert flags[0] == 0x02000000                      # keyframe: sync
-        # non-keyframes MUST set sample_is_non_sync_sample (bit 27), or every
-        # reader calls them sync samples
-        assert all(f == 0x09000000 for f in flags[1:])     # others non-sync
+        # non-keyframes MUST set sample_is_non_sync_sample (bit 16 per
+        # ISO/IEC 14496-12: mp4box.js (value >> 16) & 1, ffmpeg 0x01010000),
+        # or every reader calls them sync samples
+        assert all(f == 0x01010000 for f in flags[1:])     # others non-sync
 
         # moov internals
         moov_pos = next(p for t, p, _ in boxes(data) if t == "moov")
@@ -299,9 +300,10 @@ def test_sync_flags_match_key_flags(tmp_path: Path) -> None:
             for fr in frag_summary(data):
                 for dur, size, flags in fr["samples"]:
                     pts = base_pts + idx * STEP       # uniform 25 fps input
-                    assert (flags >> 27) & 1 == (0 if pts in keys else 1), (
+                    # sample_is_non_sync_sample is bit 16 of the sample flags
+                    assert (flags >> 16) & 1 == (0 if pts in keys else 1), (
                         f"{name} sample {idx} sync flag")
-                    assert (flags >> 24) & 7 in (1, 2)
+                    assert (flags >> 24) & 3 in (1, 2)
                     idx += 1
     asyncio.run(with_server(tmp_path, run))
 
@@ -620,6 +622,102 @@ def test_recovery_keeps_earlier_fragments(tmp_path: Path) -> None:
     assert got == data          # torn fragment truncated away
     boundary, total = app.scan_mp4(got)
     assert total == 3 * STEP and boundary == len(got)
+
+
+async def _wait_listen(port: int, timeout: float = 10.0) -> None:
+    t0 = time.monotonic()
+    while True:
+        try:
+            _r, w = await asyncio.wait_for(
+                asyncio.open_connection("127.0.0.1", port), 0.5)
+            w.close()
+            return
+        except OSError:
+            if time.monotonic() - t0 > timeout:
+                raise AssertionError("server did not start listening")
+            await asyncio.sleep(0.05)
+
+
+def recorded_frames(video_dir: str, cam: str = "cam1") -> set[int]:
+    """PTS of every sample in every named segment; asserts the full file
+    structure, rising mfhd sequences, tfdt placement and name durations."""
+    out: set[int] = set()
+    for name in segment_files(video_dir, cam):
+        data = read_segment(video_dir, cam, name)
+        frags = frag_summary(data)
+        assert [f["seq"] for f in frags] == list(range(1, len(frags) + 1))
+        base = (int(name.split("-")[0]) - EPOCH) * 90
+        cur = base
+        for fr in frags:
+            assert fr["base"] == cur - base, (name, fr["base"], cur)
+            for dur, size, flags in fr["samples"]:
+                assert dur > 0, f"{name} zero/negative duration"
+                assert (flags >> 16) & 1 in (0, 1)
+                out.add(cur)
+                cur += dur
+        named_ms = int(name.split("-")[1][:-len(".mp4")])
+        assert abs((cur - base) // 90 - named_ms) <= 1, (name, cur - base)
+    return out
+
+
+def test_kill_realtime_then_restart_recovers(tmp_path: Path) -> None:
+    """25 fps in real time (keyframe per second) with segment cuts landing
+    while flushes are in flight, then SIGKILL of the process group: a
+    restarted app must expose every frame sent more than 1 s before the kill
+    inside valid segments within 10 s, with no dot files left."""
+    vd = str(tmp_path)
+    port = free_port()
+    env = dict(os.environ, PORT=str(port), VIDEO_DIR=vd)
+    procs: list[subprocess.Popen[bytes]] = []
+
+    async def run() -> None:
+        p = subprocess.Popen([sys.executable, str(HERE / "app.py")], env=env,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        procs.append(p)
+        await _wait_listen(port)
+        c = await open_conn(port)
+        await c.hello()
+        await c.config()
+        big = [b"\xAA" * 2000]
+        t0 = time.monotonic()
+        sent: list[int] = []
+        i = 0
+        while time.monotonic() - t0 < 4.3:
+            pts = i * STEP
+            await c.send(b"F", frame_body(pts, i % 25 == 0, big))
+            sent.append(pts)
+            i += 1
+            d = t0 + i * 0.04 - time.monotonic()
+            if d > 0:
+                await asyncio.sleep(d)
+        kill_elapsed = time.monotonic() - t0
+        os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+        await asyncio.to_thread(p.wait, 5)
+        need = {pts for pts in sent if pts <= int((kill_elapsed - 1.0) * 90_000)}
+        p2 = subprocess.Popen([sys.executable, str(HERE / "app.py")], env=env,
+                              stderr=subprocess.DEVNULL, start_new_session=True)
+        procs.append(p2)
+        await _wait_listen(port)
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 10:
+            if not dot_files(vd) and segment_files(vd):
+                break
+            await asyncio.sleep(0.1)
+        assert dot_files(vd) == [], dot_files(vd)
+        assert segment_files(vd), "no segments after restart"
+        got = recorded_frames(vd)
+        missing = [pts for pts in sorted(need) if pts not in got]
+        assert not missing, f"frames lost: {len(missing)} of {len(need)}"
+        assert got <= set(sent), "recorded a frame that was never sent"
+
+    try:
+        asyncio.run(asyncio.wait_for(run(), 90))
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                with contextlib.suppress(Exception):
+                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                    p.wait(timeout=5)
 
 
 def test_kill_then_recover(tmp_path: Path) -> None:
