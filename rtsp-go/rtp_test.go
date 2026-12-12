@@ -6,14 +6,14 @@ import (
 )
 
 func TestParseRTPFull(t *testing.T) {
-	// V=2, P, X, CC=2, marker, pt=96
+	// V=2, P, X, CC=2, marker, pt=96  (0xB2 = 10 1 1 0010)
 	b := []byte{
-		0xF0, 0xE0, 0x12, 0x34,
+		0xB2, 0xE0, 0x12, 0x34,
 		0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04,
 		// CSRC x2
 		0xAA, 0xAA, 0xAA, 0xAA, 0xBB, 0xBB, 0xBB, 0xBB,
-		// extension: profile 0xBEDE, len 1 word
-		0xBE, 0xDE, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+		// extension: profile 0xBEDE, len 2 words
+		0xBE, 0xDE, 0x00, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
 		// payload
 		'h', 'e', 'l', 'l', 'o',
 		// padding: 3 bytes total
@@ -55,9 +55,9 @@ func TestRTCPCompoundSR(t *testing.T) {
 	if pl.srExt != 12345 {
 		t.Fatalf("srExt %d", pl.srExt)
 	}
-	// epoch: (2208989800-2208988800)*1000 + 500 = 1500
-	if pl.epoch != 1500 {
-		t.Fatalf("epoch %d want 1500", pl.epoch)
+	// epoch: (2208989800-2208988800)*1000 + 500 = 1_000_500
+	if pl.epoch != 1000500 {
+		t.Fatalf("epoch %d want 1000500", pl.epoch)
 	}
 	// second SR ignored (first wins)
 	pl.onRTCP(rtcpSR(2208989899, 0, 99999, 0x99))
@@ -86,8 +86,8 @@ func TestUnwrap(t *testing.T) {
 	if got := pl.unwrap(50); got != uint64(1<<32)+50 {
 		t.Fatalf("wrap: %d", got)
 	}
-	// backward wrap
-	if got := pl.unwrap(0xFFFFFFF0); got != uint64(1<<32)+0xFFFFFFF0 {
+	// backward wrap: a small step back (a late packet) unwraps downward
+	if got := pl.unwrap(0xFFFFFFF0); got != uint64(1<<32)-16 {
 		t.Fatalf("back wrap: %d", got)
 	}
 }

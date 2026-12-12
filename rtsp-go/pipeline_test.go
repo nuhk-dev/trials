@@ -391,8 +391,9 @@ func TestPipelineTimestampWrap(t *testing.T) {
 		t.Fatalf("wrap lost frames: %d", len(fs))
 	}
 	_, pts, _ := decodeF(t, fs[3].body)
-	if pts != 1001 {
-		t.Fatalf("pts after wrap %d want 1001", pts)
+	// ts 1000 is 1001 ticks past 2^32 from ts near=2^32-1001
+	if pts != 2001 {
+		t.Fatalf("pts after wrap %d want 2001", pts)
 	}
 }
 

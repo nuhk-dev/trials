@@ -99,7 +99,9 @@ func (pl *pipeline) onRTP(b []byte) error {
 	if d == 0 {
 		return nil // duplicate
 	}
-	if d > 1 {
+	// A forward jump is a gap; a jump whose unsigned distance is >= 2^15 is a
+	// late/reordered packet (going backwards), not a gap of 32k packets.
+	if d > 1 && d < 1<<15 {
 		gap = true // d-1 packets missing
 	}
 	pl.lastSeq = p.seq

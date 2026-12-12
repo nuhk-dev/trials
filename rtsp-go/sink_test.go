@@ -27,11 +27,15 @@ func TestBuildMsg(t *testing.T) {
 	}
 }
 
-// With a dead sink address the writer never consumes, so the queue bounds the
-// backlog: frames are dropped until a keyframe that fits.
+// newSinkNoWriter builds a sink whose writer goroutine is not running, so the
+// queue policy can be observed deterministically.
+func newSinkNoWriter() *sink {
+	return &sink{addr: "127.0.0.1:1", cam: "cam", wake: make(chan struct{}, 1), done: make(chan struct{})}
+}
+
+// The queue bounds the backlog: frames are dropped until a keyframe that fits.
 func TestSinkDropPolicy(t *testing.T) {
-	s := newSink(closedPort(t), "cam")
-	defer s.shutdown()
+	s := newSinkNoWriter()
 	big := make([]byte, 1<<20) // 1 MiB
 	// fill until the first non-key frame is refused
 	prev := -1
@@ -73,8 +77,7 @@ func (s *sink) qbytesForTest() int {
 
 // H and C bypass the drop policy.
 func TestSinkBypassH(t *testing.T) {
-	s := newSink(closedPort(t), "cam")
-	defer s.shutdown()
+	s := newSinkNoWriter()
 	for i := 0; i < 20; i++ {
 		s.enqueue('F', make([]byte, 1<<20), false, false)
 	}
@@ -209,11 +212,19 @@ func TestSinkRedialAfterWriteFailure(t *testing.T) {
 	if s.generation() == 0 {
 		t.Fatal("generation did not bump after recorder closed the connection")
 	}
-	select {
-	case c2 := <-second:
-		c2.Close()
-	case <-time.After(3 * time.Second):
+	// keep pumping until the writer re-dials and the recorder accepts again
+	deadline = time.Now().Add(5 * time.Second)
+	var c2 net.Conn
+	for c2 == nil && time.Now().Before(deadline) {
+		s.enqueue('F', []byte{2}, true, false)
+		select {
+		case c2 = <-second:
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	if c2 == nil {
 		t.Fatal("no re-dial after write failure")
 	}
+	c2.Close()
 	s.shutdown()
 }

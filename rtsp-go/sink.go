@@ -60,6 +60,17 @@ func (s *sink) enqueue(typ byte, body []byte, key, bypass bool) {
 	if s.quit {
 		return
 	}
+	if bypass {
+		// H and C are small control messages: always queue them so the
+		// connection stays well-formed once it recovers.
+		s.q = append(s.q, m)
+		s.qbytes += len(m)
+		select {
+		case s.wake <- struct{}{}:
+		default:
+		}
+		return
+	}
 	if s.dropUntilKey {
 		if key && s.qbytes+len(m) <= maxQueuedBytes {
 			s.dropUntilKey = false
