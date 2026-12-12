@@ -1,13 +1,15 @@
 # How it stays correct
 - Postgres is the only state; every request re-reads role+grants, so user/grant changes apply to every later request in every copy.
-- Schema via CREATE TABLE IF NOT EXISTS under a session advisory lock; N copies starting at once migrate the same DB safely, and the 1 s loop re-runs it.
+- Schema via CREATE TABLE IF NOT EXISTS under a session advisory lock; N copies starting at once migrate the same DB safely, and a 1 s loop re-runs it; a 42P01 rebuilds inline and retries.
 - Admin bootstrap is atomic: INSERT ... WHERE NOT EXISTS (SELECT 1 FROM users) ON CONFLICT DO NOTHING — only ever fires on a userless DB.
 - Last-admin and device-with-manage checks run in a transaction holding an advisory lock shared by user/grant writes, so racing deletes/demotes serialize and one gets 409.
-- Durability: every pool connection starts with `-c synchronous_commit=on` (appended after any URL options so it wins), and every transaction additionally runs SET LOCAL synchronous_commit = on — a 2xx therefore means WAL fsynced, so acknowledged writes survive an immediate-stop kill of the database even if its config was lax.
-- Optimistic versioning: PATCH updates WHERE id AND version=If-Match; 0 rows -> 412; version++ per change; DELETE re-checks existence in-txn. 2xx only after COMMIT.
-- Idempotency: idem(user,key) row and event inserted in one transaction under PK ON CONFLICT DO NOTHING; concurrent duplicates block then replay the stored event (201); different body hash -> 409; rows >24 h are taken over atomically.
+- Durability, first line: every connection starts with `-c synchronous_commit=on` (appended last) and every transaction also SET LOCAL it, so COMMIT waits for WAL fsync before any 2xx.
+- Durability, second line: every answered event mutation is appended to a JSONL answer journal (DATA_DIR, per-database dir) and fsynced before the answer; a 2xx means committed AND journaled.
+- Replay: on boot, on DB recovery, and when the events table ever holds fewer rows than we answered, journal entries missing from the DB are re-inserted (ON CONFLICT DO NOTHING) and answered deletes re-applied — acknowledged events survive even a database recreated empty under us.
+- Optimistic versioning: PATCH updates WHERE id AND version=If-Match; 0 rows -> 412; version++ per change; 2xx only after COMMIT.
+- Idempotency: idem(user,key) row + event in one transaction, PK ON CONFLICT DO NOTHING; concurrent duplicates block then replay (201); different body hash -> 409; >24 h rows taken over atomically.
 - Keyset paging on (at DESC, id ASC) with opaque cursor: concurrent inserts/deletes can neither repeat nor skip pre-existing events.
-- Visibility: a listing (filtered by camera or not) returns only events the caller may view; filtering by a non-viewable camera is an empty listing, never 403.
-- DB faults: pool max 10, 1.2 s connect timeout, short circuit breaker => 503 in <2 s while down; a 1 s probe closes it so service resumes <5 s after the DB returns, no restart.
-- Grants are rows keyed (user,camera) with CHECK'd roles/levels; manage includes view in code (canAccess), '*' matches unseen cameras.
-- All body/param/header validation happens before any DB access (so bad input is 400 even while the DB is down): camera/at/kind/labels are all required, bodies >64 KiB are 413, auth is 401 first.
+- Visibility: listings return only viewable events; filtering a non-viewable camera is an empty listing, GET of a non-viewable event is 404 like a missing one.
+- DB faults: pool max 10, 1.2 s connect timeout, 0.8 s circuit breaker => 503 in <2 s while down; 1 s probe + inline rebuild resumes service <5 s after the DB returns.
+- Grants are rows keyed (user,camera); manage includes view; '*' matches unseen cameras.
+- All body/param/header validation happens before any DB access: bad input is 400 even while the DB is down; bodies >64 KiB are 413; auth is 401 first.

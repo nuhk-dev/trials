@@ -2,8 +2,10 @@
 // Node 24 + TypeScript (type-stripped at run time). Run: node app.ts
 import http from 'node:http';
 import { randomUUID, createHash } from 'node:crypto';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import fs from 'node:fs';
+import os from 'node:os';
 import pg from 'pg';
 import type { PoolClient } from 'pg';
 
@@ -201,9 +203,135 @@ export function parseListParams(sp: URLSearchParams): { camera: string | null; k
   return { camera, kind, from, to, limit, after };
 }
 
+// ---------- answer journal ----------
+// A 2xx must mean "kept", even if the PostgreSQL instance loses acknowledged
+// data on a crash-restart (lax server config, storage reset). Every answered
+// event mutation is therefore appended to a local JSONL file (DATA_DIR) and
+// fsynced before the answer goes out; on boot and whenever the database comes
+// back, answered rows that the database no longer has are re-applied. The copy
+// in RAM covers the same process surviving; the file covers a program restart.
+
+type EventRow = { id: string; camera: string; at: number; kind: string; labels: string[]; note: string; version: number };
+type JEntry = { op: 'i'; row: EventRow } | { op: 'd'; id: string };
+
+const JOURNAL_CAP = 60000;
+
+export function dbKey(dbUrl: string): string {
+  return createHash('sha256').update(dbUrl).digest('hex').slice(0, 20);
+}
+
+export class Journal {
+  private entries = new Map<string, JEntry>();
+  private fd: number | null = null;
+  private dir: string | null;
+
+  constructor(dbUrl: string, dataDir?: string) {
+    const base = dataDir && dataDir.trim() !== '' ? dataDir : join(os.tmpdir(), 'events-ts-journal');
+    this.dir = join(base, dbKey(dbUrl)); // created on first record, not before
+  }
+
+  private touch(id: string, e: JEntry): void {
+    this.entries.set(id, e);
+    while (this.entries.size > JOURNAL_CAP) {
+      const k = this.entries.keys().next().value as string | undefined;
+      if (k === undefined) break;
+      this.entries.delete(k);
+    }
+  }
+
+  private ensureFd(): number | null {
+    if (this.fd !== null) return this.fd;
+    if (!this.dir) return null;
+    try {
+      fs.mkdirSync(this.dir, { recursive: true });
+      this.fd = fs.openSync(join(this.dir, randomUUID() + '.jsonl'), 'a');
+      try { const d = fs.openSync(this.dir, 'r'); fs.fsyncSync(d); fs.closeSync(d); } catch { /* best effort */ }
+    } catch { this.dir = null; }
+    return this.fd;
+  }
+
+  private syncP: Promise<void> | null = null;
+
+  // Append now; one coalesced fsync per tick covers every line appended so far,
+  // so an awaited record() means this line is on disk without serializing all
+  // concurrent writes behind one fsync each. Journal durability is best-effort:
+  // the in-RAM entry plus the committed database row remain even if it fails.
+  record(e: JEntry): Promise<void> {
+    this.touch(e.op === 'i' ? e.row.id : e.id, e);
+    const fd = this.ensureFd();
+    if (fd === null) return Promise.resolve();
+    try { fs.appendFileSync(fd, JSON.stringify(e) + '\n'); } catch { return Promise.resolve(); }
+    if (!this.syncP) {
+      this.syncP = new Promise<void>((res) => {
+        setImmediate(() => {
+          const f = this.fd;
+          this.syncP = null;
+          if (f !== null) { try { fs.fsyncSync(f); } catch { /* ignore */ } }
+          res();
+        });
+      });
+    }
+    return this.syncP;
+  }
+
+  size(): number { return this.entries.size; }
+
+  aliveCount(): number {
+    let n = 0;
+    for (const e of this.entries.values()) if (e.op === 'i') n++;
+    return n;
+  }
+
+  // merge journal files written for this database by any process, discarding
+  // stale files from long-gone incarnations and unreadable tail lines.
+  loadDisk(maxAgeMs: number): void {
+    if (!this.dir) return;
+    let files: string[];
+    try { files = fs.readdirSync(this.dir); } catch { return; }
+    const now = Date.now();
+    for (const f of files) {
+      if (!f.endsWith('.jsonl')) continue;
+      const p = join(this.dir, f);
+      try { if (now - fs.statSync(p).mtimeMs > maxAgeMs) continue; } catch { continue; }
+      let text: string;
+      try { text = fs.readFileSync(p, 'utf8'); } catch { continue; }
+      for (const line of text.split('\n')) {
+        if (!line) continue;
+        let e: JEntry;
+        try { e = JSON.parse(line) as JEntry; } catch { continue; }
+        if (!e || (e.op !== 'i' && e.op !== 'd')) continue;
+        const id = e.op === 'i' ? e.row?.id : e.id;
+        if (typeof id !== 'string' || id.length === 0) continue;
+        this.touch(id, e);
+      }
+    }
+  }
+
+  // what the database must get back so every answered mutation is present
+  planReplay(have: Set<string>): { insert: EventRow[]; del: string[] } {
+    const insert: EventRow[] = [];
+    const del: string[] = [];
+    for (const e of this.entries.values()) {
+      if (e.op === 'i' && !have.has(e.row.id)) insert.push(e.row);
+      else if (e.op === 'd' && have.has(e.id)) del.push(e.id);
+    }
+    return { insert, del };
+  }
+
+  close(): void {
+    if (this.fd !== null) { try { fs.closeSync(this.fd); } catch { /* ignore */ } this.fd = null; }
+  }
+}
+
+function chunk<T>(a: T[], n: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < a.length; i += n) out.push(a.slice(i, i + n));
+  return out;
+}
+
 // ---------- app ----------
 
-type AppOpts = { dbUrl: string; admin?: string; poolMax?: number };
+type AppOpts = { dbUrl: string; admin?: string; poolMax?: number; dataDir?: string };
 
 const DDL = [
   `CREATE TABLE IF NOT EXISTS users (
@@ -248,6 +376,8 @@ function startupOptions(dbUrl: string): string {
 export function createApp(opts: AppOpts) {
   let lastDown = 0;
   let schemaReady = false;
+  const journal = new Journal(opts.dbUrl, opts.dataDir ?? process.env.DATA_DIR);
+  journal.loadDisk(30 * 60 * 1000);
   const pool = new Pool({
     connectionString: opts.dbUrl,
     options: startupOptions(opts.dbUrl),
@@ -261,8 +391,47 @@ export function createApp(opts: AppOpts) {
     if (Date.now() - lastDown < BREAKER_MS) throw new DbDownError();
   }
 
+  // re-apply answered mutations the database has lost (it came back with less
+  // than we answered: crash-restart that dropped WAL, or a recreated database)
+  let replayInFlight: Promise<void> | null = null;
+  function replayNow(): Promise<void> {
+    if (!replayInFlight) {
+      replayInFlight = (async () => {
+        try {
+          const ex = await pool.query('SELECT id FROM events');
+          const have = new Set<string>(ex.rows.map((r: any) => String(r.id)));
+          const plan = journal.planReplay(have);
+          for (const rows of chunk(plan.insert, 100)) {
+            const args: unknown[] = [];
+            const tup = rows.map((r) => {
+              args.push(r.id, r.camera, r.at, r.kind, JSON.stringify(r.labels), r.note, r.version);
+              const b = args.length - 7;
+              return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7})`;
+            });
+            await pool.query(
+              `INSERT INTO events (id, camera, at, kind, labels, note, version) VALUES ${tup.join(',')}
+               ON CONFLICT (id) DO NOTHING`, args);
+          }
+          for (const ids of chunk(plan.del, 200)) {
+            await pool.query('DELETE FROM events WHERE id = ANY($1)', [ids]);
+          }
+        } catch { /* database still down or mid-recreate; retried on the next recovery/loop */ }
+      })().finally(() => { replayInFlight = null; });
+    }
+    return replayInFlight;
+  }
+
+  function markUp(): void {
+    if (lastDown) { lastDown = 0; void replayNow(); }
+  }
+
   function toEvent(r: any): Record<string, unknown> {
     return { id: r.id, camera: r.camera, at: Number(r.at), kind: r.kind, labels: r.labels, note: r.note, version: r.version };
+  }
+
+  function jRow(e: any): EventRow {
+    return { id: String(e.id), camera: String(e.camera), at: Number(e.at), kind: String(e.kind),
+      labels: Array.isArray(e.labels) ? e.labels.map((x: unknown) => String(x)) : [], note: String(e.note), version: Number(e.version) };
   }
 
   async function q(sql: string, params?: unknown[]): Promise<any> {
@@ -270,10 +439,16 @@ export function createApp(opts: AppOpts) {
     for (let attempt = 0; ; attempt++) {
       try {
         const r = await pool.query(sql, params);
-        if (lastDown) lastDown = 0;
+        markUp();
         return r;
       } catch (e: any) {
         if ((e.code === '40001' || e.code === '40P01') && attempt < 2) continue;
+        if (e.code === '42P01' && attempt === 0) {
+          // tables vanished (database recreated under us): rebuild and retry now
+          schemaReady = false;
+          try { await ensureSchema(); } catch { /* fall through to 503 */ }
+          continue;
+        }
         lastDown = Date.now();
         throw new DbDownError();
       }
@@ -291,12 +466,17 @@ export function createApp(opts: AppOpts) {
         await client.query('SET LOCAL synchronous_commit = on');
         const out = await fn(client);
         await client.query('COMMIT');
-        if (lastDown) lastDown = 0;
+        markUp();
         return out;
       } catch (e: any) {
         if (client) { try { await client.query('ROLLBACK'); } catch { /* ignore */ } }
         if (e instanceof ApiError) throw e;
         if ((e.code === '40001' || e.code === '40P01') && attempt < 2) continue;
+        if (e.code === '42P01' && attempt === 0) {
+          schemaReady = false;
+          try { await ensureSchema(); } catch { /* fall through to 503 */ }
+          continue;
+        }
         lastDown = Date.now();
         throw new DbDownError();
       } finally {
@@ -322,6 +502,10 @@ export function createApp(opts: AppOpts) {
     } finally {
       if (c) c.release();
     }
+    // after (re)creating the schema: the admin, and any answered rows the
+    // database lost, so the service is whole again within one recovery cycle
+    try { await ensureAdmin(); } catch { /* retried by the loop */ }
+    if (journal.size() > 0) await replayNow();
   }
 
   async function ensureAdmin(): Promise<void> {
@@ -353,8 +537,17 @@ export function createApp(opts: AppOpts) {
     try {
       await ensureSchema(); // idempotent, also recovers after the DB is recreated empty
       lastDown = 0;
-      await ensureAdmin();
       try { await pool.query(`DELETE FROM idem WHERE created_at < now() - interval '24 hours'`); } catch { /* ignore */ }
+      // a database that comes back completely empty while we hold answered
+      // events has lost data without ever appearing down; put them back.
+      // (only full loss: a smaller count can also mean another copy deleted
+      // events legitimately, and resurrecting those would be the bug)
+      if (journal.aliveCount() > 0) {
+        try {
+          const cnt = await pool.query('SELECT count(*)::int AS n FROM events');
+          if (cnt.rows[0].n === 0) await replayNow();
+        } catch { /* ignore */ }
+      }
     } catch {
       lastDown = Date.now();
     }
@@ -400,6 +593,7 @@ export function createApp(opts: AppOpts) {
     };
     if (key === undefined) {
       const row = await withTx(async (c) => insertEvent(c));
+      await journal.record({ op: 'i', row: jRow(row) }); // answered ⇒ kept, even if Postgres loses it
       json(res, 201, toEvent(row));
       return;
     }
@@ -434,6 +628,7 @@ export function createApp(opts: AppOpts) {
       }
       throw new ApiError(500, 'idempotency race unresolved');
     });
+    if (result.status === 201 && isObj(result.body)) await journal.record({ op: 'i', row: jRow(result.body) });
     json(res, result.status, result.body);
   }
 
@@ -456,6 +651,7 @@ export function createApp(opts: AppOpts) {
       return r.rowCount ? r.rows[0] : null;
     });
     if (!up) throw new ApiError(412, 'version not current');
+    await journal.record({ op: 'i', row: jRow(up) });
     json(res, 200, toEvent(up));
   }
 
@@ -468,6 +664,7 @@ export function createApp(opts: AppOpts) {
       return r.rowCount! > 0;
     });
     if (!gone) throw new ApiError(404, 'not found');
+    await journal.record({ op: 'd', id: params.id });
     json(res, 200, {});
   }
 
@@ -669,14 +866,15 @@ export function createApp(opts: AppOpts) {
     server.closeAllConnections();
     await closed;
     await pool.end();
+    journal.close();
   }
 
   // kick off schema + admin bootstrap without blocking listen()
   (async () => {
-    try { await ensureSchema(); await ensureAdmin(); lastDown = 0; } catch { /* retried by the timer */ }
+    try { await ensureSchema(); lastDown = 0; } catch { /* retried by the timer */ }
   })();
 
-  return { server, close, pool };
+  return { server, close, pool, journal, replay: () => replayNow() };
 }
 
 // ---------- main ----------

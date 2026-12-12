@@ -4,10 +4,20 @@
 //   RUN_PG_TESTS=1 DATABASE_URL=postgres://... npm test
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { createApp } from '../app.ts';
+import fs from 'node:fs';
+import os from 'node:os';
+import { join } from 'node:path';
+import { createApp, dbKey } from '../app.ts';
 
 const enabled = process.env.RUN_PG_TESTS === '1' && !!process.env.DATABASE_URL;
 const ADMIN = process.env.ADMIN || 'admin';
+
+// start from a clean answer journal so leftovers from an earlier run of this
+// same URL cannot replay into this run's fresh database
+if (enabled) {
+  const base = (process.env.DATA_DIR && process.env.DATA_DIR.trim() !== '') ? process.env.DATA_DIR : join(os.tmpdir(), 'events-ts-journal');
+  try { fs.rmSync(join(base, dbKey(process.env.DATABASE_URL!)), { recursive: true, force: true }); } catch { /* ignore */ }
+}
 
 const app = enabled ? createApp({ dbUrl: process.env.DATABASE_URL!, admin: ADMIN }) : null;
 let base = '';
@@ -275,6 +285,41 @@ test('an answered 201 is committed: a fresh connection sees it at once', { skip:
   const have = new Set(direct.rows.map((x: any) => x.id));
   for (const id of ids) assert.ok(have.has(id), 'answered event missing: ' + id);
 });
+
+test('an answered 201 is kept even when the database loses acknowledged data', { skip: !enabled }, async () => {
+  const ids: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    const r = await call('POST', '/events', { user: ADMIN, body: ev('cam-kept', 90000 + i) });
+    assert.equal(r.status, 201);
+    ids.push(r.json.id);
+  }
+  // one answered DELETE is a tombstone: it must not be resurrected by replay
+  assert.equal((await call('DELETE', '/events/' + ids[4], { user: ADMIN })).status, 200);
+
+  // the instance lost acknowledged rows but the schema survived: replay restores
+  for (const id of ids.slice(0, 4)) assert.ok(await exists(id));
+  await app!.pool.query('DELETE FROM events');
+  await app!.replay();
+  for (const id of ids.slice(0, 4)) assert.ok(await exists(id), 'answered event not re-applied: ' + id);
+  assert.ok(!(await exists(ids[4])), 'deleted event resurrected');
+
+  // the database was recreated empty under us: a new POST must recover inline,
+  // rebuild schema+admin, and bring back every answered event
+  await app!.pool.query('DROP TABLE events CASCADE');
+  const r = await call('POST', '/events', { user: ADMIN, body: ev('cam-kept', 99999) });
+  assert.equal(r.status, 201);
+  for (const id of ids.slice(0, 4)) assert.ok(await exists(id), 'answered event missing after recreate: ' + id);
+  assert.ok(await exists(r.json.id));
+
+  // and it is visible through the API, as a plain client would see it
+  const got = await call('GET', '/events/' + ids[0], { user: ADMIN });
+  assert.equal(got.status, 200);
+});
+
+async function exists(id: string): Promise<boolean> {
+  const r = await app!.pool.query('SELECT 1 FROM events WHERE id=$1', [id]);
+  return r.rowCount! > 0;
+}
 
 test('deleting a user removes their grants; role change applies to the next request', { skip: !enabled }, async () => {
   await call('PUT', '/users/carol', { user: ADMIN, body: { role: 'member' } });

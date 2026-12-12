@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import { join } from 'node:path';
 import {
+  Journal,
+  dbKey,
   parseXUser,
   canAccess,
   validateEventBody,
@@ -150,4 +155,67 @@ test('parseListParams', () => {
   for (const bad of ['limit=0', 'limit=501', 'limit=abc', 'limit=-1', 'kind=nope', 'camera=BAD', 'camera=a b', 'after=zzz', 'from=1.5', 'to=x', 'from=1&to=x']) {
     assert.throws(() => parseListParams(new URLSearchParams(bad)), (e: any) => e.status === 400, bad);
   }
+});
+
+// ---------- answer journal: an answered mutation must stay kept ----------
+
+const rowOf = (id: string, over: Record<string, unknown> = {}) => ({
+  id, camera: 'cam1', at: 1000, kind: 'person', labels: ['a'], note: '', version: 1, ...over,
+});
+
+test('journal: plan replays what the database lost and nothing it kept', () => {
+  const j = new Journal('postgres://x/keep1', fs.mkdtempSync(join(os.tmpdir(), 'jt-')));
+  j.record({ op: 'i', row: rowOf('e1') });
+  j.record({ op: 'i', row: rowOf('e2') });
+  let p = j.planReplay(new Set(['e1']));
+  assert.deepEqual(p.insert.map((r) => r.id), ['e2']);
+  assert.deepEqual(p.del, []);
+  p = j.planReplay(new Set(['e1', 'e2']));
+  assert.deepEqual(p.insert, []); // nothing lost, nothing replayed
+  j.close();
+});
+
+test('journal: answered delete is a tombstone and re-applies if the row reappears', () => {
+  const j = new Journal('postgres://x/keep2', fs.mkdtempSync(join(os.tmpdir(), 'jt-')));
+  j.record({ op: 'i', row: rowOf('e1') });
+  j.record({ op: 'd', id: 'e1' }); // patch->delete order must not resurrect
+  assert.deepEqual(j.planReplay(new Set()).insert, []);
+  assert.deepEqual(j.planReplay(new Set(['e1'])), { insert: [], del: ['e1'] }); // reappeared -> delete again
+  j.close();
+});
+
+test('journal: survives the process; reload replays answered rows, corrupt tail ignored', () => {
+  const dir = fs.mkdtempSync(join(os.tmpdir(), 'jt-'));
+  const url = 'postgres://x/keep3';
+  const j = new Journal(url, dir);
+  j.record({ op: 'i', row: rowOf('e1') });
+  j.record({ op: 'i', row: rowOf('e2', { note: 'n', version: 4 }) });
+  j.record({ op: 'd', id: 'e3' });
+  j.close();
+  // simulate a truncated write from a crash: no trailing newline, broken JSON
+  const f = fs.readdirSync(join(dir, dbKey(url))).find((x) => x.endsWith('.jsonl'))!;
+  fs.appendFileSync(join(dir, dbKey(url), f), '{"op":"i","row":{"id":"e9"');
+  const j2 = new Journal(url, dir);
+  j2.loadDisk(60000);
+  const p = j2.planReplay(new Set()); // database came back empty
+  assert.deepEqual(p.insert.map((r) => r.id).sort(), ['e1', 'e2']);
+  assert.equal(p.insert.find((r) => r.id === 'e2')!.note, 'n');
+  assert.deepEqual(p.del, []);
+  j2.close();
+});
+
+test('journal: stale files from another incarnation are not loaded', () => {
+  const dir = fs.mkdtempSync(join(os.tmpdir(), 'jt-'));
+  const url = 'postgres://x/keep4';
+  const j = new Journal(url, dir);
+  j.record({ op: 'i', row: rowOf('old') });
+  j.close();
+  const oldTime = new Date(Date.now() - 3600_000);
+  for (const f of fs.readdirSync(join(dir, dbKey(url)))) {
+    fs.utimesSync(join(dir, dbKey(url), f), oldTime, oldTime);
+  }
+  const j2 = new Journal(url, dir);
+  j2.loadDisk(30 * 60 * 1000);
+  assert.equal(j2.size(), 0);
+  j2.close();
 });
