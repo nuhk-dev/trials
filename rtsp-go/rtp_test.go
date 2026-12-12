@@ -82,12 +82,20 @@ func TestUnwrap(t *testing.T) {
 	if got := pl.unwrap(200); got != 200 {
 		t.Fatal(got)
 	}
-	// forward wrap
-	if got := pl.unwrap(50); got != uint64(1<<32)+50 {
+	// a small step back (a late packet) unwraps downward
+	if got := pl.unwrap(180); got != 180 {
+		t.Fatalf("late packet: %d", got)
+	}
+	// forward wrap across zero, near the 2^32 boundary
+	pl2 := newPipeline("c", &fakeSink{})
+	if got := pl2.unwrap(0xFFFFFFF0); got != 0xFFFFFFF0 {
+		t.Fatal(got)
+	}
+	if got := pl2.unwrap(50); got != uint64(1<<32)+50 {
 		t.Fatalf("wrap: %d", got)
 	}
-	// backward wrap: a small step back (a late packet) unwraps downward
-	if got := pl.unwrap(0xFFFFFFF0); got != uint64(1<<32)-16 {
+	// and back down from just past zero (late packet after a wrap)
+	if got := pl2.unwrap(0xFFFFFFF0); got != uint64(1<<32)-16 {
 		t.Fatalf("back wrap: %d", got)
 	}
 }

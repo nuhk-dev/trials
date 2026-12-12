@@ -19,7 +19,7 @@ func parseRTP(b []byte) (*rtpPkt, error) {
 	}
 	cc := int(b[0] & 0x0F)
 	hasX := b[0]&0x10 != 0
-	hasP := b[0]&0x04 != 0
+	hasP := b[0]&0x20 != 0 // padding flag is bit 5 of the first octet (RFC 3550)
 	p := &rtpPkt{
 		pt:     b[1] & 0x7F,
 		seq:    binary.BigEndian.Uint16(b[2:4]),
