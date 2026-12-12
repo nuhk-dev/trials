@@ -229,6 +229,17 @@ impl Pooled {
     }
 }
 
+/// A dropped without ever being put back (the request was cancelled, say its
+/// client hung up) must not leak: reap it exactly as an abandoned one, or the
+/// parked driver task would hold the socket open while the permit goes free.
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        if let Some(e) = self.entry.take() {
+            reap(self.inner.clone(), e);
+        }
+    }
+}
+
 impl Deref for Pooled {
     type Target = tokio_postgres::Client;
     fn deref(&self) -> &tokio_postgres::Client {
