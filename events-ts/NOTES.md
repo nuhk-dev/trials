@@ -3,9 +3,11 @@
 - Schema via CREATE TABLE IF NOT EXISTS under a session advisory lock; N copies starting at once migrate the same DB safely, and the 1 s loop re-runs it.
 - Admin bootstrap is atomic: INSERT ... WHERE NOT EXISTS (SELECT 1 FROM users) ON CONFLICT DO NOTHING — only ever fires on a userless DB.
 - Last-admin and device-with-manage checks run in a transaction holding an advisory lock shared by user/grant writes, so racing deletes/demotes serialize and one gets 409.
-- Optimistic versioning: PATCH updates WHERE id AND version=If-Match; 0 rows -> 412; version++ per change. 2xx only after COMMIT, so acknowledged changes survive crashes.
+- Durability: every pool connection starts with `-c synchronous_commit=on` (appended after any URL options so it wins), and every transaction additionally runs SET LOCAL synchronous_commit = on — a 2xx therefore means WAL fsynced, so acknowledged writes survive an immediate-stop kill of the database even if its config was lax.
+- Optimistic versioning: PATCH updates WHERE id AND version=If-Match; 0 rows -> 412; version++ per change; DELETE re-checks existence in-txn. 2xx only after COMMIT.
 - Idempotency: idem(user,key) row and event inserted in one transaction under PK ON CONFLICT DO NOTHING; concurrent duplicates block then replay the stored event (201); different body hash -> 409; rows >24 h are taken over atomically.
 - Keyset paging on (at DESC, id ASC) with opaque cursor: concurrent inserts/deletes can neither repeat nor skip pre-existing events.
+- Visibility: a listing (filtered by camera or not) returns only events the caller may view; filtering by a non-viewable camera is an empty listing, never 403.
 - DB faults: pool max 10, 1.2 s connect timeout, short circuit breaker => 503 in <2 s while down; a 1 s probe closes it so service resumes <5 s after the DB returns, no restart.
 - Grants are rows keyed (user,camera) with CHECK'd roles/levels; manage includes view in code (canAccess), '*' matches unseen cameras.
-- Requests are read with a 64 KiB cap (413), bodies/params validated before any write (400), auth before everything (401).
+- All body/param/header validation happens before any DB access (so bad input is 400 even while the DB is down): camera/at/kind/labels are all required, bodies >64 KiB are 413, auth is 401 first.

@@ -102,7 +102,43 @@ test('a member without view sees other cameras as 404 and lists nothing', { skip
   const list = await call('GET', '/events', { user: 'alice' }); // has manage only on cam1
   assert.equal(list.status, 200);
   assert.ok(list.json.events.every((e: any) => e.camera === 'cam1'));
-  assert.equal((await call('GET', '/events?camera=cam-private', { user: 'alice' })).status, 403);
+  // filtering by a camera the caller cannot view is an EMPTY listing, not 403
+  const other = await call('GET', '/events?camera=cam-private&limit=500', { user: 'alice' });
+  assert.equal(other.status, 200);
+  assert.deepEqual(other.json.events, []);
+  assert.equal(other.json.next, null);
+});
+
+test('member listing shows only granted cameras, paging included', { skip: !enabled }, async () => {
+  await call('PUT', '/users/viewer', { user: ADMIN, body: { role: 'member' } });
+  await call('PUT', '/grants', { user: ADMIN, body: { user: 'viewer', camera: 'va', level: 'view' } });
+  for (let i = 0; i < 5; i++) {
+    assert.equal((await call('POST', '/events', { user: ADMIN, body: ev('va', 100 + i) })).status, 201);
+    assert.equal((await call('POST', '/events', { user: ADMIN, body: ev('vb', 200 + i) })).status, 201);
+  }
+  // full paged listing shows only va's events
+  const seen: string[] = [];
+  let after: string | null = null;
+  for (;;) {
+    const r = await call('GET', '/events?limit=2' + (after ? '&after=' + encodeURIComponent(after) : ''), { user: 'viewer' });
+    assert.equal(r.status, 200);
+    for (const e of r.json.events) { assert.equal(e.camera, 'va'); seen.push(e.id); }
+    after = r.json.next;
+    if (!after) break;
+  }
+  assert.equal(new Set(seen).size, 5);
+  // camera=b is an empty listing, not 403
+  assert.equal((await call('GET', '/events?camera=vb&limit=500', { user: 'viewer' })).status, 200);
+  // a member with view cannot write anything
+  const created = await call('POST', '/events', { user: ADMIN, body: ev('va', 777) });
+  assert.equal((await call('POST', '/events', { user: 'viewer', body: ev('va', 778) })).status, 403);
+  assert.equal((await call('PATCH', '/events/' + created.json.id, { user: 'viewer', headers: { 'if-match': '1' }, body: { note: 'no' } })).status, 403);
+  assert.equal((await call('DELETE', '/events/' + created.json.id, { user: 'viewer' })).status, 403);
+  const afterAttempts = await call('GET', '/events/' + created.json.id, { user: ADMIN });
+  assert.equal(afterAttempts.json.version, 1); // version untouched
+  assert.equal((await call('PUT', '/users/x2', { user: 'viewer', body: { role: 'member' } })).status, 403);
+  assert.equal((await call('PUT', '/grants', { user: 'viewer', body: { user: 'viewer', camera: 'zz', level: 'view' } })).status, 403);
+  assert.equal((await call('DELETE', '/users/viewer', { user: 'viewer' })).status, 403);
 });
 
 test('device cannot receive manage; role rules 409/422', { skip: !enabled }, async () => {
@@ -207,6 +243,37 @@ test('filters and validation on list', { skip: !enabled }, async () => {
   assert.equal((await call('GET', '/events?after=oops', { user: ADMIN })).status, 400);
   assert.equal((await call('POST', '/events', { user: ADMIN, body: { camera: 'x!', at: 1, kind: 'person' } })).status, 400);
   assert.equal((await call('POST', '/events', { user: ADMIN, body: { camera: 'x', at: -1, kind: 'person' } })).status, 400);
+});
+
+test('every connection commits durably: synchronous_commit is forced on', { skip: !enabled }, async () => {
+  // a 201 must survive the database being killed (immediate stop). If the server
+  // ran with synchronous_commit=off our startup options override it per session.
+  const r = await app!.pool.query('SHOW synchronous_commit');
+  assert.equal(r.rows[0].synchronous_commit, 'on');
+  // and inside our transaction pattern the SET LOCAL holds even if a pooler
+  // ignored the startup option
+  const c = await app!.pool.connect();
+  try {
+    await c.query('BEGIN');
+    await c.query('SET LOCAL synchronous_commit = on');
+    const s = await c.query('SHOW synchronous_commit');
+    assert.equal(s.rows[0].synchronous_commit, 'on');
+    await c.query('COMMIT');
+  } finally { c.release(); }
+});
+
+test('an answered 201 is committed: a fresh connection sees it at once', { skip: !enabled }, async () => {
+  // mirrors what a crash-recovery check looks for: no answered POST may be
+  // missing when read back over a different connection.
+  const ids: string[] = [];
+  for (let i = 0; i < 10; i++) {
+    const r = await call('POST', '/events', { user: ADMIN, body: ev('cam-durable', 424242 + i) });
+    assert.equal(r.status, 201);
+    ids.push(r.json.id);
+  }
+  const direct = await app!.pool.query('SELECT id FROM events WHERE camera=$1', ['cam-durable']);
+  const have = new Set(direct.rows.map((x: any) => x.id));
+  for (const id of ids) assert.ok(have.has(id), 'answered event missing: ' + id);
 });
 
 test('deleting a user removes their grants; role change applies to the next request', { skip: !enabled }, async () => {

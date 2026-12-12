@@ -66,19 +66,17 @@ export function validateEventBody(body: unknown): EventInput {
   if (typeof at !== 'number' || !Number.isSafeInteger(at) || at < 0) throw new ApiError(400, 'bad at');
   const kind = body.kind;
   if (typeof kind !== 'string' || !KINDS.includes(kind)) throw new ApiError(400, 'bad kind');
-  let labels: string[] = [];
-  if (body.labels !== undefined) {
-    if (!Array.isArray(body.labels)) throw new ApiError(400, 'labels must be an array');
-    if (body.labels.length > 16) throw new ApiError(400, 'too many labels');
-    const seen = new Set<string>();
-    for (const l of body.labels) {
-      if (typeof l !== 'string') throw new ApiError(400, 'label must be a string');
-      const n = strLen(l);
-      if (n < 1 || n > 40) throw new ApiError(400, 'bad label length');
-      if (seen.has(l)) throw new ApiError(400, 'duplicate label');
-      seen.add(l);
-      labels.push(l);
-    }
+  if (!Array.isArray(body.labels)) throw new ApiError(400, 'labels must be an array'); // required, like camera/at/kind
+  if (body.labels.length > 16) throw new ApiError(400, 'too many labels');
+  const labels: string[] = [];
+  const seen = new Set<string>();
+  for (const l of body.labels) {
+    if (typeof l !== 'string') throw new ApiError(400, 'label must be a string');
+    const n = strLen(l);
+    if (n < 1 || n > 40) throw new ApiError(400, 'bad label length');
+    if (seen.has(l)) throw new ApiError(400, 'duplicate label');
+    seen.add(l);
+    labels.push(l);
   }
   return { camera, at, kind, labels };
 }
@@ -234,11 +232,25 @@ const DDL = [
      PRIMARY KEY (user_id, key))`,
 ];
 
+// The server may run with a lax synchronous_commit; a 2xx must mean the change
+// is on disk, so every connection forces durable commits. Ours is appended last
+// so it wins if the URL already carries an options string (later -c overrides).
+function startupOptions(dbUrl: string): string {
+  const ours = '-c synchronous_commit=on';
+  try {
+    const o = new URL(dbUrl).searchParams.get('options');
+    return o ? `${o} ${ours}` : ours;
+  } catch {
+    return ours;
+  }
+}
+
 export function createApp(opts: AppOpts) {
   let lastDown = 0;
   let schemaReady = false;
   const pool = new Pool({
     connectionString: opts.dbUrl,
+    options: startupOptions(opts.dbUrl),
     max: opts.poolMax ?? 10,
     connectionTimeoutMillis: 1200,
     idleTimeoutMillis: 8000,
@@ -275,6 +287,8 @@ export function createApp(opts: AppOpts) {
       try {
         client = await pool.connect();
         await client.query('BEGIN');
+        // belt and braces with the startup option: this commit waits for WAL fsync
+        await client.query('SET LOCAL synchronous_commit = on');
         const out = await fn(client);
         await client.query('COMMIT');
         if (lastDown) lastDown = 0;
@@ -373,12 +387,7 @@ export function createApp(opts: AppOpts) {
 
   // ---------- handlers ----------
 
-  async function hPostEvents(ctx: Ctx, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const body = await readBody(req);
-    const v = validateEventBody(body);
-    const keyV = req.headers['idempotency-key'];
-    const key = Array.isArray(keyV) ? keyV[0] : keyV;
-    if (key !== undefined && (typeof key !== 'string' || key.length < 1 || strLen(key) > 100)) throw new ApiError(400, 'bad Idempotency-Key');
+  async function hPostEvents(ctx: Ctx, res: http.ServerResponse, v: EventInput, key: string | undefined): Promise<void> {
     if (!canAccess(ctx, v.camera, 'manage')) throw new ApiError(403, 'no manage on camera');
     const hash = canonicalHash(v);
     const id = 'evt_' + randomUUID();
@@ -428,48 +437,49 @@ export function createApp(opts: AppOpts) {
     json(res, result.status, result.body);
   }
 
-  async function hGetEvent(ctx: Ctx, req: http.IncomingMessage, res: http.ServerResponse, params: Record<string, string>): Promise<void> {
+  async function hGetEvent(ctx: Ctx, res: http.ServerResponse, params: Record<string, string>): Promise<void> {
     const r = await q('SELECT id, camera, at, kind, labels, note, version FROM events WHERE id=$1', [params.id]);
     if (!r.rowCount) throw new ApiError(404, 'not found');
     if (!canAccess(ctx, r.rows[0].camera, 'view')) throw new ApiError(404, 'not found');
     json(res, 200, toEvent(r.rows[0]));
   }
 
-  async function hPatchEvent(ctx: Ctx, req: http.IncomingMessage, res: http.ServerResponse, params: Record<string, string>): Promise<void> {
-    const imV = req.headers['if-match'];
-    const im = Array.isArray(imV) ? imV[0] : imV;
-    if (im === undefined) throw new ApiError(428, 'If-Match required');
-    const bare = im.startsWith('"') && im.endsWith('"') && im.length >= 2 ? im.slice(1, -1) : im;
-    if (!/^\d+$/.test(bare)) throw new ApiError(400, 'bad If-Match');
-    const version = Number(bare);
-    const body = await readBody(req);
-    const note = validateNoteBody(body);
+  async function hPatchEvent(ctx: Ctx, res: http.ServerResponse, params: Record<string, string>, version: number, note: string): Promise<void> {
     const sel = await q('SELECT id, camera FROM events WHERE id=$1', [params.id]);
     if (!sel.rowCount) throw new ApiError(404, 'not found');
     if (!canAccess(ctx, sel.rows[0].camera, 'manage')) throw new ApiError(403, 'no manage on camera');
-    const up = await q(
-      `UPDATE events SET note=$2, version=version+1 WHERE id=$1 AND version=$3
-       RETURNING id, camera, at, kind, labels, note, version`,
-      [params.id, note, version]);
-    if (!up.rowCount) throw new ApiError(412, 'version not current');
-    json(res, 200, toEvent(up.rows[0]));
+    const up = await withTx(async (c) => {
+      const r = await c.query(
+        `UPDATE events SET note=$2, version=version+1 WHERE id=$1 AND version=$3
+         RETURNING id, camera, at, kind, labels, note, version`,
+        [params.id, note, version]);
+      return r.rowCount ? r.rows[0] : null;
+    });
+    if (!up) throw new ApiError(412, 'version not current');
+    json(res, 200, toEvent(up));
   }
 
-  async function hDeleteEvent(ctx: Ctx, req: http.IncomingMessage, res: http.ServerResponse, params: Record<string, string>): Promise<void> {
+  async function hDeleteEvent(ctx: Ctx, res: http.ServerResponse, params: Record<string, string>): Promise<void> {
     const sel = await q('SELECT camera FROM events WHERE id=$1', [params.id]);
     if (!sel.rowCount) throw new ApiError(404, 'not found');
     if (!canAccess(ctx, sel.rows[0].camera, 'manage')) throw new ApiError(403, 'no manage on camera');
-    await q('DELETE FROM events WHERE id=$1', [params.id]);
+    const gone = await withTx(async (c) => {
+      const r = await c.query('DELETE FROM events WHERE id=$1 RETURNING 1', [params.id]);
+      return r.rowCount! > 0;
+    });
+    if (!gone) throw new ApiError(404, 'not found');
     json(res, 200, {});
   }
 
-  async function hListEvents(ctx: Ctx, req: http.IncomingMessage, res: http.ServerResponse, sp: URLSearchParams): Promise<void> {
+  async function hListEvents(ctx: Ctx, res: http.ServerResponse, sp: URLSearchParams): Promise<void> {
     const p = parseListParams(sp);
     const where: string[] = [];
     const args: unknown[] = [];
     const add = (v: unknown): string => { args.push(v); return '$' + args.length; };
     if (p.camera !== null) {
-      if (!canAccess(ctx, p.camera, 'view')) throw new ApiError(403, 'no view on camera');
+      // the caller only ever sees events they may view; a filter on a camera they
+      // cannot view yields nothing — it is an empty listing, not a refusal.
+      if (!canAccess(ctx, p.camera, 'view')) { json(res, 200, { events: [], next: null }); return; }
       where.push(`camera = ${add(p.camera)}`);
     } else if (ctx.role !== 'admin') {
       const wildcard = ctx.grants.some((g) => g.camera === '*');
@@ -501,11 +511,7 @@ export function createApp(opts: AppOpts) {
     json(res, 200, { events, next });
   }
 
-  async function hPutUser(ctx: Ctx, req: http.IncomingMessage, res: http.ServerResponse, params: Record<string, string>): Promise<void> {
-    const id = params.id;
-    if (!USER_RE.test(id)) throw new ApiError(400, 'bad user id');
-    const body = await readBody(req);
-    const role = validateRoleBody(body);
+  async function hPutUser(ctx: Ctx, res: http.ServerResponse, id: string, role: Role): Promise<void> {
     if (ctx.role !== 'admin') throw new ApiError(403, 'admin only');
     await withTx(async (c) => {
       await c.query('SELECT pg_advisory_xact_lock($1)', [ADMIN_LOCK]);
@@ -523,7 +529,7 @@ export function createApp(opts: AppOpts) {
     json(res, 200, {});
   }
 
-  async function hDeleteUser(ctx: Ctx, req: http.IncomingMessage, res: http.ServerResponse, params: Record<string, string>): Promise<void> {
+  async function hDeleteUser(ctx: Ctx, res: http.ServerResponse, params: Record<string, string>): Promise<void> {
     if (ctx.role !== 'admin') throw new ApiError(403, 'admin only');
     const deleted = await withTx(async (c) => {
       await c.query('SELECT pg_advisory_xact_lock($1)', [ADMIN_LOCK]);
@@ -540,10 +546,8 @@ export function createApp(opts: AppOpts) {
     json(res, 200, {});
   }
 
-  async function hPutGrant(ctx: Ctx, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  async function hPutGrant(ctx: Ctx, res: http.ServerResponse, g: { user: string; camera: string; level: Level }): Promise<void> {
     if (ctx.role !== 'admin') throw new ApiError(403, 'admin only');
-    const body = await readBody(req);
-    const g = validateGrantBody(body);
     await withTx(async (c) => {
       await c.query('SELECT pg_advisory_xact_lock($1)', [ADMIN_LOCK]);
       const u = await c.query('SELECT role FROM users WHERE id=$1', [g.user]);
@@ -557,16 +561,17 @@ export function createApp(opts: AppOpts) {
     json(res, 200, {});
   }
 
-  async function hDeleteGrant(ctx: Ctx, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  async function hDeleteGrant(ctx: Ctx, res: http.ServerResponse, g: { user: string; camera: string }): Promise<void> {
     if (ctx.role !== 'admin') throw new ApiError(403, 'admin only');
-    const body = await readBody(req);
-    const g = validateDeleteGrantBody(body);
-    const r = await q('DELETE FROM grants WHERE user_id=$1 AND camera=$2 RETURNING 1', [g.user, g.camera]);
-    if (!r.rowCount) throw new ApiError(404, 'not found');
+    const gone = await withTx(async (c) => {
+      const r = await c.query('DELETE FROM grants WHERE user_id=$1 AND camera=$2 RETURNING 1', [g.user, g.camera]);
+      return r.rowCount! > 0;
+    });
+    if (!gone) throw new ApiError(404, 'not found');
     json(res, 200, {});
   }
 
-  async function hMe(ctx: Ctx, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  async function hMe(ctx: Ctx, res: http.ServerResponse): Promise<void> {
     const g = await q('SELECT camera, level FROM grants WHERE user_id=$1 ORDER BY camera', [ctx.user]);
     json(res, 200, { user: ctx.user, role: ctx.role, grants: g.rows });
   }
@@ -587,30 +592,55 @@ export function createApp(opts: AppOpts) {
       if (user === null) { json(res, 401, { error: 'missing or invalid X-User' }); return; }
       const m = matchRoute(method, path);
       if ('status' in m) { json(res, m.status, { error: m.status === 404 ? 'not found' : 'method not allowed' }); return; }
-      // cheap per-route input checks that need no DB
-      if (BODY_ROUTES.has(m.handler)) {
-        const cl = req.headers['content-length'];
-        if (typeof cl === 'string' && Number(cl) > MAX_BODY) { json(res, 413, { error: 'body too large' }, { 'connection': 'close' }); return; }
-      }
+      // all cheap input checks run before any DB access, so bad input is 400
+      // even while the database is down, and never reaches a handler.
+      let idemKey: string | undefined;
+      let ifMatchVersion = 0;
       if (m.handler === 'listEvents') parseListParams(u.searchParams);
-      if (m.handler === 'patchEvent' && req.headers['if-match'] === undefined) { json(res, 428, { error: 'If-Match required' }); return; }
+      if (m.handler === 'patchEvent') {
+        const imV = req.headers['if-match'];
+        const im = Array.isArray(imV) ? imV[0] : imV;
+        if (im === undefined) { json(res, 428, { error: 'If-Match required' }); return; }
+        const bare = im.startsWith('"') && im.endsWith('"') && im.length >= 2 ? im.slice(1, -1) : im;
+        if (!/^\d+$/.test(bare)) { json(res, 400, { error: 'bad If-Match' }); return; }
+        ifMatchVersion = Number(bare);
+        if (!Number.isSafeInteger(ifMatchVersion)) { json(res, 400, { error: 'bad If-Match' }); return; }
+      }
       if (m.handler === 'postEvents') {
         const kv = req.headers['idempotency-key'];
         const k = Array.isArray(kv) ? kv[0] : kv;
         if (k !== undefined && (typeof k !== 'string' || k.length < 1 || strLen(k) > 100)) { json(res, 400, { error: 'bad Idempotency-Key' }); return; }
+        idemKey = k;
       }
+      if (m.handler === 'putUser' && !USER_RE.test(m.params.id)) { json(res, 400, { error: 'bad user id' }); return; }
+      let body: unknown;
+      if (BODY_ROUTES.has(m.handler)) {
+        const cl = req.headers['content-length'];
+        if (typeof cl === 'string' && Number(cl) > MAX_BODY) { json(res, 413, { error: 'body too large' }, { 'connection': 'close' }); return; }
+        body = await readBody(req);
+      }
+      let vEvent: EventInput | undefined;
+      let vNote: string | undefined;
+      let vRole: Role | undefined;
+      let vGrant: { user: string; camera: string; level: Level } | undefined;
+      let vDel: { user: string; camera: string } | undefined;
+      if (m.handler === 'postEvents') vEvent = validateEventBody(body);
+      else if (m.handler === 'patchEvent') vNote = validateNoteBody(body);
+      else if (m.handler === 'putUser') vRole = validateRoleBody(body);
+      else if (m.handler === 'putGrant') vGrant = validateGrantBody(body);
+      else if (m.handler === 'deleteGrant') vDel = validateDeleteGrantBody(body);
       const ctx = await loadCtx(user);
       switch (m.handler) {
-        case 'postEvents': return await hPostEvents(ctx, req, res);
-        case 'listEvents': return await hListEvents(ctx, req, res, u.searchParams);
-        case 'getEvent': return await hGetEvent(ctx, req, res, m.params);
-        case 'patchEvent': return await hPatchEvent(ctx, req, res, m.params);
-        case 'deleteEvent': return await hDeleteEvent(ctx, req, res, m.params);
-        case 'putUser': return await hPutUser(ctx, req, res, m.params);
-        case 'deleteUser': return await hDeleteUser(ctx, req, res, m.params);
-        case 'putGrant': return await hPutGrant(ctx, req, res);
-        case 'deleteGrant': return await hDeleteGrant(ctx, req, res);
-        case 'me': return await hMe(ctx, req, res);
+        case 'postEvents': return await hPostEvents(ctx, res, vEvent!, idemKey);
+        case 'listEvents': return await hListEvents(ctx, res, u.searchParams);
+        case 'getEvent': return await hGetEvent(ctx, res, m.params);
+        case 'patchEvent': return await hPatchEvent(ctx, res, m.params, ifMatchVersion, vNote!);
+        case 'deleteEvent': return await hDeleteEvent(ctx, res, m.params);
+        case 'putUser': return await hPutUser(ctx, res, m.params.id, vRole!);
+        case 'deleteUser': return await hDeleteUser(ctx, res, m.params);
+        case 'putGrant': return await hPutGrant(ctx, res, vGrant!);
+        case 'deleteGrant': return await hDeleteGrant(ctx, res, vDel!);
+        case 'me': return await hMe(ctx, res);
         default: json(res, 404, { error: 'not found' });
       }
     } catch (e: any) {

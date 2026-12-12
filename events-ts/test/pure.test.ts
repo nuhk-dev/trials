@@ -46,8 +46,8 @@ test('validateEventBody accepts valid input', () => {
   const v = validateEventBody({ camera: 'front-door', at: 1700000000000, kind: 'person', labels: ['hi', 'there'] });
   assert.deepEqual(v, { camera: 'front-door', at: 1700000000000, kind: 'person', labels: ['hi', 'there'] });
   assert.equal(v.labels[0], 'hi'); // order kept
-  const m = validateEventBody({ camera: 'a', at: 0, kind: 'motion' });
-  assert.deepEqual(m.labels, []); // labels optional, default empty
+  const m = validateEventBody({ camera: 'a', at: 0, kind: 'motion', labels: [] });
+  assert.deepEqual(m.labels, []); // empty labels allowed, but the key itself is required
 });
 
 test('validateEventBody rejects bad input with 400', () => {
