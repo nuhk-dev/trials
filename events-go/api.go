@@ -150,6 +150,8 @@ func (s *server) failTx(w http.ResponseWriter, err error) {
 		apiErr(w, 409, "cannot remove or change the last admin")
 	case errors.Is(err, errDeviceManage):
 		apiErr(w, 422, "a device cannot have manage grants")
+	case errors.Is(err, errRoleToDevice):
+		apiErr(w, 409, "a user with manage grants cannot become a device")
 	default:
 		apiErr(w, 503, "database unavailable")
 	}
@@ -285,7 +287,7 @@ func (s *server) handlePutUser(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			if n > 0 {
-				return errDeviceManage
+				return errRoleToDevice
 			}
 		}
 		if cur == "admin" && role != "admin" {

@@ -2,12 +2,38 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 )
+
+// TestFailTxStatusCodes pins the HTTP status of each control-flow error.
+// It needs no database, so it guards the mapping even where the integration
+// tests are skipped. In particular a member with a manage grant becoming a
+// device is 409 (PUT /users), while granting manage to a device is 422
+// (PUT /grants); confusing the two sentinels was a real regression.
+func TestFailTxStatusCodes(t *testing.T) {
+	s := &server{}
+	for _, tc := range []struct {
+		err  error
+		want int
+	}{
+		{errRoleToDevice, 409},
+		{errLastAdmin, 409},
+		{errDeviceManage, 422},
+		{errNotFound, 404},
+		{errors.New("something"), 503},
+	} {
+		rec := httptest.NewRecorder()
+		s.failTx(rec, tc.err)
+		if rec.Code != tc.want {
+			t.Errorf("failTx(%v): got %d, want %d", tc.err, rec.Code, tc.want)
+		}
+	}
+}
 
 // downServer returns a server whose database can never be reached.
 func downServer(t *testing.T) *server {

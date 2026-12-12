@@ -24,6 +24,7 @@ var (
 	errNotFound     = errors.New("not found")
 	errLastAdmin    = errors.New("cannot remove or change the last admin")
 	errDeviceManage = errors.New("a device cannot have manage grants")
+	errRoleToDevice = errors.New("a user with manage grants cannot become a device")
 	errTooLarge     = errors.New("body too large")
 	errBad          = errors.New("bad input")
 	errTooHot       = errors.New("retry")
@@ -216,7 +217,7 @@ func mapDBErr(err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, errNotFound) || errors.Is(err, errLastAdmin) || errors.Is(err, errDeviceManage) || errors.Is(err, errNoUser) || errors.Is(err, errTooHot) {
+	if errors.Is(err, errNotFound) || errors.Is(err, errLastAdmin) || errors.Is(err, errDeviceManage) || errors.Is(err, errRoleToDevice) || errors.Is(err, errNoUser) || errors.Is(err, errTooHot) {
 		return err
 	}
 	return errDBDown

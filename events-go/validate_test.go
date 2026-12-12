@@ -19,6 +19,25 @@ func TestStrictObject(t *testing.T) {
 	}
 }
 
+// TestPythonJSONSpacing checks the parsers accept bodies exactly as Python's
+// json.dumps writes them: a space after every ':' and ',', per RFC 8259's
+// insignificant-whitespace rule. A standard client sends these by default.
+func TestPythonJSONSpacing(t *testing.T) {
+	if _, err := strictObject([]byte(`{"role": "device"}`)); err != nil {
+		t.Fatalf("dumps-style object rejected: %v", err)
+	}
+	if u, c, l, err := parseGrantBody([]byte(`{"user": "wall", "camera": "a", "level": "manage"}`)); err != nil || u != "wall" || c != "a" || l != "manage" {
+		t.Fatalf("dumps-style grant body: %q %q %q %v", u, c, l, err)
+	}
+	in, err := parseEventBody([]byte(`{"camera": "cam-1", "at": 1700000000000, "kind": "person", "labels": ["one", "two"]}`))
+	if err != nil || in.camera != "cam-1" || len(in.labels) != 2 {
+		t.Fatalf("dumps-style event body: %+v %v", in, err)
+	}
+	if n, err := parseNoteBody([]byte(`{"note": "hi"}`)); err != nil || n != "hi" {
+		t.Fatalf("dumps-style note body: %q %v", n, err)
+	}
+}
+
 func TestParseEventBody(t *testing.T) {
 	good := `{"camera":"cam-1","at":1700000000000,"kind":"vehicle","labels":["a","b","é"]}`
 	in, err := parseEventBody([]byte(good))

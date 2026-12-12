@@ -269,8 +269,23 @@ func TestIntegration(t *testing.T) {
 	env.want(403, env.do("POST", "/events", mem2, `{"camera":"`+env.cam+`-future","at":5,"kind":"animal","labels":[]}`), "after grant delete")
 	env.want(404, env.do("DELETE", "/grants", env.admin, `{"user":"`+mem2+`","camera":"*"}`), "delete grant again")
 
+	// a device may get view but never manage, on one camera or on '*'
+	env.want(422, env.do("PUT", "/grants", env.admin, `{"user": "`+dev1+`", "camera": "`+cam+`", "level": "manage"}`), "device manage one")
+	env.want(422, env.do("PUT", "/grants", env.admin, `{"user": "`+dev1+`", "camera": "*", "level": "manage"}`), "device manage star")
+	env.want(200, env.do("PUT", "/grants", env.admin, `{"user": "`+dev1+`", "camera": "`+cam+`", "level": "view"}`), "device view")
+	// device with view: GET an event is 200, POST is 403
+	env.want(200, env.do("GET", "/events/"+id, dev1, ""), "device GET view")
+	env.want(403, env.do("POST", "/events", dev1, `{"camera": "`+cam+`", "at": 7, "kind": "person", "labels": []}`), "device POST denied")
+
 	// a member with a manage grant cannot become a device
-	env.want(409, env.do("PUT", "/users/"+mem1, env.admin, `{"role":"device"}`), "manage to device")
+	env.want(409, env.do("PUT", "/users/"+mem1, env.admin, `{"role": "device"}`), "manage to device")
+	// ... and the failed change left them a member who can still POST
+	r = env.do("GET", "/me", mem1, "")
+	env.want(200, r, "me after 409")
+	if r.body["role"] != "member" {
+		t.Fatalf("demoted to %v after 409", r.body["role"])
+	}
+	env.want(201, env.do("POST", "/events", mem1, `{"camera": "`+cam+`", "at": 8, "kind": "vehicle", "labels": []}`), "member still manage")
 	// deleting a user deletes it and its grants with it
 	env.want(200, env.do("DELETE", "/users/"+mem2, env.admin, ""), "delete user")
 	env.want(401, env.do("GET", "/me", mem2, ""), "deleted user /me")
