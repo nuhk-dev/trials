@@ -108,7 +108,9 @@ class RtpSession {
     });
     sock.on('error', () => this.finish('socket error'));
     sock.on('close', () => this.finish('connection closed'));
-    this.sink.open();
+    // The recorder connection opens lazily, when there is a frame to send:
+    // a reconnect attempt that never reaches a frame must not show up at
+    // the recorder as an extra connection.
   }
 
   stop(): void {
@@ -275,6 +277,13 @@ class RtpSession {
     this.chRtcp = rtcp;
     this.request('PLAY', this.aggUrl, this.sessionHeaders(), () => {
       this.phase = 'playing';
+      // The handshake request timer is done: once playing, liveness is the
+      // RTP timeout and the keepalives, not a request timer. Leaving this
+      // armed kills every session ~10 s after PLAY and reconnects.
+      if (this.reqTimer) {
+        clearTimeout(this.reqTimer);
+        this.reqTimer = null;
+      }
       this.armRtp();
       this.armKeepalive();
     });

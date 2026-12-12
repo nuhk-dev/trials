@@ -221,6 +221,20 @@ export class SinkClient {
   }
 
   private drain(): void {
+    // Open lazily: connect as soon as there is queued data and an H can be
+    // built, so a session that never produces a frame never touches $SINK.
+    if (
+      !this.sock &&
+      !this.retryTimer &&
+      !this.ended &&
+      this.queue.length > 0 &&
+      this.epoch !== null &&
+      this.dims !== null &&
+      this.sps !== null &&
+      this.pps !== null
+    ) {
+      this.connect();
+    }
     const sock = this.sock;
     if (!sock || !this.connected || this.pacing) return;
     for (;;) {
