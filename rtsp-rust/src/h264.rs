@@ -177,11 +177,14 @@ pub fn sps_dimensions(nal: &[u8]) -> Option<(u32, u32)> {
     } else {
         2
     };
+    // CropUnitY: ChromaArrayType==0 -> 2-frame_mbs_only_flag, else
+    // SubHeightC*(2-frame_mbs_only_flag); SubHeightC is 2 for 4:2:0, 1 for
+    // 4:2:2 and 4:4:4 (H.264 Table 6-1).
+    let mbs_factor = 2 - mbs_only as i64;
     let unit_y: i64 = match chroma {
-        0 => 1,
-        1 => 2 * (2 - mbs_only as i64),
-        2 => 2 - mbs_only as i64,
-        _ => 2,
+        0 | 3 => mbs_factor,
+        1 => 2 * mbs_factor,
+        _ => mbs_factor,
     };
     w -= (crop[0] + crop[2]) * unit_x;
     h -= (crop[1] + crop[3]) * unit_y;
