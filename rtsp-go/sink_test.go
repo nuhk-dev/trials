@@ -176,39 +176,44 @@ func TestSinkFlushesBeforeClose(t *testing.T) {
 	}
 }
 
-func TestSinkGenerationBumpsOnConnect(t *testing.T) {
+// The first dial must not bump the generation (else H/C would be re-sent as
+// duplicates on the same connection). Only a write failure resets it and
+// forces a re-dial: the new connection starts again with H, C and a keyframe.
+func TestSinkRedialAfterWriteFailure(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer ln.Close()
+	second := make(chan net.Conn, 1)
+	go func() {
+		c1, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		b := make([]byte, 16)
+		c1.Read(b) // consume a little so Close sends RST
+		c1.Close()
+		if c2, err := ln.Accept(); err == nil {
+			second <- c2
+		}
+	}()
+
 	s := newSink(ln.Addr().String(), "cam")
-	deadline := time.Now().Add(3 * time.Second)
+	s.enqueue('H', []byte("h"), false, true)
+	deadline := time.Now().Add(5 * time.Second)
 	for s.generation() == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-		// poke the writer
 		s.enqueue('F', []byte{1}, true, false)
+		time.Sleep(5 * time.Millisecond)
 	}
-	// accept and close repeatedly to force new generations
-	conns := 1
-	c1, err := ln.Accept()
-	if err != nil {
-		t.Fatal(err)
+	if s.generation() == 0 {
+		t.Fatal("generation did not bump after recorder closed the connection")
 	}
-	c1.Close()
-	s.enqueue('F', []byte{2}, true, false)
-	deadline = time.Now().Add(3 * time.Second)
-	for s.generation() == 1 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-		s.enqueue('F', []byte{3}, true, false)
-	}
-	c2, err := ln.Accept()
-	if err == nil {
-		conns++
+	select {
+	case c2 := <-second:
 		c2.Close()
+	case <-time.After(3 * time.Second):
+		t.Fatal("no re-dial after write failure")
 	}
 	s.shutdown()
-	ln.Close()
-	if conns < 2 {
-		t.Fatalf("recorder reconnect did not happen")
-	}
 }

@@ -401,7 +401,10 @@ func TestPipelineSizeChangeRestarts(t *testing.T) {
 	h.pl.sps, h.pl.pps = nalSPS(), nalPPS()
 	h.pl.width, h.pl.height, h.pl.dimsValid = 320, 240, true
 	h.sr(0)
-	h.frame(0, nalIDR(1))
+	h.frame(0, nalIDR(1)) // start delivering on the recorder connection
+	if !h.pl.started {
+		t.Fatal("keyframe did not start delivery")
+	}
 	h.frame(100, newSPSNal(66, 640, 480), nalIDR(2))
 	if !h.pl.restart {
 		t.Fatal("size change did not request restart")
