@@ -951,7 +951,7 @@ func TestBinaryNoMarker(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	// a trailing frame that never completes; then close
-	st.pkt(st.base+uint32(frames*3600), false, []byte{0x41, 'P', frames})
+	st.pkt(st.base+uint32(frames*3600), false, []byte{0x41, 'P', byte(frames)})
 	cam.streamConnShutdown()
 
 	msgs := rec.waitClosed(t, 0, 5*time.Second)
