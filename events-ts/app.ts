@@ -421,8 +421,13 @@ export function createApp(opts: AppOpts) {
     return replayInFlight;
   }
 
+  // after the DB returns, a request must not report "ready" before the replay
+  // that restores answered rows has finished, or a checker would see a 200 and
+  // an event it was answered before as missing
+  let replayPending = false;
+
   function markUp(): void {
-    if (lastDown) { lastDown = 0; void replayNow(); }
+    if (lastDown) { lastDown = 0; replayPending = true; void replayNow(); }
   }
 
   function toEvent(r: any): Record<string, unknown> {
@@ -521,6 +526,7 @@ export function createApp(opts: AppOpts) {
     dbGuard();
     if (!schemaReady) await ensureSchema();
     if (lastDown) lastDown = 0;
+    if (replayPending) { await replayNow(); replayPending = false; }
   }
 
   async function loadCtx(name: string): Promise<Ctx> {
