@@ -200,6 +200,8 @@ func (s *session) request(method, rawurl string, hdrs map[string]string, pl *pip
 			return nil, err
 		}
 		for {
+			// a camera that accepts but never answers must not hang us
+			s.conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 			msg, fr, err := readMsg(s.br)
 			if err != nil {
 				return nil, err

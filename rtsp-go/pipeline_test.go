@@ -381,6 +381,21 @@ func TestPipelineUnknownTypeLosesFrame(t *testing.T) {
 	if len(h.frames()) != 1 {
 		t.Fatalf("frame with bad type passed")
 	}
+	// FU-B (type 29) is not supported either: its frame is lost, and the
+	// drop carries forward until the next keyframe.
+	h.sendPackets(200, false, []byte{0x7D, 0x85, 1}) // FU-B start
+	h.sendPackets(200, true, []byte{0x7D, 0x45, 2})  // FU-B end
+	if len(h.frames()) != 1 {
+		t.Fatalf("FU-B frame passed")
+	}
+	h.frame(300, nalSlice(3)) // still dropped: after a lost frame
+	if len(h.frames()) != 1 {
+		t.Fatalf("frame after FU-B loss passed")
+	}
+	h.frame(400, nalIDR(4)) // keyframe recovers
+	if len(h.frames()) != 2 {
+		t.Fatalf("keyframe after FU-B loss did not recover: %d", len(h.frames()))
+	}
 }
 
 func TestPipelineTimestampWrap(t *testing.T) {
