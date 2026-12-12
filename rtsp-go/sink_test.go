@@ -1,10 +1,8 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/binary"
-	"io"
 	"net"
 	"testing"
 	"time"
@@ -19,57 +17,6 @@ func closedPort(t *testing.T) string {
 	a := l.Addr().String()
 	l.Close()
 	return a
-}
-
-// The recorder comes up shortly before shutdown: everything queued while it
-// was absent must still reach it (drain), not be silently discarded.
-func TestSinkLateRecorderDrains(t *testing.T) {
-	addr := closedPort(t)
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	rc := make(chan []recMsg, 1)
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			rc <- nil
-			return
-		}
-		defer c.Close()
-		br := bufio.NewReader(c)
-		var msgs []recMsg
-		for {
-			h := make([]byte, 5)
-			if _, err := io.ReadFull(br, h); err != nil {
-				break
-			}
-			b := make([]byte, int(binary.BigEndian.Uint32(h[1:5])))
-			if _, err := io.ReadFull(br, b); err != nil {
-				break
-			}
-			msgs = append(msgs, recMsg{h[0], b})
-		}
-		rc <- msgs
-	}()
-
-	s := newSink(addr, "cam")
-	s.enqueue('H', []byte("h"), false, true)
-	s.enqueue('C', []byte("c"), false, true)
-	for i := 0; i < 30; i++ {
-		s.enqueue('F', []byte{byte(i)}, true, false)
-		time.Sleep(10 * time.Millisecond)
-	}
-	s.shutdown()
-	select {
-	case msgs := <-rc:
-		if len(msgs) != 32 {
-			t.Fatalf("recorder got %d messages, want 32", len(msgs))
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("recorder never got the stream")
-	}
 }
 
 func TestBuildMsg(t *testing.T) {

@@ -150,7 +150,6 @@ write:
 					// H, C) and keeps the generation, so the pipeline does
 					// not re-send H/C as a duplicate.
 					conn = c
-					log.Printf("%s: sink connected %s", s.cam, s.addr)
 					break
 				}
 				nextDial = time.Now().Add(time.Second)
@@ -178,7 +177,6 @@ write:
 
 	// Drain: send everything still queued within a 1 second budget, then close.
 	deadline := time.Now().Add(time.Second)
-	sent := 0
 	for {
 		s.mu.Lock()
 		n := len(s.q)
@@ -195,26 +193,21 @@ write:
 		if conn == nil {
 			left := time.Until(deadline)
 			if left <= 0 {
-				log.Printf("%s: sink drain: out of time after %d msgs", s.cam, sent)
 				break
 			}
 			c, err := net.DialTimeout("tcp", s.addr, left)
 			if err != nil {
-				log.Printf("%s: sink drain dial: %v after %d msgs", s.cam, err, sent)
 				break
 			}
 			conn = c
 		}
 		if !time.Now().Before(deadline) {
-			log.Printf("%s: sink drain: deadline hit after %d msgs", s.cam, sent)
 			break
 		}
 		conn.SetWriteDeadline(deadline)
 		if _, err := conn.Write(m); err != nil {
-			log.Printf("%s: sink drain write: %v after %d msgs", s.cam, err, sent)
 			break
 		}
-		sent++
 	}
 	if conn != nil {
 		conn.Close()
@@ -226,9 +219,7 @@ write:
 func (s *sink) shutdown() {
 	s.mu.Lock()
 	s.quit = true
-	q := len(s.q)
 	s.mu.Unlock()
-	log.Printf("%s: sink shutdown, %d queued", s.cam, q)
 	select {
 	case s.wake <- struct{}{}:
 	default:
