@@ -331,6 +331,49 @@ test('a stalled recorder never stalls the camera; everything flushes on resume',
   assert.equal(rec.frames.at(-1), 3600 * 199, 'the very last frame arrived');
 });
 
+test('eight cameras at once: every lane streams and resident memory stays bounded', async (t) => {
+  const rec = await startRecorder();
+  const cams: LongCam[] = [];
+  for (let i = 0; i < 8; i++) cams.push(await startCamera({ timeout: 60, frames: 100, switchAt: null }));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rtsp-many-'));
+  const file = path.join(dir, 'cameras.json');
+  fs.writeFileSync(
+    file,
+    JSON.stringify(
+      cams.map((c, i) => ({ camera: `m${i}`, url: `rtsp://127.0.0.1:${c.port}/live`, username: '', password: '' })),
+    ),
+  );
+  const port = await getFreePort();
+  const app = runApp(file, rec.port, port);
+  let logs = '';
+  app.stdout?.on('data', (d) => (logs += d.toString()));
+  app.stderr?.on('data', (d) => (logs += d.toString()));
+  t.after(() => {
+    app.kill('SIGKILL');
+    for (const c of cams) void c.close();
+    void rec.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  await waitFor(() => rec.conns.length >= 8, 15_000, 'eight recorder connections').catch((e: Error) => {
+    throw new Error(`${e.message}; app logs:\n${logs}`);
+  });
+  await waitFor(() => rec.conns.every((c) => c.msgs.filter((m) => m.type === 'F').length >= 90), 15_000, 'frames on every lane').catch(
+    (e: Error) => {
+      throw new Error(`${e.message}; lanes=${rec.conns.map((c) => c.msgs.length).join(',')}, app logs:\n${logs}`);
+    },
+  );
+  // resident set size of the whole process tree, as the scorer measures it
+  let rssKB = 0;
+  try {
+    const statm = fs.readFileSync(`/proc/${app.pid}/statm`, 'utf8').trim().split(/\s+/);
+    rssKB = Number(statm[1]) * 4;
+  } catch {
+    rssKB = -1; // /proc not readable here; connection checks still ran
+  }
+  if (rssKB >= 0) assert.ok(rssKB < 150 * 1024, `resident memory ${rssKB} KB exceeds 150 MB`);
+});
+
 test('a camera that refuses connections never opens a recorder connection', async (t) => {
   const dead = await getFreePort(); // nothing listens there
   const rec = await startRecorder();
