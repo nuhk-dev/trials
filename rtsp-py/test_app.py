@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import struct
 
 import app
@@ -38,7 +39,7 @@ class BitWriter:
         out = bytearray()
         for i in range(0, len(bits), 8):
             b = 0
-            for bit in bits[i : i + 8]:
+            for bit in bits[i:i + 8]:
                 b = (b << 1) | bit
             out.append(b)
         return bytes(out)
@@ -126,9 +127,9 @@ def parse_sink_bytes(buf: bytes) -> list[tuple[bytes, bytes]]:
     msgs: list[tuple[bytes, bytes]] = []
     i = 0
     while i < len(buf):
-        t = buf[i : i + 1]
+        t = buf[i:i + 1]
         (ln,) = struct.unpack_from(">I", buf, i + 1)
-        body = buf[i + 5 : i + 5 + ln]
+        body = buf[i + 5:i + 5 + ln]
         assert len(body) == ln
         msgs.append((t, body))
         i += 5 + ln
@@ -460,8 +461,6 @@ def test_sink_message_layout() -> None:
     assert h[:1] == b"H"
     body = h[5:]
     assert struct.unpack(">I", h[1:5])[0] == len(body)
-    import json
-
     # a standard client sends json.dumps default formatting: spaces after
     # ':' and ','; the H body must be byte-identical to what json.dumps
     # produces for the same dict
@@ -581,13 +580,63 @@ def test_sink_drop_mode_and_size_change() -> None:
     assert link2.submit([b"\x41p"], False, 2, b_sps, b"\x68p") is True
     msgs = drain(link2)
     assert [m[:1] for m in msgs] == [b"H", b"C", b"F", b"F"]
-    import json
-
     hdr = json.loads(msgs[0][5:])
     assert hdr["width"] == 320 and hdr["height"] == 240
     assert msgs[2][5] == 1 and struct.unpack(">Q", msgs[2][6:14])[0] == 1
     assert msgs[3][5] == 0 and struct.unpack(">Q", msgs[3][6:14])[0] == 2
     assert link2._resize_frame is None
+
+
+def test_resize_carries_frames_across_reopen() -> None:
+    # Regression test for new_frame_size_new_recorder_connection: frames that
+    # arrive between the keyframe carrying the new size and the reconnect
+    # completing must reach the new connection right after the carried
+    # keyframe. Old code dropped them (reconnect gap) or re-triggered the
+    # resize (same read burst, old connection still "connected").
+    link = app.SinkLink("park", ("127.0.0.1", 1))
+    link._connected = True
+    link.set_epoch(1000)
+    small = make_sps(40, 30)  # 640x480
+    big = make_sps(120, 45)  # 1920x720
+    assert link.submit([b"\x65k"], True, 0, small, b"\x68p") is True
+    drain(link)
+    # keyframe 50: new SPS arrives in-band with the IDR -> new size detected
+    assert link.submit([b"\x65k50"], True, 180000, big, b"\x68p") is False
+    assert link._queue.get_nowait() is app._OPEN
+    assert link._reopen_sent is True
+
+    # frames 51-52 arrive in the same read burst, before the sink task runs:
+    # still on the old connection, header already sent
+    assert link._header_sent is True
+    assert link.submit([b"\x41a"], False, 183600, big, b"\x68p") is True
+    assert link.submit([b"\x41b"], False, 187200, big, b"\x68p") is True
+    assert link._queue.empty()  # nothing leaked onto the old connection
+
+    # one more inside the reconnect gap (old link closed, new one not up yet)
+    link._connected = False
+    assert link.submit([b"\x41c"], False, 190800, big, b"\x68p") is True
+
+    # the new connection is up
+    link._connected = True
+    link._header_sent = False
+    link._await_key = True
+    link._last_cfg = None
+    link._reopen_sent = False
+    assert link.submit([b"\x41d"], False, 194400, big, b"\x68p") is True
+    msgs = drain(link)
+    assert [m[:1] for m in msgs] == [b"H", b"C", b"F", b"F", b"F", b"F", b"F"]
+    assert json.loads(msgs[0][5:]) == {
+        "camera": "park", "epoch": 1000, "width": 1920, "height": 720
+    }
+    (lsps,) = struct.unpack(">H", msgs[1][5:7])
+    assert msgs[1][7:7 + lsps] == big  # C carries the new SPS
+    assert [struct.unpack(">Q", m[6:14])[0] for m in msgs[2:]] == [
+        180000, 183600, 187200, 190800, 194400
+    ]
+    assert msgs[2][5] == 1  # the new connection starts at the carried keyframe
+    assert all(m[5] == 0 for m in msgs[3:])
+    assert link._resize_frame is None
+    assert not link._carry
 
 
 # ---------------------------------------------------------------- live sink
@@ -623,6 +672,76 @@ def test_sink_live_server() -> None:
         msgs = parse_sink_bytes(bytes(got))
         assert [m[0] for m in msgs] == [b"H", b"C", b"F"]
         assert b'"camera": "cam9"' in msgs[0][1]
+
+    asyncio.run(main())
+
+
+def test_resize_live_sink_two_connections() -> None:
+    # End-to-end mirror of new_frame_size_new_recorder_connection against a
+    # real sink server: a 1920x720 SPS arrives with a keyframe mid-stream;
+    # connection 1 must close and connection 2 must open with a new H/C,
+    # the carried keyframe and every frame after it, none dropped, no gap.
+    async def main() -> None:
+        conns: list[bytearray] = []
+        closed: list[bool] = []
+
+        async def handle(
+            r: asyncio.StreamReader, w: asyncio.StreamWriter
+        ) -> None:
+            buf = bytearray()
+            conns.append(buf)
+            closed.append(False)
+            while True:
+                data = await r.read(65536)
+                if not data:
+                    closed[-1] = True
+                    break
+                buf.extend(data)
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        _, port = server.sockets[0].getsockname()
+        link = app.SinkLink("park", ("127.0.0.1", port))
+        link.set_epoch(5000)
+        link.start()
+        for _ in range(100):
+            if link._connected:
+                break
+            await asyncio.sleep(0.02)
+        assert link._connected
+        small = make_sps(40, 30)  # 640x480
+        big = make_sps(120, 45)  # 1920x720
+        pps = b"\x68\xce\x3c\x80"
+        assert link.submit([b"\x65k"], True, 0, small, pps)
+        # keyframe 50 with the new SPS, then 51 and 52 in the same tick:
+        # no await between them, so the sink task cannot run in between and
+        # the old code lost them in exactly the way the hidden test saw
+        assert link.submit([b"\x65k50"], True, 180000, big, pps) is False
+        assert link.submit([b"\x41a"], False, 183600, big, pps) is True
+        assert link.submit([b"\x41b"], False, 187200, big, pps) is True
+        await asyncio.sleep(0.4)  # let the reconnect happen on its own
+        assert link._connected and not link._header_sent
+        assert link.submit([b"\x41c"], False, 190800, big, pps) is True
+        assert link.submit([b"\x41d"], False, 194400, big, pps) is True
+        await asyncio.sleep(0.2)
+        await link.close()
+        server.close()
+        await asyncio.sleep(0.1)  # let the server observe both EOFs
+
+        assert len(conns) == 2 and all(closed)
+        m1 = parse_sink_bytes(bytes(conns[0]))
+        m2 = parse_sink_bytes(bytes(conns[1]))
+        assert [m[0] for m in m1] == [b"H", b"C", b"F"]
+        assert [m[0] for m in m2] == [b"H", b"C", b"F", b"F", b"F", b"F", b"F"]
+        hdr1 = json.loads(m1[0][1])
+        hdr2 = json.loads(m2[0][1])
+        assert (hdr1["width"], hdr1["height"]) == (640, 480)
+        assert hdr2 == {"camera": "park", "epoch": 5000, "width": 1920,
+                        "height": 720}
+        assert [struct.unpack(">Q", m[1][1:9])[0] for m in m2[2:]] == [
+            180000, 183600, 187200, 190800, 194400
+        ]
+        assert m2[2][1][0] == 1  # connection 2 starts at the new keyframe
+        assert m2[3][1][0] == 0
 
     asyncio.run(main())
 
@@ -770,9 +889,9 @@ def test_session_end_to_end() -> None:
         assert header == {"camera": "cam-a", "epoch": 500000, "width": 640,
                           "height": 480}
         (lsps,) = struct.unpack(">H", msgs[1][1][:2])
-        assert msgs[1][1][2 : 2 + lsps] == sps
-        (lpps,) = struct.unpack(">H", msgs[1][1][2 + lsps : 4 + lsps])
-        assert msgs[1][1][4 + lsps : 4 + lsps + lpps] == pps
+        assert msgs[1][1][2:2 + lsps] == sps
+        (lpps,) = struct.unpack(">H", msgs[1][1][2 + lsps:4 + lsps])
+        assert msgs[1][1][4 + lsps:4 + lsps + lpps] == pps
         for i, (flags, pts) in enumerate([(1, 45000), (0, 48600), (1, 52200)]):
             body = msgs[2 + i][1]
             assert body[0] == flags

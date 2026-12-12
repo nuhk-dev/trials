@@ -205,7 +205,7 @@ def iter_rtcp(buf: bytes) -> list[tuple[int, bytes]]:
         total = (words + 1) * 4
         if words == 0 or i + total > len(buf):
             raise ValueError("bad rtcp")
-        out.append((pt, buf[i + 4 : i + total]))
+        out.append((pt, buf[i + 4:i + total]))
         i += total
     if i != len(buf):
         raise ValueError("bad rtcp")
@@ -313,7 +313,7 @@ class Depacketizer:
                 if n == 0 or i + n > len(payload):
                     cur.lost = True
                     return
-                cur.nalus.append(payload[i : i + n])
+                cur.nalus.append(payload[i:i + n])
                 i += n
             if i != len(payload):
                 cur.lost = True
@@ -387,14 +387,14 @@ def parse_sdp(text: str) -> Optional[SdpVideo]:
                 body = ln[9:]
                 i = body.find(" ")
                 if i > 0:
-                    rtpmap[body[:i].strip()] = body[i + 1 :].strip()
+                    rtpmap[body[:i].strip()] = body[i + 1:].strip()
             elif ln.startswith("a=control:"):
                 control = ln[10:].strip()
             elif ln.startswith("a=fmtp:"):
                 body = ln[7:]
                 i = body.find(" ")
                 if i > 0:
-                    fmtp[body[:i].strip()] = body[i + 1 :].strip()
+                    fmtp[body[:i].strip()] = body[i + 1:].strip()
         for pt in pts:
             if rtpmap.get(pt) == "H264/90000":
                 sps = pps = None
@@ -567,11 +567,14 @@ class SinkLink:
         self._height = 0
         self._closed = False
         self._resize_frame: Optional[SavedFrame] = None
+        self._reopen_sent = False
+        self._carry: list[bytes] = []
+        self._carry_bytes = 0
         self._task: Optional[asyncio.Task[None]] = None
         self._writer: Optional[asyncio.StreamWriter] = None
 
     def _waiting(self) -> int:
-        n = self._pending
+        n = self._pending + self._carry_bytes
         if self._writer is not None:
             with contextlib.suppress(Exception):
                 n += self._writer.transport.get_write_buffer_size()
@@ -587,18 +590,38 @@ class SinkLink:
         self, nalus: list[bytes], key: bool, pts: int,
         sps: Optional[bytes], pps: Optional[bytes],
     ) -> bool:
-        """Queue one frame; returns True if it was enqueued."""
-        if self._closed or not self._connected:
-            return False
-        if self._resize_frame is not None and not self._header_sent:
-            # fresh connection after a frame-size change: the keyframe that
-            # carried the new configuration opens it, H/C and all
-            rf = self._resize_frame
-            self._resize_frame = None
-            self._send(rf.nalus, rf.key, rf.pts, rf.sps, rf.pps)
-        if self._await_key and not key:
+        """Queue one frame; returns True if it was accepted."""
+        if self._closed or (self._resize_frame is None and not self._connected):
             return False
         frame = build_f(nalus, key, pts)
+        rf = self._resize_frame
+        if rf is not None and (not self._connected or self._header_sent):
+            # A frame-size change is in flight: the old connection is being
+            # replaced, so frames that arrive before the new one is up are
+            # buffered here and go out after H/C/the carried keyframe.
+            if key and (sps, pps) != (rf.sps, rf.pps):
+                # yet another size change before the reopen completed
+                self._resize_frame = SavedFrame(nalus, key, pts, sps, pps)
+                self._carry.clear()
+                self._carry_bytes = 0
+                return True
+            if self._waiting() + len(frame) <= MAX_PENDING_BYTES:
+                self._carry.append(frame)
+                self._carry_bytes += len(frame)
+                return True
+            return False
+        if rf is not None:
+            # new connection after a frame-size change: the keyframe that
+            # carried the new configuration opens it, H/C and all, then the
+            # frames that arrived while the reopen was in progress
+            self._resize_frame = None
+            self._send(rf.nalus, rf.key, rf.pts, rf.sps, rf.pps)
+            for b in self._carry:
+                self._enqueue(b)
+            self._carry.clear()
+            self._carry_bytes = 0
+        if self._await_key and not key:
+            return False
         if self._drop_mode:
             if not (key and self._waiting() + len(frame) <= MAX_PENDING_BYTES):
                 return False
@@ -619,11 +642,13 @@ class SinkLink:
             self._last_cfg = cfg
         elif cfg != self._last_cfg:
             if dims is not None and dims != (self._width, self._height):
-                # size changed: reopen the connection; this keyframe is the
-                # first frame on the new one, so carry it over
-                if self._header_sent and key:
+                # size changed: reopen the connection once; a keyframe is
+                # carried over as the first frame of the new one
+                if key:
                     self._resize_frame = SavedFrame(nalus, key, pts, sps, pps)
-                self._queue.put_nowait(_OPEN)
+                if not self._reopen_sent:
+                    self._reopen_sent = True
+                    self._queue.put_nowait(_OPEN)
                 return False
             self._enqueue(build_c(sps, pps))
             self._last_cfg = cfg
@@ -668,6 +693,7 @@ class SinkLink:
             self._await_key = True
             self._last_cfg = None
             self._drop_mode = False
+            self._reopen_sent = False
             self._purge()
             if self._closed:
                 with contextlib.suppress(Exception):
@@ -772,7 +798,7 @@ def feed_messages(buf: bytearray) -> list[Item]:
             if len(buf) < 4 + ln:
                 return out
             ch = buf[1]
-            payload = bytes(buf[4 : 4 + ln])
+            payload = bytes(buf[4:4 + ln])
             del buf[: 4 + ln]
             out.append(Interleaved(ch, payload))
             continue
@@ -821,7 +847,7 @@ def feed_messages(buf: bytearray) -> list[Item]:
                     cseq = int(v)
         if kind == "response" and len(buf) < idx + 4 + body_len:
             return out  # body not complete yet
-        body = bytes(buf[idx + 4 : idx + 4 + body_len])
+        body = bytes(buf[idx + 4:idx + 4 + body_len])
         del buf[: idx + 4 + body_len]
         out.append(RtspMsg(kind, status, method, url, cseq, headers, body))
 

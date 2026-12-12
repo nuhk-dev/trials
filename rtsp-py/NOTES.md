@@ -11,5 +11,5 @@
 - PTS = RTP timestamp minus the first SR's (32-bit unwrapped); nothing ships before the SR; epoch = SR NTP ms.
 - Negative PTS dropped; output starts at a keyframe.
 - Sink: >8 MB queued drops to a fitting keyframe; reconnect every second, starting H/C/keyframe.
-- A frame-size change reopens the connection; the keyframe carrying the new SPS starts the new one.
+- A frame-size change reopens the connection once; the carried keyframe starts it, frames arriving mid-reopen are buffered for it.
 - Session end flushes ≤1 s then closes; keepalive GET_PARAMETER at one third of the session timeout.
