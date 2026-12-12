@@ -215,6 +215,45 @@ test('disk full (fsync model): keeps what was written before the disk filled', a
   }
 });
 
+test('disk full (write model via loader): repeated fill and free cycles recover everything', async () => {
+  const port = await freePort();
+  const { vdir, ctl } = setup('d');
+  const proc = startAppFault(port, vdir, ctl);
+  await waitListen(port);
+  try {
+    const a = await connect(port);
+    await send(a, 'H', Buffer.from(JSON.stringify({ camera: 'a', epoch: EPOCH, width: 64, height: 64 })));
+    await send(a, 'C', Buffer.concat([Buffer.from([0, SPS.length]), SPS, Buffer.from([0, PPS.length]), PPS]));
+
+    setCtl(ctl, 'write');
+    await sendFrames(a, 0, 20, 20480, 4); // refused, kept for retry
+    setCtl(ctl, 'off');
+    await sendFrames(a, 20, 50, 20480, 4); // written; refused ones drain with them
+    setCtl(ctl, 'write');
+    await sendFrames(a, 70, 20, 20480, 4); // refused again, mid second segment
+    setCtl(ctl, 'off');
+    await sendFrames(a, 90, 10, 20480, 20);
+    a.end();
+    await closed(a);
+    await sleep(1500);
+
+    const seen = seenFrames(path.join(vdir, 'a'));
+    for (let g = 0; g < 100; g++) {
+      assert.ok(seen.has(g * 3600), `frame ${g} not recovered after repeated fill/free cycles`);
+    }
+    for (let w = 0; w < 360000; w += 180000) {
+      const win = Array.from({ length: 50 }, (_, j) => w + j * 3600);
+      assert.equal(win.filter((p) => seen.has(p)).length, 50, `window ${w} incomplete`);
+      assert.match(seen.get(win[25]!)!, /-2000\.mp4$/, `window ${w} named ${seen.get(win[25]!)}`);
+    }
+  } finally {
+    setCtl(ctl, 'off');
+    proc.kill('SIGKILL');
+    fs.rmSync(vdir, { recursive: true, force: true });
+    fs.rmSync(ctl, { force: true });
+  }
+});
+
 test('disk full (write model via loader): nothing written while full, all after', async () => {
   const port = await freePort();
   const { vdir, ctl } = setup('c');
