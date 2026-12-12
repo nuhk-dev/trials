@@ -71,10 +71,11 @@ func (pl *pipeline) onRTCP(b []byte) error {
 		if l < 8 || l > len(b) {
 			return errUnreadable
 		}
-		if pt == 200 && l >= 28 && !pl.srSeen { // SR
+		if pt == 200 && l >= 28 && !pl.srSeen { // SR (RFC 3550 §6.3.1):
+			// 4:8 sender SSRC, 8:16 NTP timestamp, 16:20 RTP timestamp.
 			pl.srSeen = true
-			pl.srExt = pl.unwrap(binary.BigEndian.Uint32(b[12:16]))
-			pl.epoch = ntpToUnixMS(binary.BigEndian.Uint32(b[4:8]), binary.BigEndian.Uint32(b[8:12]))
+			pl.srExt = pl.unwrap(binary.BigEndian.Uint32(b[16:20]))
+			pl.epoch = ntpToUnixMS(binary.BigEndian.Uint32(b[8:12]), binary.BigEndian.Uint32(b[12:16]))
 		}
 		b = b[l:]
 	}

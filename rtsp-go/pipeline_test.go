@@ -22,6 +22,9 @@ func (f *fakeSink) enqueue(typ byte, body []byte, key, bypass bool) {
 }
 func (f *fakeSink) generation() uint32 { return f.gen }
 
+// restart mimics a recorder link restart: the next delivered frame re-sends H/C.
+func (f *fakeSink) restart() { f.gen++ }
+
 func rtpPacket(seq uint16, ts uint32, ssrc uint32, pt uint8, marker bool, payload []byte) []byte {
 	b := make([]byte, 12+len(payload))
 	b[0] = 0x80
@@ -36,15 +39,17 @@ func rtpPacket(seq uint16, ts uint32, ssrc uint32, pt uint8, marker bool, payloa
 	return b
 }
 
-func rtcpSR(ntpSec, ntpFrac, rtpTs uint32, ssrc uint32) []byte {
+// rtcpSR builds a Sender Report exactly per RFC 3550 §6.3.1:
+// 0: V/P/RC, 1: PT=200, 2: length(6), 4: sender SSRC, 8: NTP ts, 16: RTP ts.
+func rtcpSR(ntpSec, ntpFrac, rtpTs uint32, senderSSRC uint32) []byte {
 	b := make([]byte, 28)
 	b[0] = 0x80 // V=2, RC=0
 	b[1] = 200
 	binary.BigEndian.PutUint16(b[2:4], 6)
-	binary.BigEndian.PutUint32(b[4:8], ntpSec)
-	binary.BigEndian.PutUint32(b[8:12], ntpFrac)
-	binary.BigEndian.PutUint32(b[12:16], rtpTs)
-	binary.BigEndian.PutUint32(b[16:20], ssrc)
+	binary.BigEndian.PutUint32(b[4:8], senderSSRC)
+	binary.BigEndian.PutUint32(b[8:12], ntpSec)
+	binary.BigEndian.PutUint32(b[12:16], ntpFrac)
+	binary.BigEndian.PutUint32(b[16:20], rtpTs)
 	return b
 }
 
@@ -397,18 +402,44 @@ func TestPipelineTimestampWrap(t *testing.T) {
 	}
 }
 
-func TestPipelineSizeChangeRestarts(t *testing.T) {
+// A size change closes the first recorder connection and starts a second one
+// with a new H and C; the keyframe that carried the new SPS is the second
+// connection's first frame. The camera session itself is untouched.
+func TestPipelineSizeChangeNewRecorderConn(t *testing.T) {
 	h := newHarness(t)
 	h.pl.sps, h.pl.pps = nalSPS(), nalPPS()
 	h.pl.width, h.pl.height, h.pl.dimsValid = 320, 240, true
 	h.sr(0)
-	h.frame(0, nalIDR(1)) // start delivering on the recorder connection
+	h.frame(0, nalIDR(1)) // connection 1: H C F
 	if !h.pl.started {
 		t.Fatal("keyframe did not start delivery")
 	}
-	h.frame(100, newSPSNal(66, 640, 480), nalIDR(2))
-	if !h.pl.restart {
-		t.Fatal("size change did not request restart")
+	h.frame(100, newSPSNal(66, 640, 480), nalIDR(2)) // keyframe with new size
+	h.frame(200, nalSlice(3))                        // must continue on conn 2
+
+	fs := h.fs.msgs
+	// conn1: H C F, conn2: H C F F
+	if len(fs) != 7 || fs[3].typ != 'H' || fs[4].typ != 'C' || fs[5].typ != 'F' || fs[6].typ != 'F' {
+		var order []byte
+		for _, m := range fs {
+			order = append(order, m.typ)
+		}
+		t.Fatalf("message order %s, want H C F H C F F", order)
+	}
+	want2 := `{"camera":"cam1","epoch":1000000,"width":640,"height":480}`
+	if string(fs[3].body) != want2 {
+		t.Fatalf("new H %s want %s", fs[3].body, want2)
+	}
+	sps := newSPSNal(66, 640, 480)
+	if int(binary.BigEndian.Uint16(fs[4].body[:2])) != len(sps) {
+		t.Fatal("new C must carry the new SPS")
+	}
+	if fl, pts, nals := decodeF(t, fs[5].body); fl != 1 || pts != 100 || len(nals) != 1 || nals[0][0] != 0x65 {
+		t.Fatalf("new-size keyframe on conn 2: flags=%d pts=%d nals=%x", fl, pts, nals)
+	}
+	// a P frame right after must ride the same new connection (no extra H/C)
+	if fs[6].typ != 'F' {
+		t.Fatal("P frame after size change not passed on the new connection")
 	}
 }
 

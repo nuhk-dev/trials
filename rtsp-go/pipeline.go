@@ -54,7 +54,7 @@ type pipeline struct {
 	fu       fuState
 	carry    bool // lost frames propagate until an unlost keyframe
 	started  bool
-	restart  bool // frame size changed: reconnect
+	cfgChanged bool // frame size changed: new recorder connection
 	delivered bool
 	rtpArrived  bool
 	lastRTP     time.Time
@@ -118,9 +118,6 @@ func (pl *pipeline) onRTP(b []byte) error {
 		pl.flost = gap // frame of the packet after the gap is lost
 	} else if p.ts != pl.fTs {
 		pl.finish() // completed by a packet of another timestamp
-		if pl.restart {
-			return nil
-		}
 		pl.act = true
 		pl.fTs, pl.fExt = p.ts, ext
 		pl.fnts, pl.fkey = nil, false
@@ -154,11 +151,6 @@ func (pl *pipeline) finish() {
 	lostThis := pl.flost
 	pl.fu.reset()
 
-	// A lost frame takes every frame after it with it, up to a keyframe
-	// that is not itself lost.
-	lost := lostThis || (pl.carry && !key)
-	pl.carry = lost
-
 	// SPS/PPS are the session configuration: they are taken out of every
 	// completed frame, delivered or not.
 	var kept [][]byte
@@ -171,13 +163,25 @@ func (pl *pipeline) finish() {
 		default:
 			kept = append(kept, n)
 		}
-		if pl.restart {
-			return
-		}
 	}
+
+	// A frame-size change starts a new recorder connection (H, C and a
+	// keyframe again) while the camera session itself continues; the frame
+	// that carried the new SPS is passed on as the connection's keyframe.
+	if pl.cfgChanged {
+		pl.cfgChanged = false
+		pl.sink.restart()
+		pl.started = false
+	}
+
 	if len(kept) == 0 {
 		return // a frame with nothing else left in it is not a frame
 	}
+
+	// A lost frame takes every frame after it with it, up to a keyframe
+	// that is not itself lost.
+	lost := lostThis || (pl.carry && !key)
+	pl.carry = lost
 
 	if !pl.srSeen || lost {
 		return
@@ -207,19 +211,18 @@ func (f *fuState) reset() {
 	f.cur, f.active = nil, false
 }
 
-// setSPS stores the configuration and detects a frame-size change.
+// setSPS stores the configuration and flags a frame-size change.
 func (pl *pipeline) setSPS(nal []byte) {
 	w, h, ok := parseSPSSize(nal)
 	if !ok {
 		log.Printf("%s: unparsable SPS", pl.name)
 		return
 	}
-	// A size change only means "restart the recorder connection" once we have
-	// started sending on it. Before the first delivered frame an in-band SPS
-	// that differs from the SDP's sprop simply replaces the configuration.
+	// Once we have sent frames on this recorder connection, a size change
+	// means the connection must restart. The new size is applied immediately
+	// so the H sent next reports it.
 	if pl.started && pl.dimsValid && (w != pl.width || h != pl.height) {
-		pl.restart = true
-		return
+		pl.cfgChanged = true
 	}
 	pl.dimsValid = true
 	pl.width, pl.height = w, h

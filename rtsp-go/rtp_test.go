@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 )
 
@@ -63,6 +64,43 @@ func TestRTCPCompoundSR(t *testing.T) {
 	pl.onRTCP(rtcpSR(2208989899, 0, 99999, 0x99))
 	if pl.srExt != 12345 {
 		t.Fatal("second SR replaced first")
+	}
+}
+
+// TestSRCanonicalLayout builds an SR as raw octets exactly per RFC 3550 §6.3.1
+// (the way any standard camera writes it) and pins the field offsets:
+// octets 4-7 sender SSRC, 8-15 NTP timestamp, 16-19 RTP timestamp.
+func TestSRCanonicalLayout(t *testing.T) {
+	pl := newPipeline("c", &fakeSink{})
+	const (
+		senderSSRC = 0xDEADBEEF         // must NOT be read as NTP seconds
+		ntpSec     = 2208988800 + 1773007649 // Unix 2026-03-08
+		ntpFrac    = 0x80000000         // exactly 0.5 s
+		srRTPts    = 12345
+	)
+	sr := make([]byte, 28)
+	sr[0], sr[1], sr[2], sr[3] = 0x80, 200, 0x00, 0x06 // V=2, PT=200, 6 words after the first
+	binary.BigEndian.PutUint32(sr[4:8], senderSSRC)
+	binary.BigEndian.PutUint32(sr[8:12], ntpSec)
+	binary.BigEndian.PutUint32(sr[12:16], ntpFrac)
+	binary.BigEndian.PutUint32(sr[16:20], srRTPts)
+	binary.BigEndian.PutUint32(sr[20:24], 10)   // sender packet count
+	binary.BigEndian.PutUint32(sr[24:28], 2748) // sender octet count
+	if err := pl.onRTCP(sr); err != nil {
+		t.Fatal(err)
+	}
+	if !pl.srSeen {
+		t.Fatal("SR missed")
+	}
+	if pl.srExt != srRTPts {
+		t.Fatalf("srExt %d, want the SR's RTP timestamp", pl.srExt)
+	}
+	want := int64(1773007649)*1000 + 500
+	if pl.epoch != want {
+		t.Fatalf("epoch %d want %d", pl.epoch, want)
+	}
+	if pl.epoch < 1_000_000_000_000 || pl.epoch > 4_000_000_000_000 {
+		t.Fatalf("epoch %d is not a plausible Unix-ms time", pl.epoch)
 	}
 }
 

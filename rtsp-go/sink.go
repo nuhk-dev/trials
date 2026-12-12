@@ -16,6 +16,9 @@ type sinkOut interface {
 	// enqueue queues one wire message. bypass exempts H/C from frame dropping.
 	enqueue(typ byte, body []byte, key, bypass bool)
 	generation() uint32
+	// restart closes the current recorder connection so the next one starts
+	// again with H, C and a keyframe (used on frame-size changes).
+	restart()
 }
 
 // sink is one recorder TCP connection per camera session. A dedicated writer
@@ -30,6 +33,8 @@ type sink struct {
 	dropUntilKey bool
 	quit         bool
 	gen          uint32
+	conn         net.Conn // current recorder connection (mu)
+	intentional  bool     // conn was closed by restart(), not a failure
 
 	wake chan struct{}
 	done chan struct{}
@@ -100,6 +105,26 @@ func (s *sink) generation() uint32 {
 	return s.gen
 }
 
+// restart closes the current recorder connection (if any), drops everything
+// queued for it and bumps the generation so the pipeline re-sends H, C and a
+// keyframe on a brand-new connection.
+func (s *sink) restart() {
+	s.mu.Lock()
+	s.gen++
+	s.q, s.qbytes, s.dropUntilKey = nil, 0, false
+	c := s.conn
+	s.conn = nil
+	s.intentional = c != nil
+	s.mu.Unlock()
+	if c != nil {
+		c.Close() // interrupts a blocked Write in run()
+	}
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
 // run owns the recorder socket: dial with one second retries, write queued
 // messages, and after quit flush within one second then close.
 func (s *sink) run() {
@@ -150,6 +175,9 @@ write:
 					// H, C) and keeps the generation, so the pipeline does
 					// not re-send H/C as a duplicate.
 					conn = c
+					s.mu.Lock()
+					s.conn = c
+					s.mu.Unlock()
 					break
 				}
 				nextDial = time.Now().Add(time.Second)
@@ -161,16 +189,21 @@ write:
 		}
 		conn.SetWriteDeadline(time.Time{})
 		if _, err := conn.Write(m); err != nil {
-			log.Printf("%s: sink write: %v", s.cam, err)
 			conn.Close()
 			conn = nil
 			s.mu.Lock()
-			// The failed connection leaves the stream mid-GOP: a new
-			// connection must start again with H, C and a keyframe, so drop
-			// everything queued and bump the generation; the pipeline will
-			// re-send H/C before the next keyframe it delivers.
-			s.q, s.qbytes, s.dropUntilKey = nil, 0, false
-			s.gen++
+			s.conn = nil
+			intentional := s.intentional
+			s.intentional = false
+			if !intentional {
+				log.Printf("%s: sink write: %v", s.cam, err)
+				// The failed connection leaves the stream mid-GOP: a new
+				// connection must start again with H, C and a keyframe, so
+				// drop everything queued and bump the generation; the
+				// pipeline will re-send H/C before the next keyframe.
+				s.q, s.qbytes, s.dropUntilKey = nil, 0, false
+				s.gen++
+			}
 			s.mu.Unlock()
 		}
 	}

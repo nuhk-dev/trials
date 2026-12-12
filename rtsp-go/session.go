@@ -116,9 +116,6 @@ func (s *session) run(pl *pipeline) error {
 	if resp.code != 200 {
 		return fmt.Errorf("PLAY status %d", resp.code)
 	}
-	if pl.restart {
-		return nil // size changed before we even played; reconnect
-	}
 	return s.play(pl)
 }
 
@@ -132,9 +129,6 @@ func (s *session) play(pl *pipeline) error {
 	kaDue := lastRTP.Add(interval)
 	s.kaCseq = 0
 	for {
-		if pl.restart {
-			return nil
-		}
 		now := time.Now()
 		if !kaDue.After(now) {
 			if err := s.keepalive(); err != nil {
@@ -213,9 +207,6 @@ func (s *session) request(method, rawurl string, hdrs map[string]string, pl *pip
 			if fr != nil {
 				if err := pl.onInterleaved(fr.ch, fr.data); err != nil {
 					return nil, err
-				}
-				if pl.restart {
-					return nil, errors.New("frame size changed")
 				}
 				continue
 			}
