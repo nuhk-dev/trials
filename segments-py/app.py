@@ -1,6 +1,6 @@
 """segments — crash-safe fragmented-MP4 recorder for camera streams.
 
-The only third-party-free way to emit *exactly* the box layout the task asks
+The only dependency-free way to emit *exactly* the box layout the task asks
 for is to write the MP4 box bytes directly (fragmented MP4 writers such as
 PyAV/ffmpeg add styp/sidx boxes the spec forbids), so the box layer below is
 hand-written; everything else uses the standard library only.
@@ -8,6 +8,7 @@ hand-written; everything else uses the standard library only.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import itertools
 import json
@@ -29,8 +30,11 @@ FLUSH_BYTES = 1 << 20           # flush early once this much is buffered
 FULL_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EFBIG, errno.EXFULL})
 CAMERA_RE = re.compile(r"\A[a-z0-9-]{1,40}\Z")
 DOT_RE = re.compile(r"\A\.rec-(\d+)-(\d+)-(\d+)-(\d+)\Z")
-KEY_FLAGS = 0x02000000          # sample_depends_on=2, sync sample
-NONKEY_FLAGS = 0x01000001       # sample_depends_on=1, non-sync
+# ISO/IEC 14496-12 sample flags: bit 27 = sample_is_non_sync_sample,
+# bits 26-24 = sample_depends_on. A keyframe must have bit 27 clear, a
+# non-keyframe set, or readers (and the file check) see it as a sync sample.
+KEY_FLAGS = 0x02000000          # non_sync=0 (sync), sample_depends_on=2
+NONKEY_FLAGS = 0x09000000       # non_sync=1, sample_depends_on=1
 _PID = os.getpid()
 
 
@@ -76,7 +80,11 @@ def build_ftyp() -> bytes:
 
 def build_moov(width: int, height: int, sps: bytes, pps: bytes) -> bytes:
     """One-track fragmented-MP4 init segment: ftyp is separate."""
-    avcc = (bytes([1, sps[1], sps[2], sps[3], 0xE3, 0xE1]) + _u16(len(sps)) + sps
+    # AVCDecoderConfigurationRecord: 6 reserved bits + lengthSizeMinusOne(2)
+    # byte is 0xFF for 4-byte NAL lengths; numSPS byte keeps its reserved
+    # '111'. SPS profile bytes come from the SPS header (pad if very short).
+    prof = sps[1:4].ljust(3, b"\x00")
+    avcc = (bytes([1]) + prof + b"\xFF\xE1" + _u16(len(sps)) + sps
             + b"\x01" + _u16(len(pps)) + pps)
     name = b"segments"
     comp32 = bytes([len(name)]) + name + b"\x00" * (31 - len(name))
@@ -110,13 +118,13 @@ def build_fragment(seq: int, base: int, samples: list[tuple[int, int, int]]) -> 
     """moof for samples [(duration, size, sample_flags)]; data_offset lands on
     the mdat payload that the caller appends right after."""
     n = len(samples)
-    data_off = 92 + 12 * n  # start of the mdat payload that follows the moof
-    trun = bytearray(_fb(0, 0x000701) + _u32(n) + _u32(data_off))
-    for d, s, f in samples:
-        trun += _u32(d) + _u32(s) + _u32(f)
-    traf = _box(b"traf", _box(b"tfhd", _fb(0, 0x020000) + _u32(1))
-                + _box(b"tfdt", _fb(0) + _u32(base))
-                + _box(b"trun", bytes(trun)))
+    tfdt = (_box(b"tfdt", _fb(1) + struct.pack(">Q", base)) if base >= 1 << 32
+            else _box(b"tfdt", _fb(0) + _u32(base)))
+    trun_len = 8 + 12 + 12 * n
+    moof_len = 8 + 16 + 8 + 16 + len(tfdt) + trun_len
+    body = b"".join(_u32(d) + _u32(s) + _u32(f) for d, s, f in samples)
+    trun = _box(b"trun", _fb(0, 0x000701) + _u32(n) + _u32(moof_len + 8) + body)
+    traf = _box(b"traf", _box(b"tfhd", _fb(0, 0x020000) + _u32(1)) + tfdt + trun)
     mfhd = _box(b"mfhd", _fb(0) + _u32(seq))
     return _box(b"moof", mfhd + traf)
 
@@ -145,21 +153,19 @@ def parse_hello(body: bytes) -> tuple[str, int, int, int] | None:
 
 
 def parse_config(body: bytes) -> tuple[bytes, bytes] | None:
+    """SPS/PPS lengths must be >= 1 and cover the body exactly; the bytes
+    themselves are opaque (the spec puts no NAL-type requirement on them)."""
     if len(body) < 4:
         return None
     l1 = int.from_bytes(body[:2], "big")
-    if 2 + l1 + 2 > len(body):
+    if l1 == 0 or 2 + l1 + 2 > len(body):
         return None
     sps = body[2:2 + l1]
     rest = body[2 + l1:]
     l2 = int.from_bytes(rest[:2], "big")
-    if len(rest) != 2 + l2:
+    if l2 == 0 or len(rest) != 2 + l2:
         return None
     pps = rest[2:2 + l2]
-    if not sps or not pps or len(sps) < 4:
-        return None
-    if sps[0] & 0x1F != 7 or pps[0] & 0x1F != 8:
-        return None
     return sps, pps
 
 
@@ -324,6 +330,8 @@ class SegWriter:
         self.opened = True
 
     def append(self, data: bytes) -> bool:
+        if not self.opened:      # finished or discarded: never write again
+            return False
         try:
             if self.dirty:
                 os.ftruncate(self.fd, self.good)
@@ -340,11 +348,30 @@ class SegWriter:
         return True
 
     def fsync_data(self) -> bool:
+        if not self.opened:
+            return False
         try:
             os.fsync(self.fd)
             return True
         except OSError:
             return False
+
+    def fsync_dir(self) -> bool:
+        try:
+            dfd = os.open(self.camdir, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+            return True
+        except OSError:
+            return False
+
+    def _close_fd(self) -> None:
+        if self.opened:
+            with contextlib.suppress(OSError):
+                os.close(self.fd)
+            self.opened = False
 
     def finalize(self, final_name: str) -> bool:
         """fsync the data, then atomically rename into the segment name."""
@@ -364,6 +391,7 @@ class SegWriter:
         target = os.path.join(self.camdir, final_name)
         if os.path.exists(target):  # never change a named segment
             _ev("fin:exists")
+            self._close_fd()
             return False
         try:
             os.rename(self.path, target)
@@ -371,24 +399,18 @@ class SegWriter:
         except OSError:
             _ev("fin:rename")
             return False
-        self.opened = False
-        try:
-            dfd = os.open(self.camdir, os.O_RDONLY)
-            try:
-                os.fsync(dfd)  # the rename itself must survive a power cut
-            finally:
-                os.close(dfd)
-        except OSError:
-            pass
+        self._close_fd()
+        self.fsync_dir()  # the rename itself must survive a power cut
         return True
 
+    def discard(self) -> None:
+        """Drop a dot file that holds no complete fragment."""
+        self._close_fd()
+        with contextlib.suppress(OSError):
+            os.unlink(self.path)
+
     def close(self) -> None:
-        if self.opened:
-            try:
-                os.close(self.fd)
-            except OSError:
-                pass
-            self.opened = False
+        self._close_fd()
 
 
 @dataclass
@@ -425,7 +447,11 @@ class Segment:
 
 
 class CamConn:
-    """One camera connection's protocol + recording state machine."""
+    """One camera connection's protocol + recording state machine.
+
+    Every byte written to a segment goes through `_wlock`, so a timer flush,
+    a size-triggered flush and the close-time tail write can never interleave
+    two fragments or reuse an mfhd sequence number."""
 
     def __init__(self, srv: "Server", camera: str, epoch: int, width: int,
                  height: int, writer: asyncio.StreamWriter) -> None:
@@ -442,6 +468,7 @@ class CamConn:
         self._closed = False
         self._timer: asyncio.Task[None] | None = None
         self._flush_task: asyncio.Task[None] | None = None
+        self._wlock = asyncio.Lock()
         self._fsync_running = False
         self._fsync_dirty = False
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -547,12 +574,12 @@ class CamConn:
                       first_pts=pts, cfg=self.cfg_id, w=w)
         if not w.append(build_ftyp()
                         + build_moov(self.width, self.height, sps, pps)):
-            w.close()
-            try:
-                os.unlink(w.path)
-            except OSError:
-                pass
+            w.discard()
             return None
+        # make the dot file and its directory entry durable right away: a
+        # power cut must not lose the only copy of fragments already written
+        w.fsync_data()
+        w.fsync_dir()
         self.seg = seg
         return seg
 
@@ -569,11 +596,15 @@ class CamConn:
         seg = self.seg
         if seg is None or len(seg.pending) < 2:
             return
-        batch = seg.pending[:-1]
-        seg.pending = seg.pending[-1:]
-        seg.buf_bytes = 0
-        if await self._write_fragment(seg, batch):
-            self._kick_fsync()
+        async with self._wlock:
+            seg = self.seg  # re-check: close() may have taken it in between
+            if seg is None or len(seg.pending) < 2:
+                return
+            batch = seg.pending[:-1]
+            seg.pending = seg.pending[-1:]
+            seg.buf_bytes = 0
+            if await self._write_locked(seg, batch) and seg is self.seg:
+                self._kick_fsync()
 
     async def _timer_loop(self) -> None:
         try:
@@ -594,7 +625,9 @@ class CamConn:
         except asyncio.CancelledError:
             return
 
-    async def _write_fragment(self, seg: Segment, batch: list[Frame]) -> bool:
+    async def _write_locked(self, seg: Segment, batch: list[Frame]) -> bool:
+        """Append one moof+mdat; the caller must hold `_wlock` (or own the
+        segment outright, as the finalizer of a detached segment does)."""
         samples: list[tuple[int, int, int]] = [
             (f.dur if f.dur is not None else FALLBACK_DUR, len(f.data),
              KEY_FLAGS if f.key else NONKEY_FLAGS) for f in batch]
@@ -631,24 +664,28 @@ class CamConn:
             self._fsync_running = False
 
     async def _finalize(self, seg: Segment) -> None:
-        """Flush the committed tail, fsync, rename; retry while the disk is full."""
+        """Flush the committed tail, fsync, rename; retry while the disk is
+        full. Only ever touches a segment no live path can write to."""
         if seg.pending:
             tries = 0
             while seg.pending:
-                if await self._write_fragment(seg, seg.pending):
+                if await self._write_locked(seg, seg.pending):
                     seg.pending = []
                     break
                 tries += 1
                 if tries % 40 == 0:
                     _log(f"waiting for disk space to flush {seg.w.path}")
                 await asyncio.sleep(0.25)
+        if seg.frag_seq == 0:
+            seg.w.discard()      # nothing durable in it: no valid segment
+            return
         name = seg.final_name
         tries = 0
         while seg.w.opened:
             target = os.path.join(seg.w.camdir, name)
             if os.path.exists(target):
                 _log(f"refusing to overwrite existing {target}")
-                seg.w.close()
+                seg.w.discard()
                 return
             if await asyncio.to_thread(seg.w.finalize, name):
                 return
@@ -661,27 +698,34 @@ class CamConn:
         if self._closed:
             return
         self._closed = True
-        if self._timer is not None:
-            self._timer.cancel()
         if self._flush_task is not None:
-            self._flush_task.cancel()
-        for t in list(self._tasks):
-            t.cancel()
+            # let an in-flight flush finish: its worker thread completes the
+            # append regardless of cancellation, so cancelling here would let
+            # this method reuse the fragment's sequence number
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._flush_task
         seg = self.seg
         self.seg = None
         _ev(f"close:seg={'y' if seg else 'n'}")
         if seg is not None:
-            pending_failed = False
-            if seg.pending:
-                seg.pending[-1].dur = seg.fallback
-                if await self._write_fragment(seg, seg.pending):
-                    seg.pending = []
-                else:
-                    pending_failed = True
-            fin_ok = await asyncio.to_thread(seg.w.finalize, seg.final_name)
-            _ev(f"fin={'ok' if fin_ok else 'FAIL'}")
-            if pending_failed or not fin_ok:
-                self._spawn_finalizer(self._finalize(seg))
+            async with self._wlock:  # waits out any timer flush on this seg
+                wrote = not seg.pending
+                if seg.pending:
+                    seg.pending[-1].dur = seg.fallback
+                    wrote = await self._write_locked(seg, seg.pending)
+                    if wrote:
+                        seg.pending = []
+                if not wrote:
+                    self._spawn_finalizer(self._finalize(seg))
+                elif seg.frag_seq == 0:
+                    seg.w.discard()      # nothing durable in it at all
+                elif not await asyncio.to_thread(seg.w.finalize,
+                                                 seg.final_name):
+                    self._spawn_finalizer(self._finalize(seg))
+        if self._timer is not None:
+            self._timer.cancel()
+        for t in list(self._tasks):
+            t.cancel()
         # close without wait_closed(): awaiting it can block forever when we
         # end a connection the peer has not closed (camera replacement)
         try:

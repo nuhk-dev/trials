@@ -244,7 +244,9 @@ def test_structure_and_single_segment(tmp_path: Path) -> None:
         assert durs == [STEP] * 10  # last frame: connection end -> fallback
         flags = [f for _, _, f in frags[0]["samples"]]
         assert flags[0] == 0x02000000                      # keyframe: sync
-        assert all(f == 0x01000001 for f in flags[1:])     # others non-sync
+        # non-keyframes MUST set sample_is_non_sync_sample (bit 27), or every
+        # reader calls them sync samples
+        assert all(f == 0x09000000 for f in flags[1:])     # others non-sync
 
         # moov internals
         moov_pos = next(p for t, p, _ in boxes(data) if t == "moov")
@@ -256,7 +258,7 @@ def test_structure_and_single_segment(tmp_path: Path) -> None:
         j = data.index(b"hdlr")
         assert data[j + 12:j + 16] == b"vide"
         j = data.index(b"avcC") + 4  # index finds the type field; payload follows
-        avcc_exp = (bytes([1, SPS[1], SPS[2], SPS[3], 0xE3, 0xE1])
+        avcc_exp = (bytes([1, SPS[1], SPS[2], SPS[3], 0xFF, 0xE1])
                     + struct.pack(">H", len(SPS)) + SPS
                     + b"\x01" + struct.pack(">H", len(PPS)) + PPS)
         got = data[j:j + len(avcc_exp)]
@@ -274,6 +276,65 @@ def test_structure_and_single_segment(tmp_path: Path) -> None:
         # sample bytes equal the access units as sent
         mdat = data[data.index(b"mdat") + 4:]
         assert mdat == b"".join(frame_body(i * STEP, i == 0)[9:] for i in range(10))
+    asyncio.run(with_server(tmp_path, run))
+
+
+def test_sync_flags_match_key_flags(tmp_path: Path) -> None:
+    """A sample is a sync sample exactly when it is a keyframe, including
+    keyframes in the middle of a segment (cut only happens at +2 s)."""
+
+    async def run(port: int, vd: str) -> None:
+        c = await open_conn(port)
+        await c.hello()
+        await c.config()
+        keys = {0, 25 * STEP, 50 * STEP}            # key every second
+        await c.stream(0, 60, keys)                 # cut at frame 50 only
+        await c.shutdown()
+        await until(lambda: len(segment_files(vd)) == 2)
+        for name in segment_files(vd):
+            data = read_segment(vd, "cam1", name)
+            first = int(name.split("-")[0])
+            base_pts = (first - EPOCH) * 90
+            idx = 0
+            for fr in frag_summary(data):
+                for dur, size, flags in fr["samples"]:
+                    pts = base_pts + idx * STEP       # uniform 25 fps input
+                    assert (flags >> 27) & 1 == (0 if pts in keys else 1), (
+                        f"{name} sample {idx} sync flag")
+                    assert (flags >> 24) & 7 in (1, 2)
+                    idx += 1
+    asyncio.run(with_server(tmp_path, run))
+
+
+def test_mfhd_sequences_unique_under_flush_race(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Large frames trigger size-based flushes while the timer also flushes;
+    close() lands in the middle. No fragment may be written twice and mfhd
+    sequence numbers must rise strictly from 1."""
+
+    async def run(port: int, vd: str) -> None:
+        real = app.SegWriter.append
+
+        def slow_append(self: app.SegWriter, data: bytes) -> bool:
+            time.sleep(0.12)                        # runs in the worker thread
+            return real(self, data)
+
+        monkeypatch.setattr(app.SegWriter, "append", slow_append)
+        c = await open_conn(port)
+        await c.hello()
+        await c.config()
+        big = b"\x41" + b"\xCC" * 1_200_000
+        for i in range(6):
+            await c.send(b"F", frame_body(i * STEP, i == 0, [big]))
+        await c.shutdown()
+        await until(lambda: len(segment_files(vd)) >= 1, 15)
+        await asyncio.sleep(0.5)
+        names = segment_files(vd)
+        assert len(names) == 1 and dot_files(vd) == []
+        frags = frag_summary(read_segment(vd, "cam1", names[0]))
+        seqs = [f["seq"] for f in frags]
+        assert seqs == list(range(1, len(seqs) + 1)), seqs
+        assert sum(len(f["samples"]) for f in frags) == 6
     asyncio.run(with_server(tmp_path, run))
 
 
@@ -445,7 +506,13 @@ def test_malformed_closes(tmp_path: Path) -> None:
         msg(b"F", bytes([1]) + struct.pack(">Q", 0) + struct.pack(">I", 9) + b"\x65"),  # truncated NAL
         b"C" + struct.pack(">I", 5 * 1024 * 1024),         # body too long
         msg(b"C", config_body() + b"\x00"),                # trailing junk in C
-        msg(b"C", config_body(b"\x67\x42\x00", PPS)),      # SPS too short
+        msg(b"C", struct.pack(">H", 5) + b"\x67\x42\x00"   # SPS len 5, 3 bytes
+            + struct.pack(">H", len(PPS)) + PPS),
+        msg(b"C", struct.pack(">H", 2) + b"\x67\x42"),     # SPS, no PPS
+        msg(b"F", b"\x00" + struct.pack(">Q", 0) + struct.pack(">I", 3)
+            + b"abc" + b"ZZ"),                             # stray bytes after AU
+        msg(b"F", b"\x00" + struct.pack(">Q", 0) + struct.pack(">I", 9)
+            + b"abc"),                                     # NAL len 9, 3 bytes
     ]
 
     async def run(port: int, vd: str) -> None:
@@ -596,6 +663,13 @@ def test_kill_then_recover(tmp_path: Path) -> None:
         data = read_segment(vd, "cam1", names[0])
         boundary, total = app.scan_mp4(data)
         assert boundary == len(data)
+        # the recovered file must pass the checker's full structural check
+        frags = frag_summary(data)
+        assert [f["seq"] for f in frags] == list(range(1, len(frags) + 1))
+        all_samples = [s for f in frags for s in f["samples"]]
+        assert all_samples[0][2] == app.KEY_FLAGS      # first sample: keyframe
+        assert all(s[2] == app.NONKEY_FLAGS for s in all_samples[1:])
+        assert all(s[0] > 0 for s in all_samples)
         # frames sent more than 1 s before the kill must be present
         assert total >= 90_000 - 2 * STEP
     finally:
