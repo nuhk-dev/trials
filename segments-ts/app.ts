@@ -117,7 +117,9 @@ export function buildFragment(seq: number, base: number, samples: SampleDesc[], 
   const tb = new W();
   tb.u32(n).u32(dataOffset);
   for (const s of samples) tb.u32(s.dur).u32(s.size).u32(s.flags); // ISO order: duration, size, flags
-  const trun = fbox('trun', 0, 0x000001 | 0x000004 | 0x000100 | 0x000200, tb.buf());
+  // ISO/IEC 14496-12 trun flags: 0x000001 data-offset, 0x000100 sample-duration,
+  // 0x000200 sample-size, 0x000400 sample-flags (per-sample order: dur, size, flags).
+  const trun = fbox('trun', 0, 0x000001 | 0x000100 | 0x000200 | 0x000400, tb.buf());
   const traf = box('traf', Buffer.concat([tfhd, tfdt, trun]));
   const mfhd = fbox('mfhd', 0, 0, new W().u32(seq).buf());
   const moof = box('moof', Buffer.concat([mfhd, traf]));
@@ -142,7 +144,6 @@ class Seg {
   prevDur = -1;
   dirty = false;
   tempCreated = false;
-  dead = false; // temp file unusable (writes keep failing)
   done = false;
   pending: SampleIn[] = [];
   q: Promise<void> = Promise.resolve();
@@ -185,36 +186,43 @@ function flushPending(seg: Seg): void {
   const samples: SampleDesc[] = arr.map((f) => ({ dur: f.dur, flags: f.key ? SYNC_FLAGS : NONSYNC_FLAGS, size: f.data.length }));
   const payload = Buffer.concat(arr.map((f) => f.data));
   const base = Number(arr[0]!.pts - seg.firstPts);
-  const frag = buildFragment(++seg.seq, base, samples, payload);
+  const frag = buildFragment(seg.seq + 1, base, samples, payload);
+  seg.seq++;
   const sum = samples.reduce((a, s) => a + s.dur, 0);
   seg.prevDur = samples[samples.length - 1]!.dur;
   seg.queue(async () => {
-    if (seg.dead) { seg.seq--; return; }
     let fh = seg.fh;
     try {
       if (fh === null) {
         await mkdir(seg.dir, { recursive: true });
-        fh = await open(seg.tempPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_APPEND);
+        if (seg.tempCreated) {
+          // A fragment write failed before; reopen the existing file and append.
+          try {
+            fh = await open(seg.tempPath, fs.constants.O_WRONLY);
+            const st = await fh.stat();
+            if (st.size > 0) seg.goodLen = st.size;
+            else { try { await fh.close(); } catch { /* ignore */ } fh = null; }
+          } catch { fh = null; }
+        }
+        if (fh === null) {
+          fh = await open(seg.tempPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_APPEND);
+          seg.tempCreated = true;
+          seg.goodLen = 0;
+          await writeAll(seg, fh, Buffer.concat([FTYP, seg.moov]));
+        }
         seg.fh = fh;
-        seg.tempCreated = true;
-        seg.goodLen = 0;
-        await writeAll(seg, fh, Buffer.concat([FTYP, seg.moov]));
       }
       await writeAll(seg, fh, frag);
       seg.written += arr.length;
       seg.totalDur += sum;
     } catch {
       // Disk problem: the frames of this fragment are lost, nothing else.
-      if (fh) {
-        try {
-          await fh.truncate(seg.goodLen);
-        } catch {
-          seg.dead = true;
-          try { await fh.close(); } catch { /* ignore */ }
-          if (seg.fh === fh) seg.fh = null;
-        }
-      } else {
-        seg.dead = true;
+      // Un-consume the sequence number and cut the file back to the last
+      // complete box so the next attempt appends at a box boundary.
+      seg.seq--;
+      const f = seg.fh;
+      if (f !== null) {
+        try { await f.truncate(seg.goodLen); } catch { /* ignore */ }
       }
     }
   });
@@ -289,7 +297,10 @@ class Parser {
   private have = 0;
   private buf: Buffer = Buffer.alloc(0);
 
-  feed(c: Buffer): Msg[] {
+  // Parses as far as possible; `bad` means the connection must be ended, but
+  // messages completed before the offending bytes are still returned, so a
+  // frame sent in the same chunk as the bad bytes is not lost.
+  feed(c: Buffer): { msgs: Msg[]; bad: boolean } {
     const out: Msg[] = [];
     let i = 0;
     while (i < c.length) {
@@ -297,7 +308,7 @@ class Parser {
         while (i < c.length && this.hdr.length < 5) this.hdr.push(c[i++] as number);
         if (this.hdr.length < 5) break;
         const len = (((this.hdr[1] as number) << 24) | ((this.hdr[2] as number) << 16) | ((this.hdr[3] as number) << 8) | (this.hdr[4] as number)) >>> 0;
-        if (len > MAX_BODY) throw new Error('body too long');
+        if (len > MAX_BODY) return { msgs: out, bad: true };
         const t = this.hdr[0] as number;
         this.hdr = [];
         this.t = t;
@@ -321,7 +332,7 @@ class Parser {
         }
       }
     }
-    return out;
+    return { msgs: out, bad: false };
   }
 }
 
@@ -415,7 +426,7 @@ function onFrame(cam: Cam, b: Buffer): boolean {
     finalize(cam.seg, 'jump');
     cam.seg = null;
   }
-  if (jump) return true;
+  if (jump && !key) return true; // ends the segment; a keyframe may start a new one
 
   let seg = cam.seg;
   if (seg !== null) {
@@ -452,8 +463,7 @@ function conn(sock: net.Socket): void {
   };
   sock.on('data', (c: Buffer) => {
     if (done) return;
-    let msgs: Msg[];
-    try { msgs = parser.feed(c); } catch { stop(); return; }
+    const { msgs, bad } = parser.feed(c);
     for (const m of msgs) {
       const ok = m.t === 0x48 ? onHello(cam, m.body)
         : m.t === 0x43 ? onConfig(cam, m.body)
@@ -461,6 +471,7 @@ function conn(sock: net.Socket): void {
             : false;
       if (!ok) { stop(); return; }
     }
+    if (bad) { stop(); return; }
   });
   sock.on('end', () => {
     if (done) return;
@@ -504,12 +515,13 @@ function parseMoof(b: Buffer): { n: number; dur: number } | null {
           const n = b.readUInt32BE(q);
           q += 4;
           if (flags & 0x000001) q += 4; // data offset
+          if (flags & 0x000004) q += 4; // first sample flags
           let dur = 0;
           for (let i = 0; i < n; i++) {
-            if (flags & 0x000004) { dur += b.readUInt32BE(q); q += 4; } // duration
+            if (flags & 0x000100) { dur += b.readUInt32BE(q); q += 4; } // duration
             if (flags & 0x000200) q += 4; // size
-            if (flags & 0x000100) q += 4; // flags
-            if (flags & 0x000400) q += 4; // composition offset
+            if (flags & 0x000400) q += 4; // flags
+            if (flags & 0x000800) q += 4; // composition offset
           }
           return { n, dur };
         }

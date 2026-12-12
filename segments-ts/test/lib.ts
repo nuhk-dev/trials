@@ -164,13 +164,14 @@ export function parseMoof(buf: Buffer, moof: Box): { seq: number; tfdt: number; 
   const count = buf.readUInt32BE(off); off += 4;
   let dataOffset = -1;
   if (flags & 0x000001) { dataOffset = buf.readUInt32BE(off); off += 4; }
-  assert.ok(!(flags & 0x000800), 'no first-sample-flags');
-  assert.ok(!(flags & 0x000400), 'no composition offsets');
+  // spec flags: 0x000004 first-sample-flags, 0x000100 duration, 0x000200 size, 0x000400 flags, 0x000800 composition
+  assert.ok(!(flags & 0x000004), 'no first-sample-flags');
+  assert.ok(!(flags & 0x000800), 'no composition offsets');
   const samples: Trun['samples'] = [];
   for (let i = 0; i < count; i++) {
-    const dur = flags & 0x000004 ? buf.readUInt32BE(off) : 0; if (flags & 0x000004) off += 4;
+    const dur = flags & 0x000100 ? buf.readUInt32BE(off) : 0; if (flags & 0x000100) off += 4;
     const size = flags & 0x000200 ? buf.readUInt32BE(off) : 0; if (flags & 0x000200) off += 4;
-    const flagsS = flags & 0x000100 ? buf.readUInt32BE(off) : 0; if (flags & 0x000100) off += 4;
+    const flagsS = flags & 0x000400 ? buf.readUInt32BE(off) : 0; if (flags & 0x000400) off += 4;
     samples.push({ dur, flags: flagsS, size });
   }
   assert.equal(off, trunBox.start + trunBox.size, 'trun body consumed');
