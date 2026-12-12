@@ -761,3 +761,232 @@ async fn size_change_switches_recorder_connection() {
     assert_eq!(f[0], 1);
     assert_eq!(u64::from_be_bytes(f[1..9].try_into().unwrap()), 7200);
 }
+
+// ---------------------------------------------------------------------------
+// Large-frame stream helpers: FU-A fragmented frames so the queue grows past
+// the 8 MB budget while the recorder is not reading.
+// ---------------------------------------------------------------------------
+
+/// Send one access unit as FU-A fragments; marker on the last packet.
+/// Returns the next sequence number.
+async fn send_big_frame(
+    s: &mut TcpStream,
+    seq: u16,
+    ts: u32,
+    ssrc: u32,
+    key: bool,
+    size: usize,
+) -> u16 {
+    let t: u8 = if key { 5 } else { 1 };
+    let body = vec![0u8; size];
+    let frags: Vec<&[u8]> = body.chunks(15_000).collect();
+    let n = frags.len();
+    for (i, part) in frags.iter().enumerate() {
+        let mut p = vec![0x60u8 | 28u8];
+        let mut f = t;
+        if i == 0 {
+            f |= 0x80;
+        }
+        if i == n - 1 {
+            f |= 0x40;
+        }
+        p.push(f);
+        p.extend_from_slice(part);
+        let last = i == n - 1;
+        send_il(s, 0, &rtp(96, seq + i as u16, ts, ssrc, last, &p)).await;
+    }
+    seq + n as u16
+}
+
+fn pts_of(body: &[u8]) -> u64 {
+    u64::from_be_bytes(body[1..9].try_into().unwrap())
+}
+fn key_of(body: &[u8]) -> bool {
+    body[0] & 1 == 1
+}
+
+/// The stream both tests use: `frames` frames of `size` bytes, key every 25.
+async fn stream_frames(s: &mut TcpStream, ts0: u32, frames: usize, size: usize, gap: u64) {
+    let mut seq = 0u16;
+    for i in 0..frames {
+        let key = i % 25 == 0;
+        let sz = if key { size } else { size / 2 };
+        seq = send_big_frame(s, seq, ts0 + (i as u32) * 3600, 0x99, key, sz).await;
+        tokio::time::sleep(Duration::from_millis(gap)).await;
+    }
+}
+
+/// Read a recorder stream where the reader pauses for `pause` after H and C.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_recorder_stays_in_sync() {
+    let cam_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cam_addr = cam_l.local_addr().unwrap();
+    let sink_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink_l.local_addr().unwrap().to_string();
+
+    let sps = test_sps();
+    let pps = vec![0x68u8, 0x01];
+    let sdp = sdp_for(&sps, &pps);
+    let sdp_c = sdp.clone();
+
+    let frames = 200usize;
+    let cam_task = tokio::spawn(async move {
+        let (mut s, _fr) = plain_camera_handshake(&cam_l, &sdp_c).await;
+        let ntp: u64 = 3443556690u64 << 32;
+        let ts0 = 2_000_000_000u32;
+        send_il(&mut s, 1, &sender_report(0x99, ntp, ts0)).await;
+        stream_frames(&mut s, ts0, frames, 160_000, 10).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        drop(s);
+    });
+    let sink_task = tokio::spawn(async move {
+        let (mut s, _) = sink_l.accept().await.unwrap();
+        // take the first few messages so the prefix is definitely written
+        // out, then stall the writer, then drain.
+        let mut msgs = Vec::new();
+        for _ in 0..4 {
+            let mut hdr = [0u8; 5];
+            assert!(read_exact_or_eof(&mut s, &mut hdr).await);
+            let n = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+            let mut body = vec![0u8; n];
+            assert!(read_exact_or_eof(&mut s, &mut body).await);
+            msgs.push((hdr[0], body));
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        msgs.extend(read_msgs_until_eof(&mut s).await);
+        msgs
+    });
+
+    let h = tokio::spawn(app::camera::run(
+        Camera {
+            camera: "slow".into(),
+            url: format!("rtsp://{}", cam_addr),
+            username: String::new(),
+            password: String::new(),
+        },
+        sink_addr,
+    ));
+
+    let msgs = tokio::time::timeout(Duration::from_secs(30), sink_task)
+        .await
+        .expect("timeout")
+        .unwrap();
+    h.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(5), cam_task).await;
+
+    let kinds: Vec<u8> = msgs.iter().map(|(t, _)| *t).collect();
+    // exactly one H and one C, then only frames
+    assert_eq!(&kinds[..2], b"HC", "kinds: {:?}", kinds);
+    assert!(
+        kinds[2..].iter().all(|k| *k == b'F'),
+        "extra H/C mid-stream: {:?}",
+        kinds
+    );
+    // pts strictly increasing by whole frames; the last frame of the stream
+    // must arrive (the recorder resumes after the stall).
+    let pts: Vec<u64> = msgs[2..].iter().map(|(_, b)| pts_of(b)).collect();
+    for w in pts.windows(2) {
+        assert!(w[1] > w[0], "pts not increasing: {:?}", w);
+        assert_eq!(w[1] % 3600, 0);
+    }
+    assert_eq!(*pts.last().unwrap(), (frames as u64 - 1) * 3600);
+    // every dropped run must resume on a keyframe
+    for w in pts.windows(2) {
+        if w[1] - w[0] > 3600 {
+            let idx = 2 + pts.iter().position(|p| *p == w[1]).unwrap();
+            assert!(key_of(&msgs[idx].1), "gap resumed on a non-keyframe");
+        }
+    }
+    assert!(pts.len() < frames, "trim never fired: queue was over budget");
+}
+
+// ---------------------------------------------------------------------------
+// The recorder is not listening at PLAY; the program must connect within 2.5
+// s of it starting to listen, with exactly one H and no duplicate prefix.
+// ---------------------------------------------------------------------------
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recorder_down_then_back() {
+    let cam_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cam_addr = cam_l.local_addr().unwrap();
+    // grab a port, close it, hand the address to the app; bind it later
+    let tmp_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = tmp_l.local_addr().unwrap().to_string();
+    drop(tmp_l);
+
+    let sps = test_sps();
+    let pps = vec![0x68u8, 0x01];
+    let sdp = sdp_for(&sps, &pps);
+    let sdp_c = sdp.clone();
+
+    let frames = 400usize;
+    let cam_task = tokio::spawn(async move {
+        let (mut s, _fr) = plain_camera_handshake(&cam_l, &sdp_c).await;
+        let ntp: u64 = 3443556690u64 << 32;
+        let ts0 = 3_000_000_000u32;
+        send_il(&mut s, 1, &sender_report(0x77, ntp, ts0)).await;
+        stream_frames(&mut s, ts0, frames, 160_000, 10).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        drop(s);
+    });
+    let sink_addr2 = sink_addr.clone();
+    let sink_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(2600)).await;
+        let l = TcpListener::bind(&sink_addr2.parse::<std::net::SocketAddr>().unwrap()).await;
+        let l = match l {
+            Ok(l) => l,
+            Err(e) => panic!("cannot rebind {}: {}", sink_addr2, e),
+        };
+        let t = tokio::time::Instant::now();
+        let (mut s, _) = l.accept().await.unwrap();
+        let connected = t.elapsed();
+        let msgs = read_msgs_until_eof(&mut s).await;
+        // no second connection should arrive
+        let second = tokio::time::timeout(Duration::from_millis(2500), l.accept()).await;
+        assert!(second.is_err(), "a second recorder connection appeared");
+        (connected, msgs)
+    });
+
+    let h = tokio::spawn(app::camera::run(
+        Camera {
+            camera: "down".into(),
+            url: format!("rtsp://{}", cam_addr),
+            username: String::new(),
+            password: String::new(),
+        },
+        sink_addr,
+    ));
+
+    let (connected, msgs) = tokio::time::timeout(Duration::from_secs(30), sink_task)
+        .await
+        .expect("timeout")
+        .unwrap();
+    h.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(5), cam_task).await;
+
+    assert!(
+        connected < Duration::from_millis(2500),
+        "recorder connection late: {:?}",
+        connected
+    );
+    let kinds: Vec<u8> = msgs.iter().map(|(t, _)| *t).collect();
+    assert_eq!(kinds[0], b'H', "first message: {:?}", kinds[0] as char);
+    assert_eq!(kinds[1], b'C', "second message: {:?}", kinds);
+    assert!(
+        kinds[2..].iter().all(|k| *k == b'F'),
+        "duplicate prefix mid-stream: {:?}",
+        kinds
+    );
+    let pts: Vec<u64> = msgs[2..].iter().map(|(_, b)| pts_of(b)).collect();
+    for w in pts.windows(2) {
+        assert!(w[1] > w[0]);
+    }
+    // the newest frames must all arrive once the recorder is up
+    assert_eq!(*pts.last().unwrap(), (frames as u64 - 1) * 3600);
+    assert!(pts.len() < frames, "trim never fired: over-budget frames kept");
+    for w in pts.windows(2) {
+        if w[1] - w[0] > 3600 {
+            let idx = 2 + pts.iter().position(|p| *p == w[1]).unwrap();
+            assert!(key_of(&msgs[idx].1), "gap resumed on a non-keyframe");
+        }
+    }
+}
