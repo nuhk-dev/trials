@@ -298,7 +298,7 @@ func TestPipelineGapKeepsCompleteFrame(t *testing.T) {
 	if len(fs) != 2 {
 		t.Fatalf("complete frame lost or gap handling wrong: %d", len(fs))
 	}
-	_, pts, _ := decodeF(t, fs[1].body)
+	_, pts, _ := decodeF(t, fs[1])
 	if pts != 100 {
 		t.Fatalf("second frame pts %d want 100", pts)
 	}

@@ -74,7 +74,7 @@ func (fc *fakeCamera) handle(c net.Conn) {
 				"a=control:aggregate\r\n" +
 				"m=video 0 RTP/AVP 96\r\n" +
 				"a=rtpmap:96 H264/90000\r\n" +
-				"a=fmtp:96 sprop-parameter-sets=" + b64(sps320()) + "," + b64([]byte{0x68, 0xCE, 0x3C, 0x80}) + "\r\n" +
+				"a=fmtp:96 sprop-parameter-sets=" + base64.StdEncoding.EncodeToString(sps320()) + "," + base64.StdEncoding.EncodeToString([]byte{0x68, 0xCE, 0x3C, 0x80}) + "\r\n" +
 				"a=control:trackID=0\r\n"
 			hdr := fmt.Sprintf("RTSP/1.0 200 OK\r\nCSeq: %s\r\nContent-Type: application/sdp\r\nContent-Base: %s\r\nContent-Length: %d\r\n\r\n",
 				msg.header("CSeq"), fc.url(), len(sdp))
