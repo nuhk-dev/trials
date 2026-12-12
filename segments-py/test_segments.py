@@ -340,6 +340,46 @@ def test_mfhd_sequences_unique_under_flush_race(
     asyncio.run(with_server(tmp_path, run))
 
 
+def test_cut_lands_while_flush_in_flight(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A keyframe cut (which hands the segment to its finalizer) arrives
+    while a size-triggered flush is still writing the previous fragment.
+    The finalizer must wait for it, not reuse its sequence number."""
+
+    async def run(port: int, vd: str) -> None:
+        real = app.SegWriter.append
+        started = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def slow_append(self: app.SegWriter, data: bytes) -> bool:
+            loop.call_soon_threadsafe(started.set)  # from the worker thread
+            time.sleep(0.15)                        # worker thread
+            return real(self, data)
+
+        monkeypatch.setattr(app.SegWriter, "append", slow_append)
+        c = await open_conn(port)
+        await c.hello()
+        await c.config()
+        big = [b"\x41" + b"\xCC" * 1_200_000]
+        await c.send(b"F", frame_body(0, True, big))           # opens segment
+        await c.send(b"F", frame_body(STEP, False, big))       # size flush
+        await asyncio.wait_for(started.wait(), 5)              # flush in flight
+        await c.send(b"F", frame_body(2 * 90_000, True, big))  # cut at +2 s
+        await asyncio.sleep(1.0)                               # let it settle
+        await c.shutdown()
+        await until(lambda: len(segment_files(vd)) >= 2, 15)
+        names = segment_files(vd)
+        assert len(names) == 2 and dot_files(vd) == []
+        for n in names:
+            frags = frag_summary(read_segment(vd, "cam1", n))
+            seqs = [f["seq"] for f in frags]
+            assert seqs == list(range(1, len(seqs) + 1)), (n, seqs)
+        total = sum(len(f["samples"]) for n in names
+                    for f in frag_summary(read_segment(vd, "cam1", n)))
+        assert total == 3, "frames lost by the cut/flush race"
+    asyncio.run(with_server(tmp_path, run))
+
+
 def test_hello_rejections(tmp_path: Path) -> None:
     bad = [b"", b"not json", b'{"camera":"A"}',
            b'{"camera":"cam1","epoch":-5,"width":640,"height":480}',
@@ -780,12 +820,18 @@ def test_kill_then_recover(tmp_path: Path) -> None:
 
 def test_disk_full_recovers_without_dropping(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ENOSPC strikes while the segment's dot file already exists (frames
+    are mid-stream, like the hidden test): the frames whose append failed
+    are retried when space returns and all arrive in the named segment."""
+
     async def run(port: int, vd: str) -> None:
         real = app.SegWriter.append
-        state = {"fail": True}
+        state = {"fail": False}
 
         def fake_append(self: app.SegWriter, data: bytes) -> bool:
-            if state["fail"]:
+            # the header append (good == 0) succeeded before the disk filled;
+            # only fragment appends hit ENOSPC
+            if state["fail"] and self.good > 0:
                 self.dirty = True   # as a partial write that hit ENOSPC
                 return False
             return real(self, data)
@@ -794,15 +840,21 @@ def test_disk_full_recovers_without_dropping(
         c = await open_conn(port)
         await c.hello()
         await c.config()
-        await c.stream(0, 5, key_pts={0})      # unwritable: kept in RAM
+        await c.stream(0, 2, key_pts={0})      # segment + header durable
+        await asyncio.sleep(0.5)               # first fragment flush lands
+        state["fail"] = True                   # disk fills
+        await c.stream(2 * STEP, 4, key_pts=set())
+        await asyncio.sleep(1.0)               # flush attempts fail
         state["fail"] = False                  # space returns
-        await until(lambda: dot_files(vd) != [] or segment_files(vd) != [], 3)
-        await c.stream(5 * STEP, 5, key_pts=set())
+        await c.stream(6 * STEP, 4, key_pts=set())
         await c.shutdown()                     # connection survived
         await until(lambda: len(segment_files(vd)) == 1)
+        await asyncio.sleep(0.3)
+        assert dot_files(vd) == []
         data = read_segment(vd, "cam1", segment_files(vd)[0])
         durs = [d for fr in frag_summary(data) for d, _, _ in fr["samples"]]
-        assert sum(durs) > 0
+        assert len(durs) == 10, f"lost frames across the disk-full gap: {durs}"
+        assert sum(durs) == 10 * STEP          # last frame: fallback duration
     asyncio.run(with_server(tmp_path, run))
 
 

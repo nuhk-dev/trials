@@ -872,8 +872,13 @@ def main() -> None:
     # the brief calls the data disk $VIDEO_DIR; the runner exports it as
     # DATA_DIR — accept either, VIDEO_DIR wins when both are set.
     video_dir = os.environ.get("VIDEO_DIR") or os.environ["DATA_DIR"]
-    os.makedirs(video_dir, exist_ok=True)
-    recover(video_dir)
+    try:
+        os.makedirs(video_dir, exist_ok=True)
+        recover(video_dir)
+    except OSError as exc:
+        # never block the listener on the data disk; recording degrades
+        # (ENOSPC-style retry loops) or no-ops until the disk is usable
+        _log(f"startup with {video_dir}: {exc}")
 
     async def _amain() -> None:
         server = await serve(port, video_dir)
