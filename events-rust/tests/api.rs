@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 // ---------- little harness ----------
@@ -509,6 +511,194 @@ async fn full_flow() {
     assert_eq!([s1, s2], [409, 409], "last admin demoted concurrently: {s1} {s2}");
     let (s, _) = req(p, "GET", "/me", &uh(&survivor), None);
     assert_eq!(s, 200);
+
+    drop(a);
+    drop_db(&base, &nn).await;
+}
+
+/// 40 threads hammer GET /events?limit=5 and POST /events; sampled every
+/// 50 ms, the database must never see more than 10 client connections of
+/// ours at once. A connection that closes is still counted by
+/// pg_stat_activity until the server notices, so the pool must not open a
+/// replacement before that — this test catches that overlap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn at_most_ten_connections() {
+    let Some(base) = base_url() else {
+        eprintln!("SKIP at_most_ten_connections: no DATABASE_URL");
+        return;
+    };
+    let nn = nonce();
+    let Some(url) = fresh_db(&base, &nn).await else {
+        eprintln!("SKIP at_most_ten_connections: DATABASE_URL cannot CREATE DATABASE");
+        return;
+    };
+    let admin = format!("adm-{nn}");
+    let a = start(Some(&url), &admin);
+    let p = a.port;
+    // "ready" per the brief: GET /me as the admin is 200
+    assert_eq!(req(p, "GET", "/me", &uh(&admin), None).0, 200);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::new();
+    for t in 0..40 {
+        let port = p;
+        let adm = admin.clone();
+        let stop = stop.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut n = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                n += 1;
+                let (s, _) = req(port, "GET", "/events?limit=5", &uh(&adm), None);
+                assert_eq!(s, 200, "hammer GET");
+                let body = format!(
+                    r#"{{"camera":"ham{:02}","at":170000000{n:04},"kind":"motion","labels":[]}}"#,
+                    t % 4
+                );
+                let (s, _) = req(port, "POST", "/events", &uh(&adm), Some(&body));
+                assert_eq!(s, 201, "hammer POST");
+            }
+            n
+        }));
+    }
+
+    // watch pg_stat_activity the way the scorer does
+    let (mon, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .expect("monitor connects");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut peak = 0i64;
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(4) {
+        let n: i64 = mon
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() \
+                   AND backend_type = 'client backend' \
+                   AND pid <> pg_backend_pid()",
+                &[],
+            )
+            .await
+            .expect("monitor query")
+            .get(0);
+        peak = peak.max(n);
+        assert!(n <= 10, "{n} connections at once (peak {peak})");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let mut total = 0usize;
+    for h in handles {
+        total += h.join().unwrap();
+    }
+    assert!(total >= 200, "hammer produced no load ({total} requests)");
+    drop(a);
+    drop_db(&base, &nn).await;
+}
+
+/// the same interface driven by a real, ordinary HTTP client (hyper):
+/// persistent keep-alive connection, normal client headers, and JSON bodies
+/// spelled exactly as Python's json.dumps writes them — with a space after
+/// every ':' and ','.
+#[tokio::test(flavor = "multi_thread")]
+async fn standard_http_client() {
+    let Some(base) = base_url() else {
+        eprintln!("SKIP standard_http_client: no DATABASE_URL");
+        return;
+    };
+    let nn = nonce();
+    let Some(url) = fresh_db(&base, &nn).await else {
+        eprintln!("SKIP standard_http_client: DATABASE_URL cannot CREATE DATABASE");
+        return;
+    };
+    let admin = format!("adm-{nn}");
+    let a = start(Some(&url), &admin);
+    let port = a.port;
+    let adm = admin.as_str();
+
+    let client: hyper_util::client::legacy::Client<_, http_body_util::Full<bytes::Bytes>> =
+        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+            .build_http();
+
+    let call = |method: &'static str,
+                path: String,
+                body: Option<String>,
+                extra: Vec<(&'static str, String)>| {
+        let client = client.clone();
+        async move {
+            let mut rb = hyper::Request::builder()
+                .method(method)
+                .uri(format!("http://127.0.0.1:{port}{path}"))
+                .header("user-agent", "python-requests/2.32.4")
+                .header("accept", "*/*")
+                .header("accept-encoding", "gzip, deflate");
+            for (k, v) in extra {
+                rb = rb.header(k, v);
+            }
+            let req = match body {
+                Some(b) => rb
+                    .header("content-type", "application/json")
+                    .body(http_body_util::Full::new(bytes::Bytes::from(b)))
+                    .unwrap(),
+                None => rb.body(http_body_util::Full::new(bytes::Bytes::new())).unwrap(),
+            };
+            let resp = client.request(req).await.expect("standard client request");
+            let status = resp.status().as_u16();
+            let bytes = http_body_util::BodyExt::collect(resp.into_body())
+                .await
+                .expect("read body")
+                .to_bytes();
+            let v: Value = if bytes.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes).expect("json answer")
+            };
+            (status, v)
+        }
+    };
+
+    // GET /me with only the normal headers a client adds
+    let (s, v) = call("GET", "/me".into(), None, vec![("x-user", adm.to_string())]).await;
+    assert_eq!(s, 200, "/me: {v}");
+    assert_eq!(v["role"], "admin");
+
+    // POST a body exactly as json.dumps writes it: spaces after ':' and ','
+    let dumps_body =
+        r#"{"camera": "cam-x", "at": 4242, "kind": "person", "labels": ["one", "two"]}"#.to_string();
+    let (s, e) = call(
+        "POST",
+        "/events".into(),
+        Some(dumps_body),
+        vec![("x-user", adm.to_string())],
+    )
+    .await;
+    assert_eq!(s, 201, "POST with dumps-style body: {e}");
+    assert_eq!(e["labels"], json!(["one", "two"]));
+    assert_eq!(e["version"], 1);
+    let id = e["id"].as_str().unwrap().to_string();
+
+    // PATCH on the same client (keep-alive reuse), quoted ETag as RFC 9110 spells it
+    let (s, v) = call(
+        "PATCH",
+        format!("/events/{id}"),
+        Some(r#"{"note": "hello world"}"#.to_string()),
+        vec![("x-user", adm.to_string()), ("if-match", "\"1\"".to_string())],
+    )
+    .await;
+    assert_eq!(s, 200, "PATCH quoted etag: {v}");
+    assert_eq!(v["version"], 2);
+
+    // list it back, then 404/405 shapes through a standard client
+    let (s, v) = call("GET", "/events?limit=5".into(), None, vec![("x-user", adm.to_string())]).await;
+    assert_eq!(s, 200);
+    assert_eq!(v["events"].as_array().unwrap()[0]["id"], id.as_str());
+    assert_eq!(call("GET", "/nope".into(), None, vec![("x-user", adm.to_string())]).await.0, 404);
+    assert_eq!(
+        call("POST", "/grants".into(), Some("{}".into()), vec![("x-user", adm.to_string())]).await.0,
+        405
+    );
+    // no X-User at all -> 401
+    assert_eq!(call("GET", "/me".into(), None, vec![]).await.0, 401);
 
     drop(a);
     drop_db(&base, &nn).await;

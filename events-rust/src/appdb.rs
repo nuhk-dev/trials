@@ -2,6 +2,13 @@
 //! per-request deadline wrapper, schema bootstrap, and the caller context
 //! (role + grants) read fresh on every request so user/grant changes apply
 //! to the next request instantly, in every running copy.
+//!
+//! The invariant behind the bound: every open connection owns one of the 10
+//! semaphore permits for its whole life, and a permit is handed back only
+//! once the connection's server-side backend is confirmed gone — a client
+//! that drops a connection is still counted by pg_stat_activity until the
+//! server notices, so the permit (the right to open a replacement) waits
+//! for that. Connections are therefore never opened and closed at once.
 
 use crate::error::{App, R};
 use crate::validate::Role;
@@ -13,6 +20,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 pub struct State {
@@ -61,15 +69,27 @@ pub const ENSURE_ADMIN_SQL: &str = "INSERT INTO users (id, role) \
 
 // ---------- bounded pool ----------
 
-struct DbInner {
-    url: String,
-    slots: Arc<Semaphore>, // at most 10 live connections, ever
-    idle: Mutex<Vec<tokio_postgres::Client>>,
+/// one connection with everything that must live exactly as long as the
+/// backend it opens can still be counted: its permit and its driver task.
+struct Idle {
+    client: tokio_postgres::Client,
+    /// this connection's server-side pid, to confirm the server let it go
+    pid: Option<i32>,
+    permit: OwnedSemaphorePermit,
+    task: JoinHandle<()>,
 }
 
-/// A pool of at most 10 PostgreSQL connections, created lazily, reused while
-/// valid, and discarded the moment they turn bad or a request gives up on
-/// them — so a database that comes back is picked up without a restart.
+struct DbInner {
+    url: String,
+    slots: Arc<Semaphore>, // 10 permits, one held per open connection
+    idle: Mutex<Vec<Idle>>,
+}
+
+/// A pool of at most 10 PostgreSQL connections, created lazily and reused
+/// while valid — with no liveness probe on healthy reuse. A connection that
+/// turns out broken, or whose request gave up on it, is reaped (see `reap`)
+/// instead of reused; the next request opens a fresh one, so a database that
+/// comes back is picked up without a restart.
 pub struct Pool {
     inner: Arc<DbInner>,
 }
@@ -86,79 +106,148 @@ impl Pool {
     }
 
     async fn get(&self) -> Result<Pooled, ()> {
+        if let Some(entry) = self.inner.idle.lock().unwrap().pop() {
+            return Ok(Pooled {
+                inner: self.inner.clone(),
+                entry: Some(entry),
+            });
+        }
+        // A fresh connection starts only on a free permit, and a permit is
+        // free only once its old connection's backend is gone — so the
+        // server never counts more than 10 of our backends at once.
         let permit = self.inner.slots.clone().acquire_owned().await.map_err(|_| ())?;
-        // reuse an idle connection, checking (cheaply, bounded) that it is
-        // still alive; a dead one is closed by dropping it here
-        for _ in 0..3 {
-            let Some(mut c) = self.inner.idle.lock().unwrap().pop() else {
-                break;
-            };
-            if alive(&mut c, Duration::from_millis(200)).await {
-                return Ok(Pooled {
-                    permit,
-                    inner: self.inner.clone(),
-                    client: Some(c),
-                });
+        match connect(&self.inner.url, permit).await {
+            Ok(entry) => Ok(Pooled {
+                inner: self.inner.clone(),
+                entry: Some(entry),
+            }),
+            // a connect that never became a backend releases its permit
+            Err(_) => Err(()),
+        }
+    }
+}
+
+async fn connect(url: &str, permit: OwnedSemaphorePermit) -> Result<Idle, ()> {
+    let (client, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+        .await
+        .map_err(|_| ())?;
+    let task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    // remembering the pid only makes closing confirmable; failing to learn
+    // it (a connection already dying) just releases its permit early, as
+    // that backend is going away anyway
+    let pid = client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .ok()
+        .map(|r| r.get(0));
+    Ok(Idle {
+        client,
+        pid,
+        permit,
+        task,
+    })
+}
+
+/// Closes `e` hard, and only then gives its permit back — after confirming
+/// through any idle connection that the server no longer counts the backend
+/// `e` was (or after a bounded wait). Runs on its own task holding the
+/// permit, so no replacement connection can overlap the dying backend in
+/// pg_stat_activity.
+fn reap(inner: Arc<DbInner>, e: Idle) {
+    tokio::spawn(async move {
+        let Idle {
+            client,
+            pid,
+            permit,
+            task,
+        } = e;
+        // close for real: a driver task parked on a socket with a query in
+        // flight would keep the backend alive until that query finished
+        task.abort();
+        drop(client);
+        if let Some(pid) = pid {
+            let until = Instant::now() + Duration::from_millis(1500);
+            loop {
+                if Instant::now() >= until {
+                    break; // nothing was able to answer; give the slot back
+                }
+                let borrowed = inner.idle.lock().unwrap().pop();
+                match borrowed {
+                    Some(mut b) => {
+                        let q = tokio::time::timeout(
+                            Duration::from_millis(400),
+                            b.client.simple_query(&format!(
+                                "SELECT 1 FROM pg_stat_activity WHERE pid = {pid}"
+                            )),
+                        )
+                        .await;
+                        match q {
+                            Ok(Ok(rows)) => {
+                                // the borrowed one served fine: back it can go
+                                inner.idle.lock().unwrap().push(b);
+                                if rows.is_empty() {
+                                    break; // backend gone -> permit may go
+                                }
+                            }
+                            // the borrowed connection is dead too; if the
+                            // database is unreachable there is no backend to
+                            // wait for, and the wait is capped either way
+                            _ => reap(inner.clone(), b),
+                        }
+                    }
+                    None => tokio::time::sleep(Duration::from_millis(25)).await,
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
         }
-        let (client, conn) = tokio_postgres::connect(self.inner.url.as_str(), tokio_postgres::NoTls)
-            .await
-            .map_err(|_| ())?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        Ok(Pooled {
-            permit,
-            inner: self.inner.clone(),
-            client: Some(client),
-        })
-    }
+        drop(permit); // the slot becomes open for a replacement now
+    });
 }
 
 pub struct Pooled {
-    permit: OwnedSemaphorePermit,
     inner: Arc<DbInner>,
-    client: Option<tokio_postgres::Client>,
+    entry: Option<Idle>,
 }
 
 impl Pooled {
-    /// return it to the idle set (caller checked it is healthy)
+    /// return it to the idle set, its permit travelling with it
     fn put_back(mut self) {
-        if let Some(c) = self.client.take() {
-            if let Ok(mut idle) = self.inner.idle.lock() {
-                idle.push(c);
+        if let Some(e) = self.entry.take() {
+            match self.inner.idle.lock() {
+                Ok(mut idle) => idle.push(e),
+                Err(_) => reap(self.inner.clone(), e),
             }
         }
     }
-    /// never hand this connection to anyone again: dropping self closes it
-    fn discard(self) {}
+    /// never hand this connection to anyone again
+    fn reap(mut self) {
+        if let Some(e) = self.entry.take() {
+            reap(self.inner.clone(), e);
+        }
+    }
 }
 
 impl Deref for Pooled {
     type Target = tokio_postgres::Client;
     fn deref(&self) -> &tokio_postgres::Client {
-        self.client.as_ref().unwrap()
+        &self.entry.as_ref().unwrap().client
     }
 }
 impl DerefMut for Pooled {
     fn deref_mut(&mut self) -> &mut tokio_postgres::Client {
-        self.client.as_mut().unwrap()
-    }
-}
-
-fn alive(c: &mut tokio_postgres::Client, budget: Duration) -> impl Future<Output = bool> + Send + '_ {
-    async move {
-        tokio::time::timeout(budget, c.simple_query("SELECT 1"))
-            .await
-            .map(|r| r.is_ok())
-            .unwrap_or(false)
+        &mut self.entry.as_mut().unwrap().client
     }
 }
 
 /// Runs `f` on one pooled connection under one overall deadline (well under
-/// the 2 s the brief allows for 503). A connection whose request timed out is
-/// dropped (closing it) rather than reused dirty; one that answered an error
-/// is probed first.
+/// the 2 s the brief allows for 503). A statement that answered with a
+/// caller error leaves a good connection, which goes straight back to the
+/// pool; a connection that failed at the connection level, or that the
+/// request timed out on, is reaped rather than reused, and the request
+/// answers 503. No retry here: f may write, and running it twice must never
+/// happen.
 pub async fn db<T, F>(pool: &Pool, f: F) -> R<T>
 where
     T: Send + 'static,
@@ -178,17 +267,17 @@ where
             p.put_back();
             Ok(v)
         }
+        Ok(Err(App::Unavailable)) => {
+            p.reap();
+            Err(App::Unavailable)
+        }
         Ok(Err(e)) => {
-            // keep the connection only while the database is still talking on it
-            if alive(&mut p, Duration::from_millis(250)).await {
-                p.put_back();
-            } else {
-                p.discard();
-            }
+            // the database answered; only the statement was wrong
+            p.put_back();
             Err(e)
         }
         Err(_) => {
-            p.discard();
+            p.reap();
             Err(App::Unavailable)
         }
     }

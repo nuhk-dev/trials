@@ -1,8 +1,9 @@
 # How this service stays correct
 
-- Schema: `users`, `grants(user,camera) PK`, `events`, `idem(user,key) PK` in Postgres; the pool never exceeds 10 connections.
+- Schema: `users`, `grants(user,camera) PK`, `events`, `idem(user,key) PK` in Postgres.
+- Never more than 10 database connections, even in pg_stat_activity: every open connection owns one of 10 semaphore permits for its whole life, and a permit is handed back only after the connection's backend is confirmed gone from `pg_stat_activity` (a closing client is still counted until the server notices), so a replacement never overlaps a dying backend; broken connections are hard-closed (driver task aborted) and reaped, never reused.
 - Authorization re-reads the caller's role + grants from the database on every request (one query, nothing cached), so a user/grant change applies to every request that starts after it, in every running copy.
-- The HTTP port is bound before the database is touched; each request's DB work runs under one ~1.6 s deadline, and on timeout the query is cancelled and its connection discarded — so a dead database yields 503 within 2 s and a recovered one is usable on the next request, no restart.
+- The HTTP port is bound before the database is touched; each request's DB work runs under one ~1.6 s deadline; on timeout the request answers 503 (never retried, so writes run at most once) and its connection is reaped — a dead database yields 503 within 2 s and a recovered one is usable on the next request, no restart.
 - Schema is idempotent `CREATE … IF NOT EXISTS`, run at startup and retried in the background every 2 s; the same loop runs `INSERT … SELECT $ADMIN WHERE NOT EXISTS (SELECT 1 FROM users)`, so $ADMIN becomes admin whenever the database is reachable and empty — the insert's PK conflict makes simultaneous copies collapse harmlessly.
 - "Never lose the last admin": every transaction that deletes an admin or demotes one takes a transaction-scoped `pg_advisory_xact_lock` before counting admins, so concurrent attempts serialize and exactly one succeeds while the rest get 409.
 - A device can never hold manage: PUT /grants refuses manage for a device (422), PUT /users refuses device for a user with a manage grant (409).

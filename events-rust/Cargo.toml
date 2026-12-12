@@ -12,3 +12,11 @@ tokio-postgres = "0.7"
 uuid = { version = "1", features = ["v7"] }
 regex = "1"
 base64 = "0.22"
+
+[dev-dependencies]
+# a real, ordinary HTTP client (what reqwest is built on), so the tests send
+# requests exactly as any standard library client would
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+http-body-util = "0.1"
+bytes = "1"
