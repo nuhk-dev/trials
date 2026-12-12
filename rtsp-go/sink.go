@@ -113,6 +113,7 @@ func (s *sink) run() {
 		return m, true
 	}
 
+write:
 	for {
 		m, ok := pop()
 		if !ok {
@@ -123,8 +124,12 @@ func (s *sink) run() {
 			q := s.quit
 			s.mu.Unlock()
 			if q {
-				conn = nil
-				break
+				// quitting: put the popped message back so it can be drained
+				s.mu.Lock()
+				s.q = append([][]byte{m}, s.q...)
+				s.qbytes += len(m)
+				s.mu.Unlock()
+				break write
 			}
 			if !time.Now().Before(nextDial) {
 				c, err := net.DialTimeout("tcp", s.addr, time.Second)
@@ -142,14 +147,6 @@ func (s *sink) run() {
 			case <-s.wake:
 			case <-time.After(time.Until(nextDial)):
 			}
-		}
-		if conn == nil {
-			// quitting; put the popped message back so it can be drained
-			s.mu.Lock()
-			s.q = append([][]byte{m}, s.q...)
-			s.qbytes += len(m)
-			s.mu.Unlock()
-			continue
 		}
 		conn.SetWriteDeadline(time.Time{})
 		if _, err := conn.Write(m); err != nil {
