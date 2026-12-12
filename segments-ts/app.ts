@@ -128,9 +128,16 @@ export function buildFragment(seq: number, base: number, samples: SampleDesc[], 
 
 // ---------------- recording ----------------
 
+// A fragment's position in the file, kept so that a write or fsync that the
+// full disk rejects can be rolled back to the last byte that is known to be
+// on the disk (a fsync error means the bytes after that point may have been
+// lost by the filesystem, so they are cut back and not counted).
+type Frag = { e: number; seq: number; dur: number; n: number };
+
 type SampleIn = { pts: bigint; key: boolean; data: Buffer; dur: number };
 
 class Seg {
+  readonly cam: Cam;
   readonly dir: string;
   readonly tempPath: string;
   readonly start13: string;
@@ -138,17 +145,26 @@ class Seg {
   readonly moov: Buffer;
   seq = 0;
   fh: FileHandle | null = null;
-  goodLen = 0;
-  written = 0;
-  totalDur = 0;
-  prevDur = -1;
-  dirty = false;
   tempCreated = false;
-  done = false;
+  appended = 0; // bytes successfully written to the file
+  synced = 0; // bytes confirmed on the disk by a successful fsync
+  written = 0; // samples covered by `appended`
+  totalDur = 0; // duration ticks covered by `appended`
+  prevDur = -1;
+  done = false; // segment ended; gets its name once every byte is durable
+  renamed = false;
+  closing = false;
+  dead = false; // the disk lost the segment's first sample; it can never be named
+  headE = -1; // end offset of the first fragment, to notice the head being lost
+  gen = 0; // bumped whenever the tail is rolled back, to discard in-flight writes
   pending: SampleIn[] = [];
-  q: Promise<void> = Promise.resolve();
+  frags: Frag[] = [];
+  q: Promise<void> = Promise.resolve(); // writes, truncates, renames
+  sq: Promise<void> = Promise.resolve(); // fsyncs, on their own chain so a hung fsync cannot block appends
+  syncing = false;
 
   constructor(cam: Cam, firstPts: bigint) {
+    this.cam = cam;
     this.dir = path.join(VIDEO_DIR, cam.name);
     this.start13 = (cam.epoch + firstPts / 90n).toString().padStart(13, '0');
     this.tempPath = path.join(this.dir, `.seg.${this.start13}.${firstPts.toString()}.part`);
@@ -159,11 +175,13 @@ class Seg {
   queue(fn: () => Promise<void>): void {
     this.q = this.q.then(fn).catch(() => { /* errors are handled inside each task */ });
   }
+
+  queueSync(fn: () => Promise<void>): void {
+    this.sq = this.sq.then(fn).catch(() => { /* errors are handled inside each task */ });
+  }
 }
 
 const segs = new Set<Seg>();
-type RenameTask = { dir: string; temp: string; target: string };
-const pendingRenames = new Set<RenameTask>();
 
 async function syncDir(d: string): Promise<void> {
   try {
@@ -173,11 +191,43 @@ async function syncDir(d: string): Promise<void> {
   } catch { /* best effort */ }
 }
 
-async function writeAll(seg: Seg, fh: FileHandle, b: Buffer): Promise<void> {
+async function writeAll(seg: Seg, fh: FileHandle, b: Buffer, gen?: number): Promise<void> {
   const r = await fh.write(b);
   if (r.bytesWritten !== b.length) throw new Error('short write');
-  seg.goodLen += b.length;
-  seg.dirty = true;
+  if (gen !== undefined && seg.gen !== gen) throw new Error('rolled back during write');
+  seg.appended += b.length;
+}
+
+async function ensureHandle(seg: Seg): Promise<FileHandle | null> {
+  if (seg.fh !== null) return seg.fh;
+  const hdr = Buffer.concat([FTYP, seg.moov]);
+  let fh: FileHandle | null = null;
+  try {
+    await mkdir(seg.dir, { recursive: true });
+    fh = await open(seg.tempPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_APPEND);
+    seg.tempCreated = true; // the file exists, even if the header below fails
+    seg.appended = 0;
+    seg.synced = 0;
+    seg.seq = 0;
+    seg.written = 0;
+    seg.totalDur = 0;
+    seg.frags = [];
+    await writeAll(seg, fh, hdr);
+    seg.fh = fh;
+    return fh;
+  } catch {
+    // No space even to create the file: these frames are lost, and the next
+    // attempt retries from scratch once space returns.
+    if (fh !== null) { try { await fh.close(); } catch { /* ignore */ } }
+    seg.fh = null;
+    seg.appended = 0;
+    seg.synced = 0;
+    seg.seq = 0;
+    seg.written = 0;
+    seg.totalDur = 0;
+    seg.frags = [];
+    return null;
+  }
 }
 
 function flushPending(seg: Seg): void {
@@ -186,56 +236,173 @@ function flushPending(seg: Seg): void {
   const samples: SampleDesc[] = arr.map((f) => ({ dur: f.dur, flags: f.key ? SYNC_FLAGS : NONSYNC_FLAGS, size: f.data.length }));
   const payload = Buffer.concat(arr.map((f) => f.data));
   const base = Number(arr[0]!.pts - seg.firstPts);
-  const frag = buildFragment(seg.seq + 1, base, samples, payload);
-  seg.seq++;
   const sum = samples.reduce((a, s) => a + s.dur, 0);
   seg.prevDur = samples[samples.length - 1]!.dur;
   seg.queue(async () => {
-    let fh = seg.fh;
+    if (seg.renamed || seg.dead) return;
+    const fh = await ensureHandle(seg);
+    if (fh === null) {
+      // disk full: these frames are lost, nothing else. If the segment never
+      // recorded a durable byte, its head is gone: wait for a new keyframe.
+      if (seg.synced === 0 && seg.written === 0 && seg.headE < 0) discardSeg(seg);
+      return;
+    }
+    const gen = seg.gen;
     try {
-      if (fh === null) {
-        await mkdir(seg.dir, { recursive: true });
-        if (seg.tempCreated) {
-          // A fragment write failed before; reopen the existing file and append.
-          try {
-            fh = await open(seg.tempPath, fs.constants.O_WRONLY);
-            const st = await fh.stat();
-            if (st.size > 0) seg.goodLen = st.size;
-            else { try { await fh.close(); } catch { /* ignore */ } fh = null; }
-          } catch { fh = null; }
-        }
-        if (fh === null) {
-          fh = await open(seg.tempPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_APPEND);
-          seg.tempCreated = true;
-          seg.goodLen = 0;
-          await writeAll(seg, fh, Buffer.concat([FTYP, seg.moov]));
-        }
-        seg.fh = fh;
-      }
-      await writeAll(seg, fh, frag);
+      // after a rollback to 0 bytes the header was lost with them; rewrite it
+      if (seg.appended === 0) await writeAll(seg, fh, Buffer.concat([FTYP, seg.moov]), gen);
+      const frag = buildFragment(seg.seq + 1, base, samples, payload);
+      await writeAll(seg, fh, frag, gen);
+      seg.seq++;
+      if (seg.headE < 0) seg.headE = seg.appended;
+      seg.frags.push({ e: seg.appended, seq: seg.seq, dur: sum, n: arr.length });
       seg.written += arr.length;
       seg.totalDur += sum;
+      if (seg.done) driveSync(seg);
     } catch {
-      // Disk problem: the frames of this fragment are lost, nothing else.
-      // Un-consume the sequence number and cut the file back to the last
-      // complete box so the next attempt appends at a box boundary.
-      seg.seq--;
-      const f = seg.fh;
-      if (f !== null) {
-        try { await f.truncate(seg.goodLen); } catch { /* ignore */ }
-      }
+      // Disk problem, or a rollback happened while this write was in flight:
+      // the frames are lost, nothing else. Cut the file back to the last
+      // byte that is counted, so the next append starts at a box boundary.
+      try { await fh.truncate(seg.appended); } catch { /* the next attempt fixes it */ }
+      // If nothing of this segment was ever certified and the first frame is
+      // gone, its head would never be its starting keyframe: discard it and
+      // record into a fresh segment at the next keyframe.
+      if (seg.synced === 0 && seg.written === 0 && seg.headE < 0) discardSeg(seg);
     }
   });
 }
 
-async function doRename(t: RenameTask): Promise<void> {
-  try {
-    await rename(t.temp, t.target);
-    await syncDir(t.dir);
-    pendingRenames.delete(t);
-  } catch {
-    pendingRenames.add(t); // retry on a later sweep (e.g. ENOSPC)
+// A successful fsync showed the file is shorter than what we wrote to it:
+// the disk dropped pages. Keep only the whole fragments that are really
+// still there, so the file remains a valid fMP4 prefix and the counters that
+// name it describe it again. If the segment's first sample is gone, the file
+// could never get a valid name, and the segment is discarded instead.
+function reconcileTo(seg: Seg, target: number): void {
+  if (seg.renamed || seg.dead) return;
+  let keepE = 0;
+  for (const f of seg.frags) {
+    if (f.e <= target && f.e > keepE) keepE = f.e;
   }
+  if (seg.headE >= 0 && keepE < seg.headE) {
+    discardSeg(seg);
+    return;
+  }
+  if (seg.appended === keepE) {
+    if (seg.synced < keepE) seg.synced = keepE;
+    return;
+  }
+  seg.gen++;
+  seg.frags = seg.frags.filter((f) => f.e <= keepE);
+  let dur = 0;
+  let n = 0;
+  let seq = 0;
+  for (const f of seg.frags) {
+    dur += f.dur;
+    n += f.n;
+    if (f.seq > seq) seq = f.seq;
+  }
+  seg.totalDur = dur;
+  seg.written = n;
+  seg.seq = seq;
+  seg.appended = keepE;
+  seg.synced = Math.max(seg.synced, keepE);
+  seg.queue(async () => {
+    if (seg.fh !== null) {
+      try { await seg.fh.truncate(keepE); } catch { /* the next fsync settles it */ }
+    }
+    if (seg.done) tryClose(seg);
+  });
+}
+
+// The disk ate the segment's first sample. The file can never satisfy the
+// format (its first sample must be a keyframe with tfdt 0), so throw it away;
+// the camera records into a fresh segment at its next keyframe.
+function discardSeg(seg: Seg): void {
+  if (seg.dead || seg.renamed) return;
+  seg.dead = true;
+  segs.delete(seg);
+  seg.queue(async () => {
+    if (seg.fh !== null) { try { await seg.fh.close(); } catch { /* ignore */ } seg.fh = null; }
+    if (seg.tempCreated) {
+      try { await rm(seg.tempPath, { force: true }); } catch { /* ignore */ }
+      seg.tempCreated = false;
+    }
+  });
+  const cam = seg.cam;
+  if (cams.get(cam.name) === cam && cam.seg === seg) cam.seg = null;
+}
+
+// fsync the file's current bytes. Success certifies them and settles any
+// silent shrink. Failure changes nothing at all: ext4 with delayed allocation
+// may well write those pages once space returns, so destroying them would
+// lose frames that were recoverable; we just try again on the next sweep.
+function driveSync(seg: Seg): void {
+  if (seg.syncing || seg.dead) return;
+  seg.syncing = true;
+  seg.queueSync(async () => {
+    const a = seg.appended; // bytes this fsync can certify; later writes need the next one
+    const fh = seg.fh;
+    try {
+      if (fh !== null) await fh.sync();
+      if (seg.renamed || seg.dead) return;
+      let size = a;
+      if (fh !== null) {
+        try { size = (await fh.stat()).size; } catch { size = a; }
+      }
+      if (size < a) {
+        // fsync said OK yet the file is shorter than what it was given:
+        // the disk dropped pages; keep only the certified head
+        reconcileTo(seg, seg.synced);
+      } else if (a > seg.synced) {
+        seg.synced = a;
+      }
+      if (seg.done) tryClose(seg);
+    } catch {
+      // fsync failed: nothing is certified, but nothing is lost either —
+      // unless the disk already cut the file back, and then our offsets
+      // would drift from the file, so trim to the certified head at once.
+      if (fh !== null) {
+        try {
+          const st = await fh.stat();
+          if (st.size < seg.appended) reconcileTo(seg, seg.synced);
+        } catch { /* nothing we can settle now */ }
+      }
+    } finally {
+      seg.syncing = false;
+    }
+  });
+}
+
+function tryClose(seg: Seg): void {
+  if (!seg.done || seg.renamed || seg.dead) return;
+  seg.queue(async () => {
+    if (seg.renamed || seg.dead || seg.closing) return;
+    if (seg.written === 0) {
+      seg.renamed = true;
+      segs.delete(seg);
+      if (seg.fh !== null) { try { await seg.fh.close(); } catch { /* ignore */ } seg.fh = null; }
+      if (seg.tempCreated) {
+        try { await rm(seg.tempPath, { force: true }); } catch { /* ignore */ }
+        seg.tempCreated = false;
+      }
+      return;
+    }
+    if (seg.appended !== seg.synced) return; // still waiting for the disk
+    seg.closing = true;
+    try {
+      const len = Math.floor(seg.totalDur / 90);
+      const target = path.join(seg.dir, `${seg.start13}-${len}.mp4`);
+      await rename(seg.tempPath, target); // atomic: a named segment is complete
+      await syncDir(seg.dir);
+      seg.renamed = true;
+      segs.delete(seg);
+      if (seg.fh !== null) { try { await seg.fh.close(); } catch { /* ignore */ } seg.fh = null; }
+    } catch {
+      // ENOSPC can hit even the rename; the sweep retries.
+    } finally {
+      seg.closing = false;
+    }
+  });
 }
 
 function finalize(seg: Seg, why: 'end' | 'jump' | 'boundary' | 'config', nextPts?: bigint): void {
@@ -244,44 +411,27 @@ function finalize(seg: Seg, why: 'end' | 'jump' | 'boundary' | 'config', nextPts
   if (seg.pending.length > 0) {
     const p = seg.pending[seg.pending.length - 1]!;
     if (p.dur < 0) {
-      p.dur = why === 'boundary' && nextPts !== undefined
+      // The last sample takes the gap to the next frame if that frame follows
+      // within 5 s in the same timeline; the previous duration otherwise.
+      p.dur = why === 'boundary' && nextPts !== undefined && nextPts - p.pts > 0n && nextPts - p.pts <= GAP
         ? Number(nextPts - p.pts)
         : (seg.prevDur >= 0 ? seg.prevDur : DEF_DUR);
     }
     flushPending(seg);
   }
   seg.queue(async () => {
-    const fh = seg.fh;
-    seg.fh = null;
-    if (fh !== null) {
-      try { await fh.sync(); } catch { /* best effort */ }
-      try { await fh.close(); } catch { /* ignore */ }
-    }
-    if (!seg.tempCreated) return;
-    if (seg.written === 0) {
-      try { await rm(seg.tempPath, { force: true }); } catch { /* ignore */ }
-      seg.tempCreated = false;
-      return;
-    }
-    const len = Math.floor(seg.totalDur / 90);
-    const target = path.join(seg.dir, `${seg.start13}-${len}.mp4`);
-    segs.delete(seg);
-    const task: RenameTask = { dir: seg.dir, temp: seg.tempPath, target };
-    pendingRenames.add(task);
-    await doRename(task);
+    if (seg.renamed || seg.dead) return;
+    if (seg.appended === seg.synced) tryClose(seg);
+    else driveSync(seg);
   });
 }
 
 const sweepTimer = setInterval(() => {
-  for (const s of segs) {
-    if (s.dirty && !s.done && s.fh !== null) {
-      s.dirty = false;
-      s.queue(async () => {
-        try { await (s.fh as FileHandle).sync(); } catch { s.dirty = true; }
-      });
-    }
+  for (const s of [...segs]) {
+    if (s.renamed || s.dead) continue;
+    if (s.appended > s.synced) driveSync(s);
+    else if (s.done) tryClose(s);
   }
-  for (const t of [...pendingRenames]) void doRename(t);
 }, SWEEP_MS);
 sweepTimer.unref();
 
@@ -634,4 +784,4 @@ if (process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLTo
   });
 }
 
-export { recover, conn, cams, segs, pendingRenames, sweepTimer };
+export { recover, conn, cams, segs, sweepTimer };
