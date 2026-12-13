@@ -2,7 +2,7 @@
 // never deletes held segments, and refuses to delete when its records are not trustworthy.
 import http from 'node:http';
 import fsp from 'node:fs/promises';
-import type { Dirent, FileHandle } from 'node:fs';
+import type { Dirent } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
@@ -22,6 +22,10 @@ type State = { kind: Kind; policy: Policy | null; holds: Hold[] };
 
 export type Config = { videoDir: string; stateDir: string; clockFile: string; port?: number; sweepMs?: number };
 export type App = { port: number; sweep: () => Promise<void>; close: () => Promise<void> };
+
+type FHandle = Awaited<ReturnType<typeof fsp.open>>;
+type FsStats = { size: number };
+type StatfsLike = { bsize: number | bigint; bavail?: number | bigint; available?: number | bigint };
 
 const isInt = (x: unknown): x is number => typeof x === 'number' && Number.isInteger(x);
 const isPlainObj = (x: unknown): x is Record<string, unknown> =>
@@ -129,7 +133,7 @@ async function loadState(stateDir: string): Promise<State> {
 async function writeStateFile(stateDir: string, st: State): Promise<void> {
   const data = encodeState(st);
   const tmp = path.join(stateDir, '.tmp-' + process.pid + '-' + Math.random().toString(36).slice(2, 10));
-  let fh: FileHandle | null = null;
+  let fh: FHandle | null = null;
   try {
     fh = await fsp.open(tmp, 'wx');
     await fh.writeFile(data, 'utf8');
@@ -137,7 +141,7 @@ async function writeStateFile(stateDir: string, st: State): Promise<void> {
     await fh.close();
     fh = null;
     await fsp.rename(tmp, path.join(stateDir, STATE_BASENAME));
-    let dh: FileHandle | null = null;
+    let dh: FHandle | null = null;
     try {
       dh = await fsp.open(stateDir, 'r');
       await dh.sync();
@@ -194,8 +198,11 @@ async function scanSegments(videoDir: string): Promise<Segment[]> {
 
 async function getFree(dir: string): Promise<number> {
   try {
-    const s = await fsp.statfs(dir);
-    return s.bsize * s.available;
+    // Node 24 StatFs uses POSIX statfs(2) names (bavail, bsize); older Node used available.
+    const s = (await fsp.statfs(dir)) as unknown as StatfsLike;
+    const bavail = s.bavail ?? s.available;
+    const free = Number(s.bsize) * Number(bavail);
+    return Number.isSafeInteger(free) && free >= 0 ? free : Number.POSITIVE_INFINITY;
   } catch {
     return Number.POSITIVE_INFINITY; // cannot tell; treat as not short (never delete on doubt)
   }
@@ -313,17 +320,12 @@ export async function startApp(cfg: Config): Promise<App> {
     if (deleted) statusCache = null;
   }
 
-  let sweeping = false;
-  const sweepGuarded = async (): Promise<void> => {
-    if (sweeping) return;
-    sweeping = true;
-    try {
-      await sweep();
-    } catch {
-      /* never crash the loop */
-    } finally {
-      sweeping = false;
-    }
+  // Sweeps are serialized: an explicit sweep always runs after any in-flight one.
+  let sweepQ: Promise<void> = Promise.resolve();
+  const sweepNow = (): Promise<void> => {
+    const next = sweepQ.then(sweep, sweep);
+    sweepQ = next.catch(() => undefined);
+    return next;
   };
 
   async function statusData(): Promise<Record<string, unknown>> {
@@ -472,13 +474,13 @@ export async function startApp(cfg: Config): Promise<App> {
   await new Promise<void>((resolve) => server.listen(cfg.port ?? 0, '127.0.0.1', resolve));
   const port = (server.address() as AddressInfo).port;
   const timer = setInterval(() => {
-    void sweepGuarded();
+    void sweepNow().catch(() => undefined);
   }, cfg.sweepMs ?? 250);
   timer.unref();
 
   return {
     port,
-    sweep: sweepGuarded,
+    sweep: sweepNow,
     close: async () => {
       clearInterval(timer);
       server.closeAllConnections();

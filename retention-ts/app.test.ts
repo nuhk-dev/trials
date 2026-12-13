@@ -220,13 +220,13 @@ test('rule 4: clock far in the future is capped at newest end + 10 min', async (
 
 test('rule 4: unreadable clock -> no age deletes, all inside min', async (t) => {
   const h = await mkApp(t);
-  assert.equal((await h.api.put('/policy', policyBody('cam1', 600, 60, 0))).code, 200);
+  assert.equal((await h.api.put('/policy', policyBody('cam1', 0, 60, 0))).code, 200);
   const old = await h.seg('cam1', NOW - 86_400_000, 1000); // ended a day ago, max 60s
   await writeFile(h.cfg.clockFile, 'abc');
   await h.app.sweep();
   assert.ok(await exists(old)); // no age deletes
   // space rule: phase 1 empty ("inside min"), phase 2 deletes it
-  assert.equal((await h.api.put('/policy', policyBody('cam1', 600, 60, Number.MAX_SAFE_INTEGER))).code, 200);
+  assert.equal((await h.api.put('/policy', policyBody('cam1', 0, 60, Number.MAX_SAFE_INTEGER))).code, 200);
   await h.app.sweep();
   assert.ok(!(await exists(old)));
 });
