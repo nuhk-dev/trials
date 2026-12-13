@@ -185,10 +185,14 @@ def parse_jwk_item(item: dict[str, Any]) -> Optional[JwkEntry]:
         elif kty == "EC":
             if item.get("crv") != "P-256":
                 return None
-            x = _jwk_int(item.get("x"))
-            y = _jwk_int(item.get("y"))
-            if x is None or y is None:
+            x_raw = _jwk_bytes(item.get("x"))
+            y_raw = _jwk_bytes(item.get("y"))
+            if x_raw is None or y_raw is None:
                 return None
+            if len(x_raw) > 32 or len(y_raw) > 32:
+                return None
+            x = int.from_bytes(x_raw, "big")
+            y = int.from_bytes(y_raw, "big")
             key = ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1()).public_key()
             key_alg = "ES256"
         elif kty == "OKP":
