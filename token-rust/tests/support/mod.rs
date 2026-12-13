@@ -69,7 +69,7 @@ pub fn sign_ed(sk: &ed25519_dalek::SigningKey, msg: &[u8]) -> Vec<u8> {
     ed25519_dalek::Signer::sign(sk, msg).to_bytes().to_vec()
 }
 pub fn sign_rsa(sk: &rsa::pkcs1v15::SigningKey<sha2::Sha256>, msg: &[u8]) -> Vec<u8> {
-    use rsa::signature::RandomizedSigner;
+    use rsa::signature::{RandomizedSigner, SignatureEncoding};
     let mut rng = rand::rngs::OsRng;
     sk.sign_with_rng(&mut rng, msg).to_bytes().to_vec()
 }
@@ -195,7 +195,13 @@ pub struct Ctx {
 
 impl Ctx {
     pub fn start(issuer: &str, audience: &str) -> Ctx {
+        Ctx::start_pre(issuer, audience, |_| {})
+    }
+
+    /// Start with the mock's answer preset before the app begins fetching.
+    pub fn start_pre(issuer: &str, audience: &str, setup: impl FnOnce(&MockKeys)) -> Ctx {
         let mock = MockKeys::start();
+        setup(&mock);
         let n = AtomicUsize::fetch_add(&NEXT, 1, Ordering::SeqCst);
         let clock = format!("/tmp/token-rust-clock-{}-{}", std::process::id(), n);
         std::fs::write(&clock, "1000\n").unwrap();

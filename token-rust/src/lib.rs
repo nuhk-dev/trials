@@ -306,7 +306,9 @@ pub fn claim_check(p: &Map<String, Value>, cfg: &Config, now: f64) -> Option<Str
     };
     let exp = time_claim(p, "exp")?;
     let iat = time_claim(p, "iat")?;
-    if let Some(nbf) = time_claim(p, "nbf") {
+    // nbf is optional, but when present it must be a finite number >= 0.
+    if p.contains_key("nbf") {
+        let nbf = time_claim(p, "nbf")?;
         if now < nbf - CLOCK_LEEWAY {
             return None;
         }
@@ -741,7 +743,7 @@ mod tests {
         let fits = r#"{"iss":"iss","aud":"aud","sub":"s","exp":3601,"iat":1,"grants":[]}"#;
         assert!(claim_check(&p(fits), &cfg, 1000.0).is_some());
         // nbf: refused before nbf-30
-        let nbf = r#"{"iss":"iss","aud":"aud","sub":"s","exp":1030,"iat":1000,"nbf":1100,"grants":[]}"#;
+        let nbf = r#"{"iss":"iss","aud":"aud","sub":"s","exp":1200,"iat":1000,"nbf":1100,"grants":[]}"#;
         assert!(claim_check(&p(nbf), &cfg, 1069.0).is_none());
         assert!(claim_check(&p(nbf), &cfg, 1070.0).is_some());
         // time claims must be finite numbers >= 0
@@ -817,9 +819,13 @@ mod tests {
     #[test]
     fn rsa_size_rule() {
         // 2048-bit and 1024-bit moduli as big-endian bytes (JWK n form)
-        let n2048 = vec![1u8; 256];
-        assert!(bit_len_be(&n2048) >= 2048);
-        let n1024 = vec![1u8; 128];
+        let n2048 = vec![0x80u8; 256];
+        assert_eq!(bit_len_be(&n2048), 2048);
+        let n1024 = vec![0x80u8; 128];
         assert_eq!(bit_len_be(&n1024), 1024);
+        // leading zero byte: 2047 bits -> below 2048
+        let mut n2047 = vec![0u8; 256];
+        n2047[1] = 0xff;
+        assert!(bit_len_be(&n2047) < 2048);
     }
 }

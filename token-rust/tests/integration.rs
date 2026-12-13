@@ -216,7 +216,10 @@ fn time_boundaries() {
     // not a number, negative, non-finite
     assert_eq!(cx.check(&t(&[("exp", json!("2000"))]), "view", "cam1").0, 401);
     assert_eq!(cx.check(&t(&[("nbf", json!(-5))]), "view", "cam1").0, 401);
-    assert_eq!(cx.check(&t(&[("exp", json!(1e999))]), "view", "cam1").0, 401);
+    // a huge number parses to a non-finite f64
+    let huge = r#"{"iss":"iss","aud":"aud","sub":"alice","iat":1000,"exp":1e999,"grants":[]}"#;
+    let h = cx.header("ES256", "at+jwt", "k1");
+    assert_eq!(cx.check(&cx.token_with(&h, huge), "view", "cam1").0, 401);
 }
 
 #[test]
@@ -390,8 +393,8 @@ fn kid_fetch_rate_limit() {
 
 #[test]
 fn redirect_not_followed() {
-    let cx = Ctx::start("iss", "aud");
-    cx.mock.set(302, "{}");
+    // the key server always answers 302: never a good set -> 503
+    let cx = Ctx::start_pre("iss", "aud", |m| m.set(302, "{}"));
     let tok = cx.token_es(&cx.payload(&[]), "k1");
     assert_eq!(cx.check(&tok, "view", "cam1").0, 503);
 }
@@ -448,7 +451,7 @@ fn unusable_keys_are_401() {
     // a broken key does not stop the others
     cx.mock.set_jwks(jwks_body(&[
         json!({"kty": "RSA"}),
-        json!({"kty": "EC", "kid": "k1", "crv": "P-999", "x": "AA", "y": "AA"}),
+        json!({"kty": "EC", "crv": "P-999", "x": "AA", "y": "AA"}),
         jwk_ec(&keys().ec, "k1"),
     ]));
     cx.refresh();
