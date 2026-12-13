@@ -216,7 +216,9 @@ impl Live {
         }
         if self.pending.is_none() && self.core.seg.is_none() {
             eprintln!("live finish: remove journal {:?}", self.jpath);
-            drop(fs::remove_file(&self.jpath));
+            if let Err(e) = fs::remove_file(&self.jpath) {
+                eprintln!("journal remove failed: {e}");
+            }
             drop(mp4::fsync_dir(&self.dir));
         } else {
             eprintln!("live finish: keep journal pending={} seg={}", self.pending.is_some(), self.core.seg.is_some());
