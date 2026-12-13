@@ -336,9 +336,13 @@ def test_restart_after_kill(srv: Server, tmp_path: Path) -> None:
             {"n": 2, "id": "b", "op": "put", "data": "two"},
             {"n": 3, "id": "a", "op": "remove"},
         ]
-        code, body = s2.put("c", "x", "ka")  # key map survived the restart
+        code, body = s2.put("a", "one", "ka")  # exact replay: key map survived
         assert code == 200 and body == {"n": 1}
-        code, _ = s2.put("c", "y", "kb")
+        code, _ = s2.put("c", "x", "ka")  # same key, different request
+        assert code == 409
+        code, body = s2.remove("a", "kr")  # replay of the durable remove
+        assert code == 200 and body == {"n": 3}
+        code, _ = s2.remove("b", "kb")
         assert code == 409
         code, body = s2.put("d", "four", "kd")  # numbers continue, no gap
         assert code == 200 and body == {"n": 4}
