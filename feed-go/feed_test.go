@@ -6,14 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
-
-	"github.com/cockroachdb/pebble/vfs"
 )
 
 // ---------- helpers ----------
@@ -23,9 +21,9 @@ type testApp struct {
 	dir string
 }
 
-func newTestApp(t *testing.T, dir string, fs vfs.FS) *testApp {
+func newTestApp(t *testing.T, dir string) *testApp {
 	t.Helper()
-	st, err := NewStore(dir, fs)
+	st, err := NewStore(dir)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
@@ -77,7 +75,7 @@ func (a *testApp) since(t *testing.T, query string) (int, []changeOut, uint64) {
 // ---------- basic API ----------
 
 func TestPutAndSince(t *testing.T) {
-	a := newTestApp(t, t.TempDir(), nil)
+	a := newTestApp(t, t.TempDir())
 	n1 := a.put(t, "a", "hello", "k1")
 	n2 := a.put(t, "b", "", "k2")
 	if n1 != 1 || n2 != 2 {
@@ -100,7 +98,7 @@ func TestPutAndSince(t *testing.T) {
 }
 
 func TestRemoveFlow(t *testing.T) {
-	a := newTestApp(t, t.TempDir(), nil)
+	a := newTestApp(t, t.TempDir())
 	a.put(t, "x", "d", "pk")
 	w := a.do("POST", "/remove", map[string]string{"id": "nope", "key": "rk"})
 	if w.Code != 404 {
@@ -137,7 +135,7 @@ func TestRemoveFlow(t *testing.T) {
 }
 
 func TestRemoveThenPutAgain(t *testing.T) {
-	a := newTestApp(t, t.TempDir(), nil)
+	a := newTestApp(t, t.TempDir())
 	a.put(t, "x", "d", "p1")
 	w := a.do("POST", "/remove", map[string]string{"id": "x", "key": "r1"})
 	if w.Code != 200 {
@@ -157,7 +155,7 @@ func TestRemoveThenPutAgain(t *testing.T) {
 // ---------- key idempotency ----------
 
 func TestKeyIdempotency(t *testing.T) {
-	a := newTestApp(t, t.TempDir(), nil)
+	a := newTestApp(t, t.TempDir())
 	n1 := a.put(t, "a", "hello", "k1")
 	n2 := a.put(t, "a", "hello", "k1")
 	if n1 != n2 {
@@ -180,10 +178,10 @@ func TestKeyIdempotency(t *testing.T) {
 
 func TestKeyPersistenceAcrossRestart(t *testing.T) {
 	dir := t.TempDir()
-	a := newTestApp(t, dir, nil)
+	a := newTestApp(t, dir)
 	n := a.put(t, "a", "hello", "k1")
 	a.app.st.Close()
-	b := newTestApp(t, dir, nil)
+	b := newTestApp(t, dir)
 	w := b.do("POST", "/put", map[string]string{"id": "a", "data": "hello", "key": "k1"})
 	if w.Code != 200 {
 		t.Fatalf("after restart: %d %s", w.Code, w.Body.String())
@@ -205,11 +203,11 @@ func TestKeyPersistenceAcrossRestart(t *testing.T) {
 
 func TestDataPersistsAcrossRestart(t *testing.T) {
 	dir := t.TempDir()
-	a := newTestApp(t, dir, nil)
+	a := newTestApp(t, dir)
 	a.put(t, "a", "d1", "k1")
 	a.put(t, "b", "d2", "k2")
 	a.app.st.Close()
-	b := newTestApp(t, dir, nil)
+	b := newTestApp(t, dir)
 	_, ch, last := b.since(t, "n=0")
 	if last != 2 || len(ch) != 2 || ch[0].Data == nil || *ch[0].Data != "d1" {
 		t.Fatalf("after restart: last=%d ch=%+v", last, ch)
@@ -219,7 +217,7 @@ func TestDataPersistsAcrossRestart(t *testing.T) {
 // ---------- status codes ----------
 
 func TestStatusCodes(t *testing.T) {
-	a := newTestApp(t, t.TempDir(), nil)
+	a := newTestApp(t, t.TempDir())
 	// 400: malformed json
 	r := httptest.NewRequest("POST", "/put", strings.NewReader("{"))
 	w := httptest.NewRecorder()
@@ -278,7 +276,7 @@ func TestStatusCodes(t *testing.T) {
 }
 
 func TestEmptyFeedSince(t *testing.T) {
-	a := newTestApp(t, t.TempDir(), nil)
+	a := newTestApp(t, t.TempDir())
 	_, ch, last := a.since(t, "n=0")
 	if last != 0 || len(ch) != 0 {
 		t.Fatalf("empty feed: last=%d len=%d", last, len(ch))
@@ -288,7 +286,7 @@ func TestEmptyFeedSince(t *testing.T) {
 // ---------- limit ----------
 
 func TestLimit(t *testing.T) {
-	a := newTestApp(t, t.TempDir(), nil)
+	a := newTestApp(t, t.TempDir())
 	for i := 0; i < 250; i++ {
 		a.put(t, fmt.Sprintf("id%d", i), "d", fmt.Sprintf("k%d", i))
 	}
@@ -309,7 +307,7 @@ func TestLimit(t *testing.T) {
 // ---------- long polling ----------
 
 func TestLongPollWakes(t *testing.T) {
-	a := newTestApp(t, t.TempDir(), nil)
+	a := newTestApp(t, t.TempDir())
 	a.put(t, "a", "d", "k0")
 	go func() {
 		time.Sleep(50 * time.Millisecond)
@@ -326,7 +324,7 @@ func TestLongPollWakes(t *testing.T) {
 }
 
 func TestLongPollTimeout(t *testing.T) {
-	a := newTestApp(t, t.TempDir(), nil)
+	a := newTestApp(t, t.TempDir())
 	start := time.Now()
 	_, ch, last := a.since(t, "n=0&wait_ms=300")
 	el := time.Since(start)
@@ -339,7 +337,7 @@ func TestLongPollTimeout(t *testing.T) {
 }
 
 func TestLongPollManyReaders(t *testing.T) {
-	a := newTestApp(t, t.TempDir(), nil)
+	a := newTestApp(t, t.TempDir())
 	var wg sync.WaitGroup
 	got := int64(0)
 	for i := 0; i < 150; i++ {
@@ -369,7 +367,7 @@ func TestLongPollManyReaders(t *testing.T) {
 // ---------- numbering ----------
 
 func TestNoGapsConcurrentWriters(t *testing.T) {
-	a := newTestApp(t, t.TempDir(), nil)
+	a := newTestApp(t, t.TempDir())
 	const writers, perW = 16, 15
 	var wg sync.WaitGroup
 	for wtr := 0; wtr < writers; wtr++ {
@@ -409,7 +407,7 @@ func TestNoGapsConcurrentWriters(t *testing.T) {
 }
 
 func TestConcurrentDuplicateKey(t *testing.T) {
-	a := newTestApp(t, t.TempDir(), nil)
+	a := newTestApp(t, t.TempDir())
 	var wg sync.WaitGroup
 	ns := make([]int, 20)
 	for i := 0; i < 20; i++ {
@@ -440,23 +438,12 @@ func TestConcurrentDuplicateKey(t *testing.T) {
 
 // ---------- disk full ----------
 
-type fullFS struct {
-	vfs.FS
-	fail atomic.Bool
-}
-
-func (f *fullFS) Create(name string) (vfs.File, error) {
-	if f.fail.Load() {
-		return nil, fmt.Errorf("create %s: %w", name, syscall.ENOSPC)
-	}
-	return f.FS.Create(name)
-}
-
+// TestDiskFull507 simulates a full disk with the store's write hook: every
+// commit fails with ENOSPC while the flag is set.
 func TestDiskFull507(t *testing.T) {
-	fs := &fullFS{FS: vfs.NewMem()}
-	a := newTestApp(t, "db", fs)
+	a := newTestApp(t, t.TempDir())
 	a.put(t, "a", "d1", "k1")
-	fs.fail.Store(true)
+	a.app.st.failWrite.Store(true)
 	w := a.do("POST", "/put", map[string]string{"id": "b", "data": "d2", "key": "k2"})
 	if w.Code != 507 {
 		t.Fatalf("disk full put: %d", w.Code)
@@ -466,10 +453,107 @@ func TestDiskFull507(t *testing.T) {
 	if last != 1 || len(ch) != 1 {
 		t.Fatalf("read while full: last=%d len=%d", last, len(ch))
 	}
-	// and writing works again when space returns, without a restart
-	fs.fail.Store(false)
+	// a failed write used up no number: after space returns, the next put
+	// gets n=2, without a restart
+	a.app.st.failWrite.Store(false)
 	n := a.put(t, "b", "d2", "k2")
 	if n != 2 {
 		t.Fatalf("after space: n=%d, want 2 (no gap)", n)
+	}
+}
+
+// TestDiskFullDegraded exercises the log-scan path: with tables unusable,
+// lookups and answers must still be correct, and recovery must resume.
+func TestDiskFullDegraded(t *testing.T) {
+	a := newTestApp(t, t.TempDir())
+	a.put(t, "a", "d1", "k1")
+	a.app.st.mu.Lock()
+	a.app.st.enterDegraded()
+	a.app.st.mu.Unlock()
+	// degraded key lookup finds the stored key from the log
+	w := a.do("POST", "/put", map[string]string{"id": "a", "data": "d1", "key": "k1"})
+	if w.Code != 200 {
+		t.Fatalf("degraded idempotent put: %d", w.Code)
+	}
+	var out struct{ N int }
+	json.Unmarshal(w.Body.Bytes(), &out)
+	if out.N != 1 {
+		t.Fatalf("degraded idempotent n=%d, want 1", out.N)
+	}
+	// degraded id lookup: a live id is removable
+	w = a.do("POST", "/remove", map[string]string{"id": "a", "key": "rk"})
+	if w.Code != 200 {
+		t.Fatalf("degraded remove: %d", w.Code)
+	}
+	// and a dead id is not
+	w = a.do("POST", "/remove", map[string]string{"id": "a", "key": "rk2"})
+	if w.Code != 404 {
+		t.Fatalf("degraded remove dead id: %d", w.Code)
+	}
+	// recovery rebuilds tables and normal mode resumes
+	a.app.st.mu.Lock()
+	a.app.st.buildTables(0)
+	a.app.st.mu.Unlock()
+	if a.app.st.degraded {
+		t.Fatalf("recovery failed to leave degraded mode")
+	}
+	n := a.put(t, "z", "d9", "k9")
+	if n != 3 {
+		t.Fatalf("post-recovery n=%d, want 3", n)
+	}
+}
+
+// ---------- restart / recovery ----------
+
+func TestRestartRebuildsTablesFromLog(t *testing.T) {
+	dir := t.TempDir()
+	a := newTestApp(t, dir)
+	a.put(t, "a", "d1", "k1")
+	a.put(t, "b", "d2", "k2")
+	a.do("POST", "/remove", map[string]string{"id": "a", "key": "rk"})
+	a.app.st.Close()
+	b := newTestApp(t, dir)
+	_, ch, last := b.since(t, "n=0")
+	if last != 3 || len(ch) != 3 {
+		t.Fatalf("after restart: last=%d len=%d", last, len(ch))
+	}
+	// key table rebuilt: k1 dedups, a is dead
+	w := b.do("POST", "/put", map[string]string{"id": "a", "data": "d1", "key": "k1"})
+	var out struct{ N int }
+	json.Unmarshal(w.Body.Bytes(), &out)
+	if w.Code != 200 || out.N != 1 {
+		t.Fatalf("restart key dedup: %d n=%d", w.Code, out.N)
+	}
+	w = b.do("POST", "/remove", map[string]string{"id": "a", "key": "rk9"})
+	if w.Code != 404 {
+		t.Fatalf("restart id table: dead id removable: %d", w.Code)
+	}
+	w = b.do("POST", "/remove", map[string]string{"id": "b", "key": "rk8"})
+	if w.Code != 200 {
+		t.Fatalf("restart id table: live id not removable: %d", w.Code)
+	}
+}
+
+func TestTornTailTruncated(t *testing.T) {
+	dir := t.TempDir()
+	a := newTestApp(t, dir)
+	a.put(t, "a", "d1", "k1")
+	a.app.st.Close()
+	// append garbage to the log: a half-written record must be discarded,
+	// the committed record kept
+	f, err := os.OpenFile(dir+"/feed.log", os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Write([]byte{9, 0, 0, 0, 'x', 'y'})
+	f.Close()
+	b := newTestApp(t, dir)
+	_, ch, last := b.since(t, "n=0")
+	if last != 1 || len(ch) != 1 {
+		t.Fatalf("torn tail: last=%d len=%d", last, len(ch))
+	}
+	n := b.put(t, "c", "d3", "k3")
+	if n != 2 {
+		t.Fatalf("after torn tail: n=%d, want 2 (no gap)", n)
 	}
 }

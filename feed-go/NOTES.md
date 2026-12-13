@@ -1,20 +1,19 @@
 # How it stays correct
 
-- Storage is Pebble (CockroachDB's LSM KV, Apache-2.0): keys "c<n>" for changes (big-endian n),
-  "i<id>" for live ids, "k<key>" for idempotency records, "zlast" for the feed's last number.
-- Pebble reads via pread with a bounded block cache (16 MB), not mmap, so RSS stays small no
-  matter how big the feed grows; on-disk data never lives in memory in full.
-- Numbers: one global mutex serializes every mutation; n = last+1 is assigned, written and
-  fsynced (pebble.Sync on the WAL) inside one atomic batch, so numbers start at 1, rise by 1,
-  and a failed commit leaves no gap — the next writer reuses the same n.
-- A 200 is sent only after the fsync, so answered changes survive power cuts; replay on restart
-  is Pebble WAL recovery, fast enough for the 10 s window.
-- Idempotency: each key maps on disk to {op, n, sha256(op|id|data)} forever. Same key + same
-  body re-answers the stored n and adds nothing; same key + anything else is 409. A 404 remove
-  stores nothing, so it never uses up a key.
-- Disk full: commit fails with ENOSPC, mapped to 507, nothing is written; reads are unaffected;
-  when space returns the next commit succeeds with no restart.
-- Long-poll /since: readers subscribe to a broadcast channel before scanning; every committed
-  change closes it, waking all 150+ waiters at once; a timer answers 200 on timeout.
-- Limits enforced: id/key 1..200 chars, data <=32768 chars (413), limit 1..1000, n<=last (410),
-  malformed 400, unknown path 404, wrong method 405.
+- `feed.log` is the only source of truth: records framed [len][payload][crc32]; each 200 is
+  answered only after the record is fsynced, so it survives power cuts. On open, a torn/crc
+  -broken tail is truncated, and a record whose n is not prev+1 is treated as corrupt tail, so
+  numbers start at 1 and never have gaps, not even after failures (a failed commit is undone).
+- One global write mutex serializes mutations, so key-check + id-check + n assignment + append
+  are atomic; n = len(index)+1, and a commit that hits ENOSPC is truncated away, so 507 adds
+  nothing and the next writer reuses the number.
+- RAM stays flat: an in-RAM offset index is ~12 B per change, and the key and live-id tables are
+  on-disk open-addressed hash files (fixed 1 KiB slots, pread probes), rebuilt in the background
+  from the log at startup. 190 MB of data costs tens of MB of RAM, not the feed.
+- Idempotency forever: each key maps on disk to {op, n, sha256(op|id|data)}; same key + same
+  body re-answers the stored n and adds nothing, anything else is 409. A 404 remove writes
+  nothing, so it never uses up a key.
+- Disk full: appends fail with ENOSPC -> 507, reads keep working, and if tables cannot be
+  rebuilt the store degrades to exact log scans, recovering to fast mode when space returns.
+- Long-poll /since subscribes to a broadcast channel before scanning (no missed wakeups); every
+  committed change wakes all 150+ waiters; a timer answers 200 at the deadline.

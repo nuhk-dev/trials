@@ -33,7 +33,7 @@ func main() {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		log.Fatalf("data dir: %v", err)
 	}
-	st, err := NewStore(dir, nil)
+	st, err := NewStore(dir)
 	if err != nil {
 		log.Fatalf("open store: %v", err)
 	}
@@ -235,29 +235,30 @@ func (s *server) since(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusGone, "n above feed")
 		return
 	}
-	if len(changes) == 0 && p.wait > 0 {
-		sub := s.st.subscribe()
-		var timeout <-chan time.Time
-		t := time.NewTimer(time.Duration(p.wait) * time.Millisecond)
-		defer t.Stop()
-		timeout = t.C
-		for {
-			select {
-			case <-sub:
-				changes, last, err = s.st.Since(p.n, p.limit)
-				if len(changes) > 0 {
-					jsonOK(w, sinceResp{Changes: changes, Last: last})
-					return
-				}
-				sub = s.st.subscribe()
-			case <-timeout:
-				changes, last, err = s.st.Since(p.n, p.limit)
-				jsonOK(w, sinceResp{Changes: changes, Last: last})
-				return
-			case <-r.Context().Done():
-				return
-			}
+	if len(changes) > 0 || p.wait == 0 {
+		jsonOK(w, sinceResp{Changes: changes, Last: last})
+		return
+	}
+	// Long poll: subscribe before scanning so no wake-up can be missed, then
+	// loop: wake -> rescan, timeout -> final scan, client gone -> stop.
+	sub := s.st.subscribe()
+	t := time.NewTimer(time.Duration(p.wait) * time.Millisecond)
+	defer t.Stop()
+	for {
+		changes, last, _ = s.st.Since(p.n, p.limit)
+		if len(changes) > 0 {
+			jsonOK(w, sinceResp{Changes: changes, Last: last})
+			return
+		}
+		select {
+		case <-sub:
+			sub = s.st.subscribe()
+		case <-t.C:
+			changes, last, _ = s.st.Since(p.n, p.limit)
+			jsonOK(w, sinceResp{Changes: changes, Last: last})
+			return
+		case <-r.Context().Done():
+			return
 		}
 	}
-	jsonOK(w, sinceResp{Changes: changes, Last: last})
 }
