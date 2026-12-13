@@ -303,8 +303,6 @@ async fn validation_400s() {
         r#"{"camera":"c","holder":"h","ttl_ms":"60000"}"#.into(),        // not a number
         r#"{"camera":"c","holder":"h","ttl_ms":60000,"x":not json}"#.into(), // broken JSON
         format!(r#"{{"camera":"{}","holder":"h","ttl_ms":60000}}"#, "c".repeat(201)),
-        r#"{"camera":"c","holder":"h","token":0,"ttl_ms":60000}"#.into(),   // token 0 on renew
-        r#"{"camera":"c","holder":"h","token":1.5,"ttl_ms":60000}"#.into(), // token non-integer
     ];
     for body in &cases {
         let (s, _) = call(p, "POST", "/acquire", body).await;
@@ -312,6 +310,12 @@ async fn validation_400s() {
     }
     let (s, _) = call(p, "POST", "/renew", r#"{"camera":"c","holder":"h","ttl_ms":60000}"#).await;
     assert_eq!(s, 400); // renew needs token
+    let (s, _) = call(p, "POST", "/renew", r#"{"camera":"c","holder":"h","token":0,"ttl_ms":60000}"#).await;
+    assert_eq!(s, 400); // token 0
+    let (s, _) = call(p, "POST", "/renew", r#"{"camera":"c","holder":"h","token":1.5,"ttl_ms":60000}"#).await;
+    assert_eq!(s, 400); // token not whole
+    let (s, _) = call(p, "POST", "/renew", r#"{"camera":"c","holder":"h","token":-1,"ttl_ms":60000}"#).await;
+    assert_eq!(s, 400); // token negative
     let (s, _) = call(p, "POST", "/release", r#"{"camera":"c","holder":"h"}"#).await;
     assert_eq!(s, 400); // release needs token
     let (s, _) = call(p, "POST", "/write", r#"{"camera":"c","token":0,"seq":1}"#).await;
