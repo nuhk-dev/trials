@@ -184,7 +184,7 @@ func (c *client) readLoop() {
 			return
 		case websocket.TextMessage:
 			if !utf8.Valid(data) {
-				c.h.closeClient(c, websocket.CloseInvalidPayloadData, "text is not UTF-8")
+				c.h.closeClient(c, 1007, "text is not UTF-8") // CloseInvalidPayloadData
 				return
 			}
 		}
