@@ -265,7 +265,7 @@ mod tests {
 
     #[test]
     fn cfg_ok() {
-        let b = [2u8, 0, 0x67, 0x42, 0u8, 1, 0x68];
+        let b = [0u8, 2, 0x67, 0x42, 0u8, 1, 0x68];
         let c = parse_cfg(&b).unwrap();
         assert_eq!(c.sps, vec![0x67, 0x42]);
         assert_eq!(c.pps, vec![0x68]);

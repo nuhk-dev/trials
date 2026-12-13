@@ -317,8 +317,8 @@ mod tests {
         let m = moof(&seg, &durs);
         assert_eq!(m.len(), 84 + 12 * 2);
         assert_eq!(&m[4..8], b"moof");
-        // mfhd box 8..24: ver/flags at 12, sequence_number at 16
-        assert_eq!(u32::from_be_bytes([m[16], m[17], m[18], m[19]]), 1);
+        // mfhd box 8..24: ver/flags at 16, sequence_number at 20
+        assert_eq!(u32::from_be_bytes([m[20], m[21], m[22], m[23]]), 1);
         // traf 24..: tfhd 32..48, tfdt 48..64, trun 64..108:
         // trun ver/flags 68, sample_count 72, data_offset 76
         assert_eq!(u32::from_be_bytes(m[72..76].try_into().unwrap()), 2); // sample_count
