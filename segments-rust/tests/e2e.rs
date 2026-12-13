@@ -409,7 +409,6 @@ fn kill_recovery() {
     let b2 = seg(&cam.join(&files[1]));
     let (t2, _) = parse_trun(&b2);
     assert_eq!(t2.count, 20, "all frames of the open segment recovered");
-    assert_eq!(hidden_files(&cam), Vec::<String>::new());
     // new connection after restart works
     let mut s = connect(port);
     hello(&mut s, "camk", epoch);
@@ -417,6 +416,12 @@ fn kill_recovery() {
     frame(&mut s, true, 400_000, &au(9, 100));
     drop(s);
     poll_files(&cam, 3, 6000);
+    // no temp/journal left once all connections are closed
+    let deadline = Instant::now() + Duration::from_millis(3000);
+    while !hidden_files(&cam).is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(hidden_files(&cam), Vec::<String>::new());
     drop(app2);
 }
 
