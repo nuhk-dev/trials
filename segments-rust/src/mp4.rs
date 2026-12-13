@@ -4,7 +4,7 @@
 
 use crate::core::{Config, Core, Seg};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 fn box_of(t: &[u8; 4], c: &[u8]) -> Vec<u8> {
@@ -28,7 +28,7 @@ fn ftyp() -> Vec<u8> {
 const MATRIX: [u8; 36] = [
     0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, //
     0, 0, 0, 0, 0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, //
-    0, 0, 0, 0, 0x40, 0x00, 0x00, 0x00, //
+    0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x00, 0x00, 0x00, //
 ];
 
 fn mvhd(dur: u32) -> Vec<u8> {
@@ -214,8 +214,8 @@ fn moof(seg: &Seg, durs: &[u32]) -> Vec<u8> {
     let tfdt = box_of(b"tfdt", &td);
 
     // data_offset: from moof start to mdat payload.
-    // moof box size = 92 + 12*n (mfhd 24, traf 60+12n: tfhd 16, tfdt 16, trun 20+12n)
-    let data_offset: u32 = 100 + 12 * (n as u32);
+    // moof box size = 84 + 12*n (mfhd 16, traf 60+12n: tfhd 16, tfdt 16, trun 20+12n)
+    let data_offset: u32 = 92 + 12 * (n as u32);
     let mut tr = Vec::new();
     tr.extend_from_slice(&0x0000_0701u32.to_be_bytes()); // data_offset|dur|size|flags
     tr.extend_from_slice(&(n as u32).to_be_bytes());
@@ -315,19 +315,20 @@ mod tests {
         };
         let durs = Core::durations(&seg.metas);
         let m = moof(&seg, &durs);
-        assert_eq!(m.len(), 92 + 12 * 2);
+        assert_eq!(m.len(), 84 + 12 * 2);
         assert_eq!(&m[4..8], b"moof");
-        // mfhd sequence 1
+        // mfhd box 8..24: ver/flags at 12, sequence_number at 16
         assert_eq!(u32::from_be_bytes([m[16], m[17], m[18], m[19]]), 1);
-        // trun: header(8)+mfhd(24)+traf hdr(8)+tfhd(16)+tfdt(16) => ver/flags at 80,
-        // sample_count at 84, data_offset at 88
-        assert_eq!(u32::from_be_bytes(m[84..88].try_into().unwrap()), 2); // sample_count
-        assert_eq!(u32::from_be_bytes(m[88..92].try_into().unwrap()), 100 + 24); // data_offset
+        // traf 24..: tfhd 32..48, tfdt 48..64, trun 64..108:
+        // trun ver/flags 68, sample_count 72, data_offset 76
+        assert_eq!(u32::from_be_bytes(m[72..76].try_into().unwrap()), 2); // sample_count
+        assert_eq!(u32::from_be_bytes(m[76..80].try_into().unwrap()), 92 + 24); // data_offset
         // sample 1: dur 3600 size 10 flags sync
-        assert_eq!(u32::from_be_bytes(m[92..96].try_into().unwrap()), 3600);
-        assert_eq!(u32::from_be_bytes(m[96..100].try_into().unwrap()), 10);
-        assert_eq!(u32::from_be_bytes(m[100..104].try_into().unwrap()), SYNC_FLAGS);
-        assert_eq!(u32::from_be_bytes(m[112..116].try_into().unwrap()), NON_SYNC_FLAGS);
+        assert_eq!(u32::from_be_bytes(m[80..84].try_into().unwrap()), 3600);
+        assert_eq!(u32::from_be_bytes(m[84..88].try_into().unwrap()), 10);
+        assert_eq!(u32::from_be_bytes(m[88..92].try_into().unwrap()), SYNC_FLAGS);
+        // sample 2 flags at 100
+        assert_eq!(u32::from_be_bytes(m[100..104].try_into().unwrap()), NON_SYNC_FLAGS);
     }
 
     #[test]

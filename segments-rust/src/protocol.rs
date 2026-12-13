@@ -265,10 +265,10 @@ mod tests {
 
     #[test]
     fn cfg_ok() {
-        let b = [2u8, 0, 0x67, 0x42, 1u8, 0, 0x68, 0xEE];
+        let b = [2u8, 0, 0x67, 0x42, 0u8, 1, 0x68];
         let c = parse_cfg(&b).unwrap();
         assert_eq!(c.sps, vec![0x67, 0x42]);
-        assert_eq!(c.pps, vec![0x68, 0xEE]);
+        assert_eq!(c.pps, vec![0x68]);
         assert_eq!(cfg_payload(&c), b.to_vec());
     }
 

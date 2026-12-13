@@ -88,7 +88,7 @@ mod tests {
         assert_eq!(recs[0].payload_off, 5);
         assert_eq!(recs[1].typ, REC_F);
         assert_eq!(recs[1].payload, b"hello-frame");
-        assert_eq!(recs[1].payload_off, (5 + 16 + 9 + 5) as u64);
+        assert_eq!(recs[1].payload_off, (5 + 16 + 4 + 5) as u64);
     }
 
     #[test]
@@ -99,9 +99,9 @@ mod tests {
         let good = buf.len();
         buf.extend_from_slice(b"\xff\xff\xff\xff"); // torn partial record
         let recs = parse(&buf);
-        assert_eq!(recs.len(), 1);
-        assert_eq!(recs[0].payload, b"aaaa");
-        assert_eq!(good, recs[0].payload_off as usize + 4 + 4);
+        assert_eq!(recs.len(), 2); // complete records kept, torn tail dropped
+        assert_eq!(recs[1].payload, b"bbbb");
+        assert_eq!(good, recs[1].payload_off as usize + 4 + 4);
     }
 
     #[test]

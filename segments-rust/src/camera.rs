@@ -279,7 +279,6 @@ pub fn recover_camera(dir: &Path) -> std::io::Result<()> {
     if let Some(c) = core.as_mut() {
         if let Some(s) = c.take_seg() {
             mp4::write_segment(dir, c, &s, &mut jfile, seq)?;
-            seq += 1;
         }
     }
     drop(jfile);

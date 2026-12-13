@@ -6,7 +6,7 @@ mod protocol;
 
 use camera::Live;
 use protocol::Reader;
-use std::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::HashMap;
 use std::io;
 use std::net::TcpListener;
@@ -38,7 +38,11 @@ fn main() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(8080);
-    let vdir = PathBuf::from(std::env::var("VIDEO_DIR").unwrap_or_else(|_| "video".to_string()));
+    let vdir = PathBuf::from(
+        std::env::var("VIDEO_DIR")
+            .or_else(|_| std::env::var("DATA_DIR"))
+            .unwrap_or_else(|_| "video".to_string()),
+    );
     let _ = std::fs::create_dir_all(&vdir);
     // Recovery: turn journals of the previous run into named segments.
     if let Ok(rd) = std::fs::read_dir(&vdir) {

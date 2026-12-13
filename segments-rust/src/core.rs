@@ -2,9 +2,9 @@
 //! journal replay during recovery, so both produce byte-identical segments.
 
 pub const PTS_RATE: u64 = 90_000;
-pub const SEG_MIN_TICKS: u64 = 180_000; // 2 s
-pub const SEG_MAX_TICKS: u64 = 5_400_000; // 60 s
-pub const PTS_JUMP_TICKS: u64 = 450_000; // 5 s
+pub const SEG_MIN_TICKS: u64 = 2 * PTS_RATE; // 2 s
+pub const SEG_MAX_TICKS: u64 = 60 * PTS_RATE; // 60 s
+pub const PTS_JUMP_TICKS: u64 = 5 * PTS_RATE; // 5 s
 pub const DEFAULT_DUR: u64 = 3600; // one frame at 25 fps
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,7 +33,6 @@ pub struct Core {
     pub width: u32,
     pub height: u32,
     pub cfg: Option<Config>,
-    pub cfg_dirty: bool,
     pub seg: Option<Seg>,
     pub last_pts: Option<u64>,
 }
@@ -45,7 +44,6 @@ impl Core {
             width,
             height,
             cfg: None,
-            cfg_dirty: false,
             seg: None,
             last_pts: None,
         }
@@ -62,8 +60,7 @@ impl Core {
             }
         }
         self.last_pts = Some(pts);
-        if self.seg.is_none() && !self.cfg_dirty && key {
-            self.cfg_dirty = false;
+        if self.seg.is_none() && key {
             self.seg = Some(Seg {
                 first: pts,
                 cfg: self.cfg.clone().unwrap(),
@@ -99,10 +96,10 @@ impl Core {
         closed
     }
 
-    /// A change of configuration. Returns the segment closed, if any.
+    /// A change of configuration. Returns the segment closed, if any. The
+    /// first keyframe after it starts the next segment (rule 1 gates the rest).
     pub fn cfg_change(&mut self, c: Config) -> Option<Seg> {
         self.cfg = Some(c);
-        self.cfg_dirty = true;
         self.seg.take()
     }
 
