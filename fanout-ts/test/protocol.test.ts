@@ -156,13 +156,9 @@ test('fragmented messages with control frames between the pieces are accepted', 
   await withServer(async (port) => {
     const r = await RawWS.connect(port);
     await r.next(); // hello
-    // A ping sits between two fragments of one message; the whole message is
-    // accepted and the ping is answered.
-    r.text('{"sub":"fr', { fin: false });
-    r.ping('mid');
-    r.send(OP.CONT, Buffer.from('ag">}', 'utf8'));
     const pongs: string[] = [];
     const json: any[] = [];
+    const log: string[] = [];
     const collect = async (ms: number): Promise<void> => {
       const end = Date.now() + ms;
       for (;;) {
@@ -174,21 +170,36 @@ test('fragmented messages with control frames between the pieces are accepted', 
         } catch {
           return;
         }
+        log.push(`op=${f.opcode} fin=${f.fin} len=${f.payload.length}`);
         if (f.opcode === OP.PONG) pongs.push(f.payload.toString('utf8'));
         else if (f.opcode === OP.TEXT) json.push(JSON.parse(f.payload.toString('utf8')));
+        else if (f.opcode === OP.CLOSE) log.push(`close=${f.payload.length >= 2 ? f.payload.readUInt16BE(0) : 1005}`);
       }
     };
+    // Plain fragmentation first: the message must be assembled and answered.
+    r.text('{"sub":"fr', { fin: false });
+    r.send(OP.CONT, Buffer.from('ag2">}'));
+    await collect(3000);
+    assert.ok(
+      json.some((m) => m.sub === 'frag2' && m.last === 0),
+      `plain fragmented sub accepted (frames=${JSON.stringify(log)} json=${JSON.stringify(json)})`,
+    );
+    // A ping sits between two fragments of one message; the whole message is
+    // accepted and the ping is answered.
+    r.text('{"sub":"fr', { fin: false });
+    r.ping('mid');
+    r.send(OP.CONT, Buffer.from('ag">}', 'utf8'));
     await collect(4000);
-    assert.ok(pongs.includes('mid'), `ping between fragments was answered (pongs=${JSON.stringify(pongs)})`);
+    assert.ok(pongs.includes('mid'), `ping between fragments was answered (frames=${JSON.stringify(log)})`);
     assert.ok(
       json.some((m) => m.sub === 'frag' && m.last === 0),
-      `fragmented sub accepted (json=${JSON.stringify(json)})`,
+      `fragmented sub accepted (frames=${JSON.stringify(log)} json=${JSON.stringify(json)})`,
     );
     await publish(port, 'frag', 'came-through');
     await collect(4000);
     assert.ok(
       json.some((m) => m.topic === 'frag' && m.n === 1 && m.data === 'came-through'),
-      `delivered after a fragmented sub (json=${JSON.stringify(json)})`,
+      `delivered after a fragmented sub (frames=${JSON.stringify(log)} json=${JSON.stringify(json)})`,
     );
     r.destroy();
   });

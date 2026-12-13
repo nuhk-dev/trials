@@ -60,12 +60,33 @@ test('the epoch is stable inside a process and differs after a restart', async (
 test('a stalled HTTP request is closed, so a dead client cannot pin resources', async () => {
   const port = await freePort();
   const child = await spawnApp(port);
-  const sock = net.createConnection({ port, host: '127.0.0.1' });
   try {
     const res = await fetch(`http://127.0.0.1:${port}/stats`);
     assert.equal(res.status, 200);
-    await new Promise<void>((r) => sock.once('connect', () => r()));
-    sock.write('POST /publish HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1000\r\n\r\npartial');
+    // Connect only now: an await between createConnection and the listener
+    // would let 'connect' fire unobserved and hang the test.
+    const sock = net.createConnection({ port, host: '127.0.0.1' });
+    try {
+      await new Promise<void>((r) => sock.once('connect', () => r()));
+      sock.write('POST /publish HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1000\r\n\r\npartial');
+      const died = await new Promise<string>((res2) => {
+        const t = setTimeout(() => res2('timeout'), 12000);
+        const done = (how: string): void => {
+          clearTimeout(t);
+          res2(how);
+        };
+        sock.once('end', () => done('end'));
+        sock.once('close', () => done('close'));
+        sock.once('error', () => done('error'));
+      });
+      assert.notEqual(died, 'timeout', 'the stalled connection was never closed');
+    } finally {
+      sock.destroy();
+    }
+  } finally {
+    child.kill('SIGKILL');
+    await finished(child);
+  }
     const died = await new Promise<string>((res2) => {
       const t = setTimeout(() => res2('timeout'), 12000);
       const done = (how: string): void => {
