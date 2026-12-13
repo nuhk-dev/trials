@@ -339,7 +339,8 @@ func checkMoov(t *testing.T, moov []byte, w, h uint16, sps, pps []byte) {
 		t.Fatalf("avc1 children = %v", types(kids2))
 	}
 	ac := kids2[0].data
-	if ac[4]&0x1F != 3 {
+	// ac[4] = reserved(6 bits, all 1) | lengthSizeMinusOne(2 bits)
+	if ac[4]&0x03 != 3 {
 		t.Fatal("lengthSizeMinusOne != 3")
 	}
 	exp := append([]byte{byte(len(sps) >> 8), byte(len(sps))}, sps...)
