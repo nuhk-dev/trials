@@ -4,9 +4,13 @@
 
 import http from 'node:http';
 import fs from 'node:fs/promises';
+import { webcrypto } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { decodeBase64URL, importJWK } from 'jose';
+import { importJWK } from 'jose';
+import { decode as base64urlDecode } from 'jose/base64url';
+
+type CryptoKeyT = webcrypto.CryptoKey;
 
 const MAX_TOKEN_CHARS = 8192;
 const MAX_BODY_BYTES = 65536;
@@ -166,12 +170,12 @@ function isObject(v: unknown): v is Record<string, unknown> {
 // ---------------------------------------------------------------------------
 // Key set fetching and caching.
 
-type KeyEntry = { alg: Alg; key: CryptoKey };
+type KeyEntry = { alg: Alg; key: CryptoKeyT };
 
 function modulusBits(nB64: string): number {
   let bytes: Uint8Array;
   try {
-    bytes = decodeBase64URL(nB64);
+    bytes = base64urlDecode(nB64);
   } catch {
     return 0;
   }
@@ -221,7 +225,7 @@ async function buildKeySet(doc: Record<string, unknown>): Promise<Map<string, Ke
       }
     }
     try {
-      const key = await importJWK(jwk as Parameters<typeof importJWK>[0], alg);
+      const key = (await importJWK(jwk as Parameters<typeof importJWK>[0], alg)) as unknown as CryptoKeyT;
       map.set(kid, { alg, key });
     } catch {
       map.set(kid, null); // a broken key does not stop the others
@@ -399,11 +403,11 @@ type Verification =
   | { status: 401 }
   | { status: 403 };
 
-async function verifySignature(alg: Alg, key: CryptoKey, sig: Uint8Array, data: Uint8Array): Promise<boolean> {
+async function verifySignature(alg: Alg, key: CryptoKeyT, sig: Uint8Array, data: Uint8Array): Promise<boolean> {
   try {
-    if (alg === 'RS256') return await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, sig, data);
-    if (alg === 'ES256') return await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, sig, data);
-    return await crypto.subtle.verify('Ed25519', key, sig, data);
+    if (alg === 'RS256') return await webcrypto.subtle.verify('RSASSA-PKCS1-v1_5', key, sig, data);
+    if (alg === 'ES256') return await webcrypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, sig, data);
+    return await webcrypto.subtle.verify('Ed25519', key, sig, data);
   } catch {
     return false;
   }
@@ -512,8 +516,8 @@ async function verifyToken(
   let header: Record<string, unknown>;
   let payload: Record<string, unknown>;
   try {
-    header = parseJsonStrict(decodeUtf8Strict(decodeBase64URL(h))) as Record<string, unknown>;
-    payload = parseJsonStrict(decodeUtf8Strict(decodeBase64URL(p))) as Record<string, unknown>;
+    header = parseJsonStrict(decodeUtf8Strict(base64urlDecode(h))) as Record<string, unknown>;
+    payload = parseJsonStrict(decodeUtf8Strict(base64urlDecode(p))) as Record<string, unknown>;
   } catch {
     return { status: 401 };
   }
@@ -539,7 +543,7 @@ async function verifyToken(
 
   let sig: Uint8Array;
   try {
-    sig = decodeBase64URL(s);
+    sig = base64urlDecode(s);
   } catch {
     return { status: 401 };
   }

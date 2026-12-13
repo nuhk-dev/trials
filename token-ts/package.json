@@ -9,7 +9,7 @@
   "scripts": {
     "build": "tsc --noEmit",
     "start": "node app.ts",
-    "test": "node --test test/"
+    "test": "node --test test/*.test.ts"
   },
   "dependencies": {
     "jose": "^6.3.1"
