@@ -473,6 +473,9 @@ pub struct App {
     pub state: Mutex<State>,
     pub damaged: AtomicBool,
     pub status: RwLock<Status>,
+    /// Bumped on every committed change. Lets the engine tell a disk snapshot that
+    /// predates a handler's commit from one that includes it (no lost-hold window).
+    pub ver: std::sync::atomic::AtomicU64,
 }
 
 impl App {
@@ -503,6 +506,7 @@ fn engine(video_dir: PathBuf, state_dir: PathBuf, clock_file: PathBuf, app: Arc<
     loop {
         let clock = read_clock(&clock_file);
         let segs = scan(&video_dir);
+        let v0 = app.ver.load(Ordering::SeqCst);
         let loaded = load_state(&state_dir);
         {
             let mut st = app.state.lock().unwrap();
@@ -510,7 +514,9 @@ fn engine(video_dir: PathBuf, state_dir: PathBuf, clock_file: PathBuf, app: Arc<
                 app.damaged.store(true, Ordering::SeqCst);
             } else {
                 app.damaged.store(false, Ordering::SeqCst);
-                *st = loaded.state;
+                if app.ver.load(Ordering::SeqCst) == v0 {
+                    *st = loaded.state;
+                }
             }
             let bytes: u64 = segs.iter().map(|s| s.size).sum();
             let held = segs.iter().filter(|s| is_held(s, &st.holds)).count() as u64;
@@ -606,6 +612,7 @@ fn handle(mut rq: tiny_http::Request, app: &Arc<App>, state_dir: &Path) {
             return respond(rq, 507, "{\"error\":\"state disk full\"}");
         }
         *st = cand;
+        app.ver.fetch_add(1, Ordering::SeqCst);
         return respond(rq, 200, "{}");
     }
 
@@ -631,6 +638,7 @@ fn handle(mut rq: tiny_http::Request, app: &Arc<App>, state_dir: &Path) {
             return respond(rq, 507, "{\"error\":\"state disk full\"}");
         }
         *st = cand;
+        app.ver.fetch_add(1, Ordering::SeqCst);
         return respond(rq, 200, "{}");
     }
 
@@ -648,6 +656,7 @@ fn handle(mut rq: tiny_http::Request, app: &Arc<App>, state_dir: &Path) {
             return respond(rq, 507, "{\"error\":\"state disk full\"}");
         }
         *st = cand;
+        app.ver.fetch_add(1, Ordering::SeqCst);
         return respond(rq, 200, "{}");
     }
 
@@ -925,6 +934,7 @@ pub fn start() -> std::io::Result<()> {
     let app = Arc::new(App {
         state: Mutex::new(loaded.state),
         damaged: AtomicBool::new(loaded.damaged),
+        ver: std::sync::atomic::AtomicU64::new(0),
         status: RwLock::new(Status {
             state: "stopped",
             free: 0,

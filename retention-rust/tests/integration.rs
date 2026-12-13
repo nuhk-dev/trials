@@ -149,6 +149,29 @@ fn put(path: &str, body: &Value) -> u16 {
     http("PUT", path, Some(&body.to_string())).0
 }
 
+fn list(cam: &str) -> Vec<String> {
+    let mut v: Vec<String> = match fs::read_dir(base().join("video").join(cam)) {
+        Ok(rd) => rd
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect(),
+        Err(_) => vec![],
+    };
+    v.sort();
+    v
+}
+
+fn dump(tag: &str) -> String {
+    format!(
+        "[{tag}] spct1={:?} spct2={:?} mint1={:?} status={} holds={}",
+        list("spct1"),
+        list("spct2"),
+        list("mint1"),
+        http("GET", "/status", None).1,
+        http("GET", "/holds", None).1
+    )
+}
+
 #[test]
 fn end_to_end() {
     server();
@@ -236,7 +259,7 @@ fn end_to_end() {
     assert_eq!(http("DELETE", "/hold/h2", None).0, 404);
 
     // ---- space rule: reserve above current free ----
-    for i in 0..11i64 {
+    for i in 0..14i64 {
         mk("spct1", t + i * 1000, 1000);
     }
     let free = status()["free"].as_u64().unwrap();
@@ -252,7 +275,7 @@ fn end_to_end() {
     assert!(!a1.exists());
     let oldest_gone = (0..5).all(|i| !base().join("video").join("spct1").join(format!("{}-1000.mp4", t + i * 1000)).exists());
     assert!(oldest_gone, "space rule deletes oldest start first");
-    let newest = base().join("video").join("spct1").join(format!("{}-1000.mp4", t + 10_000));
+    let newest = base().join("video").join("spct1").join(format!("{}-1000.mp4", t + 13_000));
     assert!(newest.exists(), "newest must stay: stop once free is enough");
     let n = count_segs("spct1");
     std::thread::sleep(Duration::from_millis(1200));
@@ -261,9 +284,12 @@ fn end_to_end() {
 
     // a hold protects the newest segment under pressure
     assert_eq!(
-        put("/hold", &json!({"id": "hs", "camera": "spct1", "from": t + 9_999, "to": t + 11_001})),
+        put("/hold", &json!({"id": "hs", "camera": "spct1", "from": t + 12_999, "to": t + 14_001})),
         200
     );
+    for i in 0..8i64 {
+        mk("spct2", t + 20_000 + i * 1000, 1000);
+    }
     let free = status()["free"].as_u64().unwrap();
     assert_eq!(
         put("/policy", &json!({"reserve": free + 3 * 1024 * 1024, "cameras": {"*": {"min": 0, "max": 1000}}})),
@@ -271,9 +297,10 @@ fn end_to_end() {
     );
     assert!(
         wait_for(|| status()["free"].as_u64().unwrap() >= free + 3 * 1024 * 1024, 6),
-        "space rule again"
+        "space rule again: {}",
+        dump("round2")
     );
-    assert!(newest.exists(), "held segment never deleted");
+    assert!(newest.exists(), "held segment never deleted: {}", dump("round2b"));
 
     // ---- non-segment files are never touched ----
     fs::write(base().join("video").join("spct1").join("tmpfile"), b"x").unwrap();
