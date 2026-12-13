@@ -136,13 +136,18 @@ impl Recorder {
             (Some(e), Some(s), Some(p)) => (*e, s.clone(), p.clone()),
             _ => return, // nothing passes before the first SR / full config
         };
+        let cfg_changed = self
+            .last_cfg
+            .as_ref()
+            .map(|c| c.0 != sps || c.1 != pps)
+            .unwrap_or(true);
         if !self.h_sent {
             let (w, h) = self.dims.unwrap_or((0, 0));
             self.sink.send(build_h(&self.camera, epoch, w, h));
             self.h_sent = true;
             self.sink.send(build_c(&sps, &pps));
-            self.last_cfg = Some((sps.clone(), pps.clone()));
-        } else if self.last_cfg.as_ref().map_or(true, |c| c != &(sps, pps)) {
+            self.last_cfg = Some((sps, pps));
+        } else if cfg_changed {
             self.sink.send(build_c(&sps, &pps));
             self.last_cfg = Some((sps, pps));
         }

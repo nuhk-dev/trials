@@ -34,7 +34,7 @@ fn b64(s: &str) -> Option<Vec<u8>> {
 /// Parse an SDP document; find the first video media with an
 /// `a=rtpmap:<pt> H264/90000` line.
 pub fn parse(text: &str) -> Result<SdpInfo, String> {
-    let mut reader = std::io::BufReader::new(text.as_bytes());
+    let mut reader = std::io::Cursor::new(text.as_bytes());
     let sdp = sdp::SessionDescription::unmarshal(&mut reader).map_err(|e| e.to_string())?;
     let mut media = Vec::new();
     for md in &sdp.media_descriptions {
