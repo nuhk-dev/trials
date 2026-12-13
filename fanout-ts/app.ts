@@ -8,12 +8,10 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Socket } from 'node:net';
-import wsPkg from 'ws';
+import type { Duplex } from 'node:stream';
+import { WebSocketServer, WebSocket, type RawData } from 'ws';
 
-const { WebSocketServer } = wsPkg;
-type RawData = wsPkg.RawData;
-type WSConn = wsPkg.WebSocket;
+type WSConn = WebSocket;
 
 const TOPIC_RE = /^[a-z0-9.-]{1,60}$/;
 const MAX_DATA = 16384; // characters of `data`
@@ -398,7 +396,6 @@ export function startServer(port: number): Promise<AppHandle> {
     maxPayload: MAX_PAYLOAD, // over 4096 bytes -> 1009, checked as frames arrive
     perMessageDeflate: false,
     clientTracking: false,
-    closeTimeout: 1500,
   });
   server.requestTimeout = REQ_TIMEOUT_MS;
   server.headersTimeout = 15000;
@@ -407,7 +404,7 @@ export function startServer(port: number): Promise<AppHandle> {
 
   // ws validates method / Upgrade / Sec-WebSocket-Key / Sec-WebSocket-Version
   // and answers 400 (405 for a non-GET) when they are not right.
-  server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) => {
+  server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     let path: string;
     try {
       path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;

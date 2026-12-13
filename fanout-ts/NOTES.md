@@ -14,8 +14,8 @@
   in order, from `L+1`; re-subscribing adds nothing and sends nothing twice.
 - Per client: a queue plus `ws.send` callbacks. Pending counts messages and `data` bytes;
   over 1000 messages or 1 MiB it closes 1013 in 100 ms (well inside 2 s), and a peer that
-  never reads is torn down (`closeTimeout` + a 900 ms force `terminate`). Pumping stops at
-  64 KiB buffered, so a stalled socket cannot grow the heap unbounded.
+  never reads is torn down by a 900 ms force `terminate`. Pumping stops at 64 KiB buffered,
+  so a stalled socket cannot grow the heap unbounded.
 - Publish cost is one `JSON.stringify` plus one enqueue per subscriber; closing a slow client
   happens in a timer, never in the publish path, so 100 unread clients delay nobody.
 - Ping all clients every 3 s; anyone silent (no pong) for 10 s closes on the next tick.

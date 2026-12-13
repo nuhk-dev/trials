@@ -81,7 +81,7 @@ test('stats reports clients and dropped', async () => {
   await withServer(async (port) => {
     const res = await fetch(`http://127.0.0.1:${port}/stats`);
     assert.equal(res.status, 200);
-    const body = await res.json();
+    const body: any = await res.json();
     assert.equal(typeof body.clients, 'number');
     assert.equal(typeof body.dropped, 'number');
     assert.ok(Number.isInteger(body.clients) && Number.isInteger(body.dropped));

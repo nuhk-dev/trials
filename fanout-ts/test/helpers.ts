@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { spawn, type ChildProcess } from 'node:child_process';
-import wsPkg from 'ws';
+import { WebSocket, type RawData } from 'ws';
 import { startServer, type AppHandle } from '../app.ts';
 
 export const APP_PATH = fileURLToPath(new URL('../app.ts', import.meta.url));
@@ -330,16 +330,16 @@ export class RawWS {
 // High-level client with an inbox, so tests can wait for one JSON message
 // while other messages flow past.
 export class Client {
-  readonly ws: wsPkg.WebSocket;
+  readonly ws: WebSocket;
   readonly all: any[] = []; // every message this client has received
   private inbox: any[] = [];
   private waiters: { res: (v: any) => void; timer: NodeJS.Timeout }[] = [];
   closed: { code: number; reason: string } | null = null;
   private closeResolvers: ((v: { code: number; reason: string }) => void)[] = [];
 
-  constructor(ws: wsPkg.WebSocket) {
+  constructor(ws: WebSocket) {
     this.ws = ws;
-    ws.on('message', (d: wsPkg.RawData) => {
+    ws.on('message', (d: RawData) => {
       const obj = JSON.parse(Buffer.isBuffer(d) ? d.toString('utf8') : String(d));
       this.all.push(obj);
       const w = this.waiters.shift();
@@ -411,9 +411,9 @@ export async function connectClient(port: number, path = '/ws'): Promise<Client>
   return c;
 }
 
-export function wsConnect(url: string): Promise<wsPkg.WebSocket> {
+export function wsConnect(url: string): Promise<WebSocket> {
   return new Promise((res, rej) => {
-    const ws = new wsPkg.WebSocket(url, { maxPayload: 64 * 1024 * 1024 });
+    const ws = new WebSocket(url, { maxPayload: 64 * 1024 * 1024 });
     ws.once('open', () => {
       ws.removeListener('error', rej);
       res(ws);
