@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -69,7 +71,7 @@ func rawDialAddr(t *testing.T, addr string) *rawWS {
 }
 
 // mkFrame builds a client frame. Client frames must be masked.
-func mkFrame(opcode byte, fin, masked bool, rsv1 bool, payload []byte) []byte {
+func mkFrame(opcode byte, fin, masked, rsv1 bool, payload []byte) []byte {
 	b0 := opcode
 	if fin {
 		b0 |= 0x80
@@ -111,61 +113,83 @@ func (r *rawWS) write(t *testing.T, frames ...[]byte) {
 	}
 }
 
-func (r *rawWS) readFrame(t *testing.T, d time.Duration) (fin, opcode byte, payload []byte) {
+func (r *rawWS) sendJSON(t *testing.T, s string) {
 	t.Helper()
+	r.write(t, mkFrame(0x1, true, true, false, []byte(s)))
+}
+
+// tryRead parses one server frame, returning a net timeout error on d.
+func (r *rawWS) tryRead(d time.Duration) (fin, opcode byte, payload []byte, err error) {
 	r.conn.SetReadDeadline(time.Now().Add(d))
 	h := make([]byte, 2)
-	if _, err := io.ReadFull(r.br, h); err != nil {
-		t.Fatalf("raw read: %v", err)
+	if _, err = io.ReadFull(r.br, h); err != nil {
+		return
 	}
 	if h[1]&0x80 != 0 {
-		t.Fatalf("server sent a masked frame")
+		err = fmt.Errorf("server sent a masked frame")
+		return
 	}
 	fin = h[0] & 0x80
 	opcode = h[0] & 0x0f
-	l := h[1] & 0x7f
-	switch l {
+	var size uint64
+	switch l := h[1] & 0x7f; l {
 	case 126:
 		e := make([]byte, 2)
-		io.ReadFull(r.br, e)
-		l = byte(binary.BigEndian.Uint16(e))
-		payload = make([]byte, l)
+		if _, err = io.ReadFull(r.br, e); err != nil {
+			return
+		}
+		size = uint64(binary.BigEndian.Uint16(e))
 	case 127:
 		e := make([]byte, 8)
-		io.ReadFull(r.br, e)
-		if binary.BigEndian.Uint64(e) > 1<<20 {
-			t.Fatalf("frame too large: %d", binary.BigEndian.Uint64(e))
+		if _, err = io.ReadFull(r.br, e); err != nil {
+			return
 		}
-		payload = make([]byte, binary.BigEndian.Uint64(e))
+		size = binary.BigEndian.Uint64(e)
 	default:
-		payload = make([]byte, l)
+		size = uint64(l)
 	}
-	if _, err := io.ReadFull(r.br, payload); err != nil {
-		t.Fatalf("raw payload read: %v", err)
+	if size > 1<<20 {
+		err = fmt.Errorf("frame too large: %d", size)
+		return
+	}
+	payload = make([]byte, size)
+	_, err = io.ReadFull(r.br, payload)
+	return
+}
+
+func (r *rawWS) readFrame(t *testing.T, d time.Duration) (fin, opcode byte, payload []byte) {
+	t.Helper()
+	fin, opcode, payload, err := r.tryRead(d)
+	if err != nil {
+		t.Fatalf("raw read: %v", err)
 	}
 	return
 }
 
-// readText skips server pings (answering with a pong) until a text frame.
+// readText answers server pings with pongs, skips pongs, and returns the
+// next text frame. A close frame fails the test.
 func (r *rawWS) readText(t *testing.T, d time.Duration) []byte {
 	t.Helper()
 	end := time.Now().Add(d)
 	for {
-		fin, op, p := r.readFrame(t, time.Until(end))
-		if fin == 0 {
-			t.Fatalf("fragmented server text frame")
+		left := time.Until(end)
+		if left <= 0 {
+			t.Fatalf("timed out waiting for text frame")
+		}
+		fin, op, p, err := r.tryRead(left)
+		if err != nil {
+			t.Fatalf("raw read: %v", err)
+		}
+		if op == 0x1 && fin != 0 {
+			return p
 		}
 		switch op {
-		case 0x1:
-			return p
 		case 0x9:
 			r.write(t, mkFrame(0xA, true, true, false, p))
+		case 0xA, 0x0:
+			// pong, continuation: skip
 		case 0x8:
-			code := uint16(1005)
-			if len(p) >= 2 {
-				code = binary.BigEndian.Uint16(p)
-			}
-			t.Fatalf("connection closed: %d (%q)", code, p)
+			t.Fatalf("connection closed: %q", p)
 		default:
 			t.Fatalf("unexpected server opcode %d", op)
 		}
@@ -191,6 +215,33 @@ func (r *rawWS) readHello(t *testing.T) {
 	p := r.readText(t, 5*time.Second)
 	if !bytes.HasPrefix(p, []byte(`{"hello":"`)) {
 		t.Fatalf("first message not hello: %s", p)
+	}
+}
+
+// expectNoText asserts no message arrives within d (pings are answered).
+func expectNoText(t *testing.T, r *rawWS, d time.Duration) {
+	t.Helper()
+	end := time.Now().Add(d)
+	for {
+		left := time.Until(end)
+		if left <= 0 {
+			return
+		}
+		_, op, p, err := r.tryRead(left)
+		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				return
+			}
+			t.Fatalf("connection broke: %v", err)
+		}
+		switch op {
+		case 0x1:
+			t.Fatalf("unexpected message: %s", p)
+		case 0x8:
+			t.Fatalf("connection closed: %q", p)
+		case 0x9:
+			r.write(t, mkFrame(0xA, true, true, false, p))
+		}
 	}
 }
 
@@ -229,7 +280,7 @@ func TestProtocolCloseCodes(t *testing.T) {
 		{"fragmented control", func(t *testing.T, r *rawWS) {
 			r.write(t, mkFrame(0x9, false, true, false, []byte("p")))
 		}, 1002},
-		{"text after close start", func(t *testing.T, r *rawWS) {
+		{"fragmented close", func(t *testing.T, r *rawWS) {
 			r.write(t, mkFrame(0x8, false, true, false, nil))
 		}, 1002},
 	}
@@ -285,7 +336,10 @@ func TestServerPingsWithin3s(t *testing.T) {
 	hs, _ := newTestServer(t)
 	r := rawDial(t, hs)
 	r.readHello(t)
-	_, op, _ := r.readFrame(t, 3*time.Second)
+	_, op, _, err := r.tryRead(3 * time.Second)
+	if err != nil {
+		t.Fatalf("no frame within 3 s: %v", err)
+	}
 	if op != 0x9 {
 		t.Fatalf("expected ping within 3 s, opcode %d", op)
 	}
@@ -298,7 +352,14 @@ func TestSilentClientClosed(t *testing.T) {
 	// never answer the server's pings: closed ~10 s after last activity
 	end := time.Now().Add(14 * time.Second)
 	for {
-		_, op, _ := r.readFrame(t, time.Until(end))
+		left := time.Until(end)
+		if left <= 0 {
+			t.Fatalf("silent client was never closed")
+		}
+		_, op, _, err := r.tryRead(left)
+		if err != nil {
+			t.Fatalf("silent client read: %v", err)
+		}
 		if op == 0x8 {
 			return
 		}
@@ -309,11 +370,19 @@ func TestSilentClientClosed(t *testing.T) {
 }
 
 func TestGracefulShutdown(t *testing.T) {
+	goroot := os.Getenv("GOROOT")
+	if goroot == "" {
+		goroot = runtime.GOROOT()
+	}
+	gobin := filepath.Join(goroot, "bin", "go")
+	if _, err := os.Stat(gobin); err != nil {
+		t.Skipf("go toolchain not found at %s", gobin)
+	}
 	dir := t.TempDir()
 	bin := dir + "/app"
-	out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput()
+	out, err := exec.Command(gobin, "build", "-o", bin, ".").CombinedOutput()
 	if err != nil {
-		t.Skipf("go build not available in test env: %v\n%s", err, out)
+		t.Skipf("go build failed: %v\n%s", err, out)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

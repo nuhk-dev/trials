@@ -128,7 +128,7 @@ func (c *client) finish() {
 // payload via the writer so that only one goroutine writes data.
 func (c *client) readLoop() {
 	c.conn.SetReadLimit(maxMsgBytes)
-	c.conn.SetPingHandler(func(payload string) {
+	c.conn.SetPingHandler(func(payload string) error {
 		c.noteSeen()
 		c.mu.Lock()
 		if !c.closed && len(c.pongs) < 64 {
@@ -136,16 +136,20 @@ func (c *client) readLoop() {
 		}
 		c.mu.Unlock()
 		c.notify()
+		return nil
 	})
-	c.conn.SetPongHandler(func(string) { c.noteSeen() })
-	defer func() {
-		c.conn.Close()
-		c.h.drop(c)
-	}()
+	c.conn.SetPongHandler(func(string) error {
+		c.noteSeen()
+		return nil
+	})
 
 	for {
 		mt, data, err := c.conn.ReadMessage()
 		if err != nil {
+			// Socket dead, client asked to close (gorilla answered), or
+			// gorilla already sent a protocol close: tear everything down.
+			c.conn.Close()
+			c.h.drop(c)
 			return
 		}
 		c.noteSeen()
@@ -154,7 +158,7 @@ func (c *client) readLoop() {
 			return
 		}
 		if !c.handleControl(data) {
-			return
+			return // the writer sends the 1008 close frame and closes
 		}
 	}
 }

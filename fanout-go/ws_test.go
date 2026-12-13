@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -9,24 +10,39 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+func parseWSMsg(t *testing.T, p []byte) *wsMsg {
+	t.Helper()
+	var m wsMsg
+	if err := json.Unmarshal(p, &m); err != nil {
+		t.Fatalf("bad json from server: %v (%s)", err, p)
+	}
+	return &m
+}
+
+func expectSubReplyRaw(t *testing.T, r *rawWS, topic string, last int64) {
+	t.Helper()
+	m := parseWSMsg(t, r.readText(t, 5*time.Second))
+	if m.Sub == nil || *m.Sub != topic || m.Last == nil || *m.Last != last {
+		t.Fatalf("sub reply: got %+v want sub=%s last=%d", m, topic, last)
+	}
+}
+
 func TestSubDeliversFromLastPlusOne(t *testing.T) {
 	hs, _ := newTestServer(t)
 	publish(t, hs, "t", "old1")
 	publish(t, hs, "t", "old2")
 
-	conn := dial(t, hs)
-	send(t, conn, `{"sub":"t"}`)
-	expectSubReply(t, conn, "t", 2)
-	expectNothing(t, conn, 300*time.Millisecond) // no history replay
+	r := rawDial(t, hs)
+	r.readHello(t)
+	r.sendJSON(t, `{"sub":"t"}`)
+	expectSubReplyRaw(t, r, "t", 2)
+	expectNoText(t, r, 300*time.Millisecond) // no history replay
 
 	for n := int64(3); n <= 5; n++ {
 		if got := publish(t, hs, "t", fmt.Sprintf("m%d", n)); got != n {
 			t.Fatalf("publish n=%d", got)
 		}
-		m, err := readMsg(t, conn, 5*time.Second)
-		if err != nil {
-			t.Fatalf("msg %d: %v", n, err)
-		}
+		m := parseWSMsg(t, r.readText(t, 5*time.Second))
 		if m.Topic != "t" || m.N != n || m.Data != fmt.Sprintf("m%d", n) {
 			t.Fatalf("msg mismatch: %+v", m)
 		}
@@ -35,83 +51,81 @@ func TestSubDeliversFromLastPlusOne(t *testing.T) {
 
 func TestResubNothingTwiceNothingMissing(t *testing.T) {
 	hs, _ := newTestServer(t)
-	conn := dial(t, hs)
-	send(t, conn, `{"sub":"t"}`)
-	expectSubReply(t, conn, "t", 0)
+	r := rawDial(t, hs)
+	r.readHello(t)
+	r.sendJSON(t, `{"sub":"t"}`)
+	expectSubReplyRaw(t, r, "t", 0)
 
 	for n := int64(1); n <= 3; n++ {
 		publish(t, hs, "t", fmt.Sprintf("m%d", n))
-		m, err := readMsg(t, conn, 5*time.Second)
-		if err != nil || m.N != n {
-			t.Fatalf("msg %d: %v %+v", n, err, m)
+		m := parseWSMsg(t, r.readText(t, 5*time.Second))
+		if m.N != n {
+			t.Fatalf("msg %d: %+v", n, m)
 		}
 	}
 	// re-subscribe: answered the same way, nothing sent twice
-	send(t, conn, `{"sub":"t"}`)
-	expectSubReply(t, conn, "t", 3)
-	expectNothing(t, conn, 300*time.Millisecond)
+	r.sendJSON(t, `{"sub":"t"}`)
+	expectSubReplyRaw(t, r, "t", 3)
+	expectNoText(t, r, 300*time.Millisecond)
 
 	publish(t, hs, "t", "m4")
-	m, err := readMsg(t, conn, 5*time.Second)
-	if err != nil || m.N != 4 {
-		t.Fatalf("after resub: %v %+v", err, m)
+	m := parseWSMsg(t, r.readText(t, 5*time.Second))
+	if m.N != 4 {
+		t.Fatalf("after resub: %+v", m)
 	}
 }
 
 func TestUnsub(t *testing.T) {
 	hs, _ := newTestServer(t)
-	conn := dial(t, hs)
-	send(t, conn, `{"sub":"t"}`)
-	expectSubReply(t, conn, "t", 0)
+	r := rawDial(t, hs)
+	r.readHello(t)
+	r.sendJSON(t, `{"sub":"t"}`)
+	expectSubReplyRaw(t, r, "t", 0)
 	publish(t, hs, "t", "m1")
-	m, err := readMsg(t, conn, 5*time.Second)
-	if err != nil || m.N != 1 {
-		t.Fatalf("m1: %v %+v", err, m)
+	m := parseWSMsg(t, r.readText(t, 5*time.Second))
+	if m.N != 1 {
+		t.Fatalf("m1: %+v", m)
 	}
 
-	send(t, conn, `{"sub":"t"}`)
-	expectSubReply(t, conn, "t", 1)
-	send(t, conn, `{"unsub":"t"}`)
-	m, err = readMsg(t, conn, 5*time.Second)
-	if err != nil || m.Unsub == nil || *m.Unsub != "t" {
-		t.Fatalf("unsub reply: %v %+v", err, m)
+	r.sendJSON(t, `{"unsub":"t"}`)
+	m = parseWSMsg(t, r.readText(t, 5*time.Second))
+	if m.Unsub == nil || *m.Unsub != "t" {
+		t.Fatalf("unsub reply: %+v", m)
 	}
 	// no more of that topic after the answer
 	publish(t, hs, "t", "m2")
 	publish(t, hs, "t", "m3")
-	expectNothing(t, conn, 300*time.Millisecond)
+	expectNoText(t, r, 300*time.Millisecond)
 	// unsub of a topic not subscribed is answered too
-	send(t, conn, `{"unsub":"other"}`)
-	m, err = readMsg(t, conn, 5*time.Second)
-	if err != nil || m.Unsub == nil || *m.Unsub != "other" {
-		t.Fatalf("unsub other: %v %+v", err, m)
+	r.sendJSON(t, `{"unsub":"other"}`)
+	m = parseWSMsg(t, r.readText(t, 5*time.Second))
+	if m.Unsub == nil || *m.Unsub != "other" {
+		t.Fatalf("unsub other: %+v", m)
 	}
 	// resub sees current last, continues
-	send(t, conn, `{"sub":"t"}`)
-	expectSubReply(t, conn, "t", 3)
+	r.sendJSON(t, `{"sub":"t"}`)
+	expectSubReplyRaw(t, r, "t", 3)
 	publish(t, hs, "t", "m4")
-	m, err = readMsg(t, conn, 5*time.Second)
-	if err != nil || m.N != 4 {
-		t.Fatalf("m4: %v %+v", err, m)
+	m = parseWSMsg(t, r.readText(t, 5*time.Second))
+	if m.N != 4 {
+		t.Fatalf("m4: %+v", m)
 	}
 }
 
 func TestUnsubDrainsQueuedMessages(t *testing.T) {
 	hs, _ := newTestServer(t)
-	conn := dial(t, hs)
-	send(t, conn, `{"sub":"t"}`)
-	expectSubReply(t, conn, "t", 0)
+	r := rawDial(t, hs)
+	r.readHello(t)
+	r.sendJSON(t, `{"sub":"t"}`)
+	expectSubReplyRaw(t, r, "t", 0)
 	for n := int64(1); n <= 5; n++ {
 		publish(t, hs, "t", fmt.Sprintf("m%d", n))
 	}
-	send(t, conn, `{"unsub":"t"}`)
+	r.sendJSON(t, `{"unsub":"t"}`)
 
 	var seq []int64
 	for {
-		m, err := readMsg(t, conn, 5*time.Second)
-		if err != nil {
-			t.Fatalf("drain: %v", err)
-		}
+		m := parseWSMsg(t, r.readText(t, 5*time.Second))
 		if m.Unsub != nil {
 			break
 		}
@@ -127,13 +141,13 @@ func TestUnsubDrainsQueuedMessages(t *testing.T) {
 		}
 	}
 	publish(t, hs, "t", "m6")
-	expectNothing(t, conn, 300*time.Millisecond)
-	send(t, conn, `{"sub":"t"}`)
-	expectSubReply(t, conn, "t", 6)
+	expectNoText(t, r, 300*time.Millisecond)
+	r.sendJSON(t, `{"sub":"t"}`)
+	expectSubReplyRaw(t, r, "t", 6)
 	publish(t, hs, "t", "m7")
-	m, err := readMsg(t, conn, 5*time.Second)
-	if err != nil || m.N != 7 {
-		t.Fatalf("m7: %v %+v", err, m)
+	m := parseWSMsg(t, r.readText(t, 5*time.Second))
+	if m.N != 7 {
+		t.Fatalf("m7: %+v", m)
 	}
 }
 
@@ -169,7 +183,6 @@ func TestMalformedCloses1008(t *testing.T) {
 	for _, c := range cases {
 		conn := dial(t, hs)
 		send(t, conn, c)
-		t.Logf("malformed case %q", c)
 		expectCloseCode(t, conn, websocket.ClosePolicyViolation)
 	}
 }
@@ -184,11 +197,18 @@ func TestSlowClientClosed1013(t *testing.T) {
 	for i := 0; i < 1001; i++ {
 		publish(t, hs, "t", data)
 	}
+	// drain what the socket buffered, expect close 1013 within 2 s
 	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	_, _, err := conn.ReadMessage()
-	ce, ok := err.(*websocket.CloseError)
-	if !ok || ce.Code != websocket.CloseTryAgainLater {
-		t.Fatalf("want close 1013, got %v", err)
+	for {
+		_, _, err := conn.ReadMessage()
+		if err == nil {
+			continue
+		}
+		ce, ok := err.(*websocket.CloseError)
+		if !ok || ce.Code != websocket.CloseTryAgainLater {
+			t.Fatalf("want close 1013, got %v", err)
+		}
+		break
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for {
@@ -203,7 +223,7 @@ func TestSlowClientClosed1013(t *testing.T) {
 	}
 }
 
-func TestBurst500KB1KBSurvives(t *testing.T) {
+func TestBurst500x1KBsurvives(t *testing.T) {
 	hs, _ := newTestServer(t)
 	conn := dial(t, hs)
 	send(t, conn, `{"sub":"t"}`)

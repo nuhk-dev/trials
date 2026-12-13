@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -229,18 +228,6 @@ func expectSubReply(t *testing.T, conn *websocket.Conn, topic string, last int64
 	if m.Sub == nil || *m.Sub != topic || m.Last == nil || *m.Last != last {
 		t.Fatalf("sub reply: got %+v want sub=%s last=%d", m, topic, last)
 	}
-}
-
-func expectNothing(t *testing.T, conn *websocket.Conn, d time.Duration) {
-	t.Helper()
-	m, err := readMsg(t, conn, d)
-	if err == nil {
-		t.Fatalf("unexpected message: %+v", m)
-	}
-	if ne, ok := err.(net.Error); ok && ne.Timeout() {
-		return
-	}
-	t.Fatalf("read error (not a timeout): %v", err)
 }
 
 func expectCloseCode(t *testing.T, conn *websocket.Conn, want int) {
