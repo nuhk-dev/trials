@@ -1,0 +1,2 @@
+# No third-party runtime dependencies: app.py uses only the Python 3.13
+# standard library (http.server + sqlite3). Tests use urllib from stdlib.
