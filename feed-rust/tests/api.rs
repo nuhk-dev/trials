@@ -181,7 +181,8 @@ async fn data_limit_413() {
     // empty data allowed
     let (s, b) = put(&c, &srv, &json!({"id":"e","data":"","key":"k3"})).await;
     assert_eq!(s, 200);
-    let (_, b2) = since(&c, &srv, &format!("?n={}", b["n"])).await;
+    let n = b["n"].as_u64().unwrap();
+    let (_, b2) = since(&c, &srv, &format!("?n={}", n - 1)).await;
     assert_eq!(b2["changes"][0]["data"], "");
     srv.stop_server().await;
 }
