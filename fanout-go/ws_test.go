@@ -197,16 +197,24 @@ func TestSlowClientClosed1013(t *testing.T) {
 	for i := 0; i < 1001; i++ {
 		publish(t, hs, "t", data)
 	}
-	// drain what the socket buffered, expect close 1013 within 2 s
+	// Drain what the socket buffered. The client must die within 2 s of
+	// the cap: close 1013 if it can be told, broken connection if not.
 	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	for {
 		_, _, err := conn.ReadMessage()
 		if err == nil {
 			continue
 		}
-		ce, ok := err.(*websocket.CloseError)
-		if !ok || ce.Code != websocket.CloseTryAgainLater {
-			t.Fatalf("want close 1013, got %v", err)
+		if ce, ok := err.(*websocket.CloseError); ok {
+			if ce.Code != websocket.CloseTryAgainLater {
+				t.Fatalf("close code %d want 1013", ce.Code)
+			}
+			break
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "EOF") && !strings.Contains(msg, "reset") &&
+			!strings.Contains(msg, "broken pipe") && !strings.Contains(msg, "use of closed") {
+			t.Fatalf("want close 1013 or a torn-down socket, got %v", err)
 		}
 		break
 	}

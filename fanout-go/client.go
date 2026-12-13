@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 )
@@ -24,13 +26,15 @@ type client struct {
 	conn *websocket.Conn
 	wake chan struct{}
 
-	mu     sync.Mutex
-	q      []entry
-	qb     int // queued data bytes
-	pongs  []string
-	closed bool
-	code   int // close code to send; 0 means the socket is already gone
-	reason string
+	mu       sync.Mutex
+	q        []entry
+	qb       int // queued data bytes
+	outMsgs  int64 // data messages written to the socket
+	outBytes int64 // data bytes written to the socket
+	pongs    []string
+	closed   bool
+	code     int // close code to send; 0 means the socket is already gone
+	reason   string
 
 	subs map[string]struct{} // guarded by h.mu
 
@@ -48,7 +52,16 @@ func newClient(h *hub, conn *websocket.Conn) *client {
 	return c
 }
 
-func (c *client) noteSeen() { c.seen.Store(time.Now().UnixNano()) }
+// noteSeen records that the client sent a frame. Everything the server
+// has written since is considered consumed: the client is alive and
+// talking.
+func (c *client) noteSeen() {
+	c.seen.Store(time.Now().UnixNano())
+	c.mu.Lock()
+	c.outMsgs = 0
+	c.outBytes = 0
+	c.mu.Unlock()
+}
 
 func (c *client) notify() {
 	select {
@@ -60,7 +73,7 @@ func (c *client) notify() {
 // writeLoop drains the queue, answers pings, sends its own pings every
 // 2 s, and closes clients silent for more than 10 s.
 func (c *client) writeLoop() {
-	pingT := time.NewTicker(2 * time.Second)
+	pingT := time.NewTicker(time.Second)
 	defer pingT.Stop()
 	idleT := time.NewTicker(time.Second)
 	defer idleT.Stop()
@@ -87,6 +100,12 @@ func (c *client) writeLoop() {
 			if err := c.conn.WriteMessage(websocket.TextMessage, q[i].m); err != nil {
 				c.finish()
 				return
+			}
+			if q[i].d > 0 {
+				c.mu.Lock()
+				c.outMsgs++
+				c.outBytes += int64(q[i].d)
+				c.mu.Unlock()
 			}
 		}
 		if closed {
@@ -144,7 +163,7 @@ func (c *client) readLoop() {
 	})
 
 	for {
-		mt, data, err := c.conn.ReadMessage()
+		mt, rd, err := c.conn.NextReader()
 		if err != nil {
 			// Socket dead, client asked to close (gorilla answered), or
 			// gorilla already sent a protocol close: tear everything down.
@@ -152,10 +171,22 @@ func (c *client) readLoop() {
 			c.h.drop(c)
 			return
 		}
+		data, err := io.ReadAll(rd)
+		if err != nil {
+			c.conn.Close()
+			c.h.drop(c)
+			return
+		}
 		c.noteSeen()
-		if mt == websocket.BinaryMessage {
+		switch mt {
+		case websocket.BinaryMessage:
 			c.h.closeClient(c, websocket.CloseUnsupportedData, "binary messages not allowed")
 			return
+		case websocket.TextMessage:
+			if !utf8.Valid(data) {
+				c.h.closeClient(c, websocket.CloseInvalidPayloadData, "text is not UTF-8")
+				return
+			}
 		}
 		if !c.handleControl(data) {
 			return // the writer sends the 1008 close frame and closes
@@ -163,35 +194,34 @@ func (c *client) readLoop() {
 	}
 }
 
-// handleControl parses one {"sub":...}/{"unsub":...} message. Anything
-// malformed, including unknown keys, closes the client with 1008.
+// handleControl parses one {"sub":...} or {"unsub":...} message. Keys
+// match exactly; anything malformed, including an unknown key, closes
+// the client with 1008.
 func (c *client) handleControl(data []byte) bool {
-	var m struct {
-		Sub   *string `json:"sub"`
-		Unsub *string `json:"unsub"`
+	bad := func() bool {
+		c.h.closeClient(c, websocket.ClosePolicyViolation, "malformed message")
+		return false
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
+	var m map[string]json.RawMessage
 	if err := dec.Decode(&m); err != nil || dec.More() {
-		c.h.closeClient(c, websocket.ClosePolicyViolation, "malformed message")
-		return false
+		return bad()
 	}
-	switch {
-	case m.Sub != nil && m.Unsub == nil:
-		if !topicRe.MatchString(*m.Sub) {
-			c.h.closeClient(c, websocket.ClosePolicyViolation, "invalid topic")
-			return false
+	if len(m) == 1 {
+		if raw, ok := m["sub"]; ok {
+			var topic string
+			if json.Unmarshal(raw, &topic) == nil && topicRe.MatchString(topic) {
+				c.h.sub(c, topic)
+				return true
+			}
 		}
-		c.h.sub(c, *m.Sub)
-	case m.Unsub != nil && m.Sub == nil:
-		if !topicRe.MatchString(*m.Unsub) {
-			c.h.closeClient(c, websocket.ClosePolicyViolation, "invalid topic")
-			return false
+		if raw, ok := m["unsub"]; ok {
+			var topic string
+			if json.Unmarshal(raw, &topic) == nil && topicRe.MatchString(topic) {
+				c.h.unsub(c, topic)
+				return true
+			}
 		}
-		c.h.unsub(c, *m.Unsub)
-	default:
-		c.h.closeClient(c, websocket.ClosePolicyViolation, "malformed message")
-		return false
 	}
-	return true
+	return bad()
 }

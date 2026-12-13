@@ -2,6 +2,7 @@ package main
 
 import (
 	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -46,15 +47,19 @@ func (h *hub) publish(topic, data string) int64 {
 }
 
 // deliver appends to the client queue. Called with h.mu held. Passing the
-// queue limits closes the client as slow (1013) and removes it, so a
-// publisher never blocks on a slow client.
+// limits closes the client as slow (1013) and removes it, so a publisher
+// never blocks on a slow client. Bytes and messages the server has
+// written since the client last sent anything count against the limits
+// too: a client that stops reading stalls its writer in the socket and
+// is closed within 2 s.
 func (h *hub) deliver(c *client, m []byte, topic string, d int) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return
 	}
-	if len(c.q)+1 > maxQueueMsgs || c.qb+d > maxQueueBytes {
+	if int64(len(c.q))+1+c.outMsgs > maxQueueMsgs ||
+		int64(c.qb)+int64(d)+c.outBytes > maxQueueBytes {
 		c.closed = true
 		c.code = websocket.CloseTryAgainLater
 		c.reason = "slow consumer"
@@ -64,6 +69,9 @@ func (h *hub) deliver(c *client, m []byte, topic string, d int) {
 		h.removeLocked(c)
 		c.mu.Unlock()
 		c.notify()
+		// The writer sends close 1013 if it can; if it is wedged in a
+		// full socket, break the connection by force.
+		time.AfterFunc(2*time.Second, func() { c.conn.Close() })
 		return
 	}
 	c.q = append(c.q, entry{m: m, topic: topic, d: d})
