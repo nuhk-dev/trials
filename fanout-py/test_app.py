@@ -568,7 +568,21 @@ def scan_close_code(buf: bytes) -> int | None:
 def test_slow_client_shed_1013(app: App) -> None:
     """A client that stops reading is closed with 1013 (or the connection
     is broken) once > 1000 msgs / 1 MiB pile up."""
-    s = raw_handshake(app)
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    s.connect(("127.0.0.1", app.port))
+    key = base64.b64encode(os.urandom(16)).decode()
+    s.sendall(
+        (
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode()
+    )
+    head = b""
+    while b"\r\n\r\n" not in head:
+        head += s.recv(4096)
+    assert b"101" in head.split(b"\r\n", 1)[0]
     send_json(s, {"sub": "t"})
     N = 1100
     for _ in range(N):
