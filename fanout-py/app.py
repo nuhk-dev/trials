@@ -464,12 +464,13 @@ async def _run_ws(
         _http_respond(writer, 400, "Bad Request", {"error": "bad upgrade"})
         return
     proto.send_response(response)
+    out = b"".join(c for c in proto.data_to_send() if c)
     if response.status_code != 101:
-        out = b"".join(c for c in proto.data_to_send() if c)
         writer.write(out)
         return
 
     client = Client(reader, writer, proto)
+    client._write(out)  # flush the 101 response immediately
     async with PUB_LOCK:
         CLIENTS.add(client)
         client.enqueue(
