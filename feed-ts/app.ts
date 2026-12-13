@@ -264,7 +264,9 @@ class Feed {
   private liveSize = 0;
   private keysSize = 0;
   lastN = 0;
-  private offs: number[] = [0]; // offs[k] = end byte of record k+1 in feed.log
+  private feedOffs: number[] = [0]; // feedOffs[k] = end byte of line k+1 in feed.log
+  private keysOffs: number[] = []; // keysOffs[k] = start byte of record k+1 in keys.bin; last entry = keysSize (sentinel)
+  private nRecs = 0; // number of records in keys.bin (appended, may not be fsynced)
   private keys = new KeyTable(0);
   private live = new LiveSet(0);
   private queue: Promise<unknown> = Promise.resolve();
@@ -329,6 +331,8 @@ class Feed {
     this.liveSize = fstatSync(this.liveFd).size;
     this.keysSize = fstatSync(this.keysFd).size;
     this.keys = new KeyTable(0);
+    this.keysOffs = [];
+    this.nRecs = 0;
     this.recoverFromFiles();
     this.goodFeed = this.feedSize;
     this.goodLive = this.liveSize;
@@ -355,10 +359,13 @@ class Feed {
     let lastN = 0;
     this.scanKeys((rec) => {
       this.keys.insert(rec.keyHash, rec.off);
+      this.keysOffs.push(rec.off);
       if (rec.n > feedLines) this.appendFeedLine(rec);
       lastN = rec.n;
     });
     // scanKeys() already truncated a torn record at the tail of keys.bin.
+    this.keysOffs.push(this.keysSize); // sentinel
+    this.nRecs = lastN;
     this.lastN = lastN;
     this.pendingLastN = lastN;
     if (lastN > feedLines) {
@@ -371,7 +378,7 @@ class Feed {
       fsyncSync(this.feedFd);
       this.feedSize = keep;
     }
-    if (lastN === 0) this.offs = [0];
+    if (lastN === 0) this.feedOffs = [0];
     // 3. live.bin: keep exactly lastN journal records; if its tail was lost, rewrite
     //    the whole journal from keys.bin. Then replay it into the live set.
     const liveKeep = lastN * LIVE_REC;
@@ -411,7 +418,7 @@ class Feed {
     fsyncSync(this.liveFd);
   }
 
-  // Scan feed.log, fill this.offs with line offsets. With limit > 0 stop after that many
+  // Scan feed.log, fill this.feedOffs with line offsets. With limit > 0 stop after that many
   // complete lines; bytes = end offset of the last collected line (file size when no limit).
   private scanFeed(limit: number): { bytes: number; lines: number } {
     const offs: number[] = [0];
@@ -430,13 +437,13 @@ class Feed {
         offs.push(pos + nl + 1);
         i = nl + 1;
         if (limit > 0 && count >= limit) {
-          this.offs = offs;
+          this.feedOffs = offs;
           return { bytes: offs[offs.length - 1], lines: count };
         }
       }
       pos = end;
     }
-    this.offs = offs;
+    this.feedOffs = offs;
     return { bytes: pos, lines: count };
   }
 
@@ -573,7 +580,9 @@ class Feed {
       throw e;
     }
 
-    this.offs.push(this.feedSize);
+    this.feedOffs.push(this.feedSize);
+    this.keysOffs.splice(this.nRecs, 1, keyOff, this.keysSize); // sentinel at [nRecs] = keysSize
+    this.nRecs = n;
     this.keys.insert(keyHash, keyOff);
     if (op === "put") this.live.add(hash64id(id));
     else this.live.remove(hash64id(id));
@@ -594,21 +603,24 @@ class Feed {
     const rec: { gate: Promise<boolean>; issued: boolean } = { gate: Promise.resolve(true), issued: false };
     rec.gate = prev.then(() => {
       rec.issued = true;
-      return this.doFsync();
+      // capture the durable-boundary sizes synchronously with issuing the fsync:
+      // appends landing during the await sit past these marks, and a later round's
+      // rollback must never erase them (their fsync has not been issued)
+      this.goodFeed = this.feedSize;
+      this.goodLive = this.liveSize;
+      this.goodKeys = this.keysSize;
+      return this.doFsync(this.goodKeys);
     });
     this.round = rec;
     return rec.gate;
   }
 
-  private async doFsync(): Promise<boolean> {
+  private async doFsync(keysMark: number): Promise<boolean> {
     try {
       await fsyncP(this.keysFd); // the commit point
       fsyncFire(this.feedFd); // caches: best-effort flush, shortens a future rebuild
       fsyncFire(this.liveFd);
-      this.goodFeed = this.feedSize;
-      this.goodLive = this.liveSize;
-      this.goodKeys = this.keysSize;
-      this.lastN = this.pendingLastN;
+      this.lastN = Math.min(this.pendingLastN, this.nAtOffset(keysMark));
       this.notify();
       return true;
     } catch {
@@ -622,6 +634,20 @@ class Feed {
       this.rebuildMemory();
       return false;
     }
+  }
+
+  // number of records in keys.bin that start at or before mark (all their bytes were
+  // covered by the fsync that established mark); keysOffs[nRecs] is the keysSize sentinel
+  private nAtOffset(mark: number): number {
+    const a = this.keysOffs;
+    let lo = 0;
+    let hi = this.nRecs;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (a[mid] <= mark) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
   }
 
   private notify(): void {
@@ -743,8 +769,8 @@ class Feed {
 
   private async readRange(from: number, to: number): Promise<unknown[]> {
     if (from > to) return [];
-    const start = this.offs[from - 1];
-    const end = this.offs[to];
+    const start = this.feedOffs[from - 1];
+    const end = this.feedOffs[to];
     if (end === undefined) return [];
     if (this.readFh === null) {
       this.readFh = await fsp.open(this.feedPath, "r");
