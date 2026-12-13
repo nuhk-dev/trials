@@ -215,11 +215,12 @@ def _iter_boxes(buf: bytes, start: int, end: int) -> "list[tuple[bytes, int, int
 
 
 def parse_fragment(buf: bytes, moof_start: int, moof_end: int) -> ParsedFragment:
+    """moof_start/moof_end bound the moof box itself; children start at +8."""
     seq = 0
     tfdt = 0
     durs: list[int] = []
     sizes: list[int] = []
-    for typ, ps, pe in _iter_boxes(buf, moof_start, moof_end):
+    for typ, ps, pe in _iter_boxes(buf, moof_start + 8, moof_end):
         if typ == b"mfhd":
             seq = struct.unpack_from(">I", buf, ps + 4)[0]
         elif typ == b"traf":

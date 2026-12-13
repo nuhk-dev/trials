@@ -99,7 +99,11 @@ def parse_moov(buf: bytes, b: Box) -> dict:
     handler = buf[hdlr.start + 16:hdlr.start + 20]
     minf = find(buf, mdia, b"minf")
     stbl = find(buf, minf, b"stbl")
-    avc1 = find(buf, stbl, b"stsd", b"avc1")
+    # stsd is a full box with an entry_count: its sample entries start at +16
+    stsd = find(buf, stbl, b"stsd")
+    entries = boxes(buf, stsd.start + 16, stsd.end)
+    assert len(entries) == 1 and entries[0].typ == b"avc1"
+    avc1 = entries[0]
     width, height = struct.unpack_from(">HH", buf, avc1.start + 8 + 24)
     avcc = find(buf, avc1, b"avcC")
     p = avcc.start + 8
