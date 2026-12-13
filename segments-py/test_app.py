@@ -99,8 +99,9 @@ def test_two_second_rule(tmp_path: Path) -> None:
         c.close()
         want = [seg_name(EPOCH, 0, 176400, 3600),
                 seg_name(EPOCH, 180000, 216000, 3600)]
+        # seg 1: (176400+3600)/90 = 2000 ms; seg 2: (216000+3600-180000)/90 = 440
         assert want == [f"{EPOCH:013d}-2000.mp4",
-                        f"{EPOCH + 2000:013d}-400.mp4"]
+                        f"{EPOCH + 2000:013d}-440.mp4"]
         assert wait_for(lambda: srv.segs("cam3") == want)
         b1 = srv.read("cam3", want[0])
         b2 = srv.read("cam3", want[1])

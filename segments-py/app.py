@@ -101,8 +101,11 @@ def build_minf(width: int, height: int, sps: bytes, pps: bytes) -> bytes:
 
 
 def build_trak(width: int, height: int, sps: bytes, pps: bytes) -> bytes:
+    # tkhd v0 payload (80 B): creation, modification, track_ID, reserved,
+    # duration (4 B), reserved2, layer, alternate_group, volume, reserved3,
+    # matrix, width (16.16), height (16.16).
     tkhd = _fullbox(b"tkhd", 0, 3,
-                    struct.pack(">IIIIH", 0, 0, 1, 0, 0)
+                    struct.pack(">IIIII", 0, 0, 1, 0, 0)
                     + b"\x00" * 8 + struct.pack(">HHHH", 0, 0, 0, 0)
                     + _MATRIX + struct.pack(">II", width << 16, height << 16))
     mdhd = _fullbox(b"mdhd", 0, 0,
@@ -114,8 +117,12 @@ def build_trak(width: int, height: int, sps: bytes, pps: bytes) -> bytes:
 
 
 def build_moov(width: int, height: int, sps: bytes, pps: bytes) -> bytes:
+    # mvhd v0 payload (96 B): creation, modification, timescale, duration,
+    # rate (16.16 fixed, 4 B), volume (2 B), reserved, reserved2, matrix,
+    # predefined, next_track_ID.
     mvhd = _fullbox(b"mvhd", 0, 0,
-                    struct.pack(">IIIIHH", 0, 0, PTS_HZ, 0, 0x00010000, 0x0100)
+                    struct.pack(">IIIIIH", 0, 0, PTS_HZ, 0, 0x00010000,
+                                0x0100)
                     + struct.pack(">H", 0) + b"\x00" * 8
                     + _MATRIX + b"\x00" * 24 + struct.pack(">I", 2))
     trak = build_trak(width, height, sps, pps)
@@ -674,7 +681,8 @@ class App:
 
 async def amain() -> None:
     port = int(os.environ.get("PORT", "8080"))
-    video_dir = os.environ.get("VIDEO_DIR", "video")
+    video_dir = (os.environ.get("VIDEO_DIR")
+                 or os.environ.get("DATA_DIR") or "video")
     os.makedirs(video_dir, exist_ok=True)
     app = App(video_dir)
     recover(video_dir)

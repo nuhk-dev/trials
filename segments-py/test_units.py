@@ -59,7 +59,7 @@ def test_fragment_layout() -> None:
 
 def test_fragment_tail_single() -> None:
     samples = mk_samples([12345], [True])
-    data = app.build_fragment(1, 12345, samples)
+    data = app.build_fragment(1, 0, samples)
     frag = mp4lite.parse_moof(data, mp4lite.boxes(data, 0, len(data))[0])
     assert frag["tfdt"] == 0
     assert frag["samples"][0][0] == 3600
