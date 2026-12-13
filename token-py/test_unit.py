@@ -513,8 +513,9 @@ def test_decide_rsa_too_small(keys: SimpleNamespace, tmp_path: Path) -> None:
 
 
 def test_decide_ec_wrong_curve(keys: SimpleNamespace, tmp_path: Path) -> None:
+    from conftest import token_ec
     m = mgr({"keys": [ec_jwk(keys.ec384, "k1")]})
-    tok = token_es256(keys.ec384, hdr(), pl(CLOCK))
+    tok = token_ec(keys.ec384, hdr(), pl(CLOCK))
     assert app.decide(cfg(tmp_path), m, tok, "view", "cam1")[0] == 401
 
 

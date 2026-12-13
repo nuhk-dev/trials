@@ -151,10 +151,11 @@ def test_long_token_401(serve: ServeInfo, keys: SimpleNamespace) -> None:
 
 def test_clock_garbage_503(serve: ServeInfo, keys: SimpleNamespace) -> None:
     tok = use_ec(serve, keys)
+    good = serve_clock(serve)
     with open(serve.clock_path, "w") as fh:
         fh.write("abc")
     assert check_token(serve, tok)[0] == 503
-    set_clock(serve, serve_clock(serve))
+    set_clock(serve, good)
     assert check_token(serve, tok)[0] == 200
 
 
@@ -204,19 +205,35 @@ def test_unknown_kid_triggers_fetch_and_waits(serve: ServeInfo,
         assert serve.jwks.count >= 1
 
 
-def test_unknown_kid_rate_limited(serve: ServeInfo, keys: SimpleNamespace) -> None:
-    use_keys(serve, [ec_jwk(keys.ec, "k1")])
-    with serve.jwks.lock:
-        serve.jwks.count = 0
-    for i in range(8):
-        tok = token_es256(keys.ec, hdr(kid=f"u{i}"), pl(serve_clock(serve)))
-        assert check_token(serve, tok)[0] == 401
-    with serve.jwks.lock:
-        fetched = serve.jwks.count
-    assert fetched <= 3  # kid_min 0.2 s; 8 unknown kids, ~1 fetch burst
-    time.sleep(0.4)
-    tok = token_es256(keys.ec, hdr(kid="u9"), pl(serve_clock(serve)))
-    assert check_token(serve, tok)[0] == 401
+def test_unknown_kid_rate_limited(jwks_server: Any, clock: str,
+                                  keys: SimpleNamespace) -> None:
+    st, _ = jwks_server
+    info = make_app_server(st, clock, refresh=30.0, kid_min=1.0)
+    try:
+        use_keys(info, [ec_jwk(keys.ec, "k1")])
+        with st.lock:
+            st.count = 0
+        now = int(time.time())
+        toks = [token_es256(keys.ec, hdr(kid=f"u{i}"), pl(now))
+                for i in range(10)]
+        statuses: list[int] = []
+
+        def worker(tok: str) -> None:
+            statuses.append(check_token(info, tok)[0])
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in toks]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+        assert len(statuses) == 10
+        assert all(s == 401 for s in statuses)
+        with st.lock:
+            fetched = st.count
+        # 10 unknown kids at once: at most one fetch per second -> a small burst
+        assert fetched <= 3, f"{fetched} fetches for 10 simultaneous unknown kids"
+    finally:
+        stop_app_server(info)
 
 
 def test_known_kid_never_triggers_fetch(serve: ServeInfo,

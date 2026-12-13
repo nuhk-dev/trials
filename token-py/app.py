@@ -21,8 +21,9 @@ from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
 import requests
-from jwt import PyJWK
-from jwt.algorithms import get_default_algorithms
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
 MAX_TOKEN_CHARS: int = 8192
 MAX_JWKS_BYTES: int = 262144
@@ -35,8 +36,6 @@ GRANT_KEYS: frozenset[str] = frozenset({"action", "camera"})
 
 _B64_CHARS = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 _CLOCK_INT = re.compile(r"\A[+-]?[0-9]+\Z")
-
-_ALGS: dict[str, Any] = get_default_algorithms()
 
 
 class StrictJSONError(ValueError):
@@ -113,8 +112,44 @@ class Config:
 @dataclass(frozen=True)
 class JwkEntry:
     alg: str                # JWS alg this key's kind can serve: RS256/ES256/EdDSA
-    verify_key: Any         # prepared cryptography public key
+    verify_key: Any         # cryptography public key
     key_alg: Optional[str]  # the key's own "alg" member, if it states one
+
+
+def _jwk_bytes(value: Any) -> Optional[bytes]:
+    if not isinstance(value, str):
+        return None
+    return _b64url_decode_canonical(value)
+
+
+def _jwk_int(value: Any) -> Optional[int]:
+    raw = _jwk_bytes(value)
+    if raw is None:
+        return None
+    return int.from_bytes(raw, "big")
+
+
+def verify_signature(alg: str, key: Any, signing_input: bytes,
+                     signature: bytes) -> bool:
+    """Signature over the signing input, under this key, for this alg."""
+    try:
+        if alg == "RS256":
+            key.verify(signature, signing_input, padding.PKCS1v15(),
+                       hashes.SHA256())
+        elif alg == "ES256":
+            if len(signature) != 64:
+                return False
+            r = int.from_bytes(signature[:32], "big")
+            s = int.from_bytes(signature[32:], "big")
+            key.verify(encode_dss_signature(r, s), signing_input,
+                       ec.ECDSA(hashes.SHA256()))
+        elif alg == "EdDSA":
+            key.verify(signature, signing_input)
+        else:
+            return False
+    except Exception:
+        return False
+    return True
 
 
 class KidState:
@@ -139,26 +174,36 @@ def parse_jwk_item(item: dict[str, Any]) -> Optional[JwkEntry]:
     key_alg: str
     try:
         if kty == "RSA":
-            key = PyJWK(item).key_object
-            if int(key.key_size) < 2048:
+            n = _jwk_int(item.get("n"))
+            e = _jwk_int(item.get("e"))
+            if n is None or e is None:
                 return None
+            if n.bit_length() < 2048:
+                return None
+            key = rsa.RSAPublicNumbers(e, n).public_key()
             key_alg = "RS256"
         elif kty == "EC":
             if item.get("crv") != "P-256":
                 return None
-            key = PyJWK(item).key_object
+            x = _jwk_int(item.get("x"))
+            y = _jwk_int(item.get("y"))
+            if x is None or y is None:
+                return None
+            key = ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1()).public_key()
             key_alg = "ES256"
         elif kty == "OKP":
             if item.get("crv") != "Ed25519":
                 return None
-            key = PyJWK(item).key_object
+            x = _jwk_bytes(item.get("x"))
+            if x is None or len(x) != 32:
+                return None
+            key = ed25519.Ed25519PublicKey.from_public_bytes(x)
             key_alg = "EdDSA"
         else:
             return None
-        prepared = _ALGS[key_alg].prepare_key(key)
     except Exception:
         return None
-    return JwkEntry(alg=key_alg, verify_key=prepared, key_alg=key_alg_member)
+    return JwkEntry(alg=key_alg, verify_key=key, key_alg=key_alg_member)
 
 
 def parse_jwks_doc(doc: Any) -> Optional[dict[str, KidState]]:
@@ -387,12 +432,9 @@ def decide(cfg: Config, jwks: JwksManager, token: str, action: str,
             continue
         if entry.key_alg is not None and entry.key_alg != alg:
             continue
-        try:
-            if _ALGS[alg].verify(signing_input, entry.verify_key, signature):
-                verified = True
-                break
-        except Exception:
-            continue
+        if verify_signature(alg, entry.verify_key, signing_input, signature):
+            verified = True
+            break
     if not verified:
         return 401, {}
 

@@ -95,6 +95,19 @@ def token_es256(priv: ec.EllipticCurvePrivateKey, header: dict[str, Any],
                      json.dumps(payload).encode("utf-8"), es256_signer(priv))
 
 
+def token_ec(priv: ec.EllipticCurvePrivateKey, header: dict[str, Any],
+             payload: dict[str, Any]) -> str:
+    """ECDSA over SHA-256 with raw r||s padded to the curve size (works for any curve)."""
+    byte_len = (priv.curve.key_size + 7) // 8
+
+    def sign(msg: bytes) -> bytes:
+        der = priv.sign(msg, ec.ECDSA(hashes.SHA256()))
+        r, s = decode_dss_signature(der)
+        return r.to_bytes(byte_len, "big") + s.to_bytes(byte_len, "big")
+    return token_raw(json.dumps(header).encode("utf-8"),
+                     json.dumps(payload).encode("utf-8"), sign)
+
+
 def token_rs256(priv: rsa.RSAPrivateKey, header: dict[str, Any],
                 payload: dict[str, Any]) -> str:
     return token_raw(json.dumps(header).encode("utf-8"),
