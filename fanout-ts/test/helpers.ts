@@ -360,6 +360,11 @@ export class Client {
     });
   }
 
+  push(m: any): void {
+    this.all.push(m);
+    this.inbox.push(m);
+  }
+
   waitClose(timeout = 5000): Promise<{ code: number; reason: string }> {
     if (this.closed !== null) return Promise.resolve(this.closed);
     return new Promise((res, rej) => {
@@ -404,10 +409,28 @@ export class Client {
   }
 }
 
+// The server's hello can land in the same tick as 'open', so messages must be
+// captured from the moment the socket exists.
 export async function connectClient(port: number, path = '/ws'): Promise<Client> {
-  const ws = await wsConnect(`ws://127.0.0.1:${port}${path}`);
+  const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`, { maxPayload: 64 * 1024 * 1024 });
+  const early: any[] = [];
+  const capture = (d: RawData): void => {
+    early.push(JSON.parse(Buffer.isBuffer(d) ? d.toString('utf8') : String(d)));
+  };
+  ws.on('message', capture);
+  ws.on('error', () => {
+    /* tests close sockets abruptly */
+  });
+  await new Promise<void>((res, rej) => {
+    ws.once('open', () => {
+      ws.removeListener('error', rej);
+      res();
+    });
+    ws.once('error', rej);
+  });
+  ws.removeListener('message', capture);
   const c = new Client(ws);
-  await c.expect((m) => typeof m.hello === 'string');
+  for (const m of early) c.push(m);
   return c;
 }
 

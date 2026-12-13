@@ -1,15 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
-import { spawnApp, freePort, finished, connectClient, Client, wsConnect } from './helpers.ts';
+import { spawnApp, freePort, finished, connectClient } from './helpers.ts';
 
 test('SIGTERM closes every websocket with 1001 and exits 0 within 3s', async () => {
   const port = await freePort();
   const child = await spawnApp(port);
-  const c1 = new Client(await wsConnect(`ws://127.0.0.1:${port}/ws`));
-  const c2 = new Client(await wsConnect(`ws://127.0.0.1:${port}/ws`));
-  await c1.expect((m) => typeof m.hello === 'string');
-  await c2.expect((m) => typeof m.hello === 'string');
+  const c1 = await connectClient(port);
+  const c2 = await connectClient(port);
   const t0 = Date.now();
   child.kill('SIGTERM');
   assert.equal((await c1.waitClose(3000)).code, 1001);
