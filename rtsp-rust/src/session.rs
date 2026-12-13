@@ -386,7 +386,7 @@ impl Sess {
                 }
             }
         }
-        let mut timeout = SESSION_TIMEOUT_DEFAULT;
+        let mut timeout = SESSION_TIMEOUT_DEFAULT as f64;
         if let Some(s) = hval(&resp, &rtsp_types::headers::SESSION) {
             let mut it = s.split(';');
             self.session_id = it.next().map(|s| s.trim().to_string());

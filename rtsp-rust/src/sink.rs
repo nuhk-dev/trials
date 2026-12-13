@@ -14,7 +14,7 @@ pub enum SinkMsg {
 /// Producer end: kept by the camera session.
 pub struct Sink {
     tx: mpsc::UnboundedSender<SinkMsg>,
-    pending: Arc<AtomicU64>,
+    pub pending: Arc<AtomicU64>,
     /// set by the writer after the connection (re)opened: the producer
     /// must send H, C again and start from a keyframe
     pub resync: Arc<AtomicBool>,

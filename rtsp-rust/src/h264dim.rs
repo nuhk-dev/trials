@@ -1,5 +1,5 @@
-use bitreader::BitReader;
 use h264_reader::nal::sps::SeqParameterSet;
+use h264_reader::rbsp::{BitReader, ByteReader};
 
 /// Width and height in pixels of the picture described by an SPS NAL unit
 /// (the whole NAL unit, starting at its 1-byte header), after cropping.
@@ -7,7 +7,9 @@ pub fn dims(sps_nal: &[u8]) -> Option<(u32, u32)> {
     if sps_nal.len() < 2 {
         return None;
     }
-    let r = BitReader::new(&sps_nal[1..]);
+    let r = BitReader::new(ByteReader::skipping_h264_header(std::io::Cursor::new(
+        sps_nal,
+    )));
     SeqParameterSet::from_bits(r)
         .ok()?
         .pixel_dimensions()
