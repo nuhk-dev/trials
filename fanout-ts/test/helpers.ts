@@ -510,8 +510,20 @@ export async function freePort(): Promise<number> {
   return port;
 }
 
+// A child that already exited never fires 'exit' again, and a lost process
+// event must not hang the whole suite.
 export function finished(child: ChildProcess): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
   return new Promise((res) => {
-    child.once('exit', (code, signal) => res({ code, signal }));
+    if (child.exitCode !== null || child.signalCode !== null) {
+      res({ code: child.exitCode, signal: child.signalCode });
+      return;
+    }
+    const done = (code: number | null, signal: NodeJS.Signals | null): void => {
+      clearTimeout(fallback);
+      res({ code, signal });
+    };
+    const fallback = setTimeout(() => done(child.exitCode, child.signalCode), 10000);
+    child.once('exit', (code, signal) => done(code, signal));
+    child.once('close', () => done(child.exitCode, child.signalCode));
   });
 }

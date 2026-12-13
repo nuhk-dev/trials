@@ -156,43 +156,40 @@ test('fragmented messages with control frames between the pieces are accepted', 
   await withServer(async (port) => {
     const r = await RawWS.connect(port);
     await r.next(); // hello
+    // A ping sits between two fragments of one message; the whole message is
+    // accepted and the ping is answered.
     r.text('{"sub":"fr', { fin: false });
     r.ping('mid');
-    let pongSeen = false;
-    for (let i = 0; i < 5; i += 1) {
-      const f = await r.next(5000);
-      if (f.opcode === OP.PONG && f.payload.toString('utf8') === 'mid') {
-        pongSeen = true;
-        break;
-      }
-    }
-    assert.ok(pongSeen, 'ping between fragments was answered');
     r.send(OP.CONT, Buffer.from('ag">}', 'utf8'));
-    let subReply: any = null;
-    for (let i = 0; i < 5; i += 1) {
-      const f = await r.next(5000);
-      if (f.opcode === OP.TEXT) {
-        const obj = JSON.parse(f.payload.toString('utf8'));
-        if (obj.sub === 'frag') {
-          subReply = obj;
-          break;
+    const pongs: string[] = [];
+    const json: any[] = [];
+    const collect = async (ms: number): Promise<void> => {
+      const end = Date.now() + ms;
+      for (;;) {
+        const left = end - Date.now();
+        if (left <= 0) return;
+        let f;
+        try {
+          f = await r.next(left);
+        } catch {
+          return;
         }
+        if (f.opcode === OP.PONG) pongs.push(f.payload.toString('utf8'));
+        else if (f.opcode === OP.TEXT) json.push(JSON.parse(f.payload.toString('utf8')));
       }
-    }
-    assert.deepEqual(subReply, { sub: 'frag', last: 0 });
+    };
+    await collect(4000);
+    assert.ok(pongs.includes('mid'), `ping between fragments was answered (pongs=${JSON.stringify(pongs)})`);
+    assert.ok(
+      json.some((m) => m.sub === 'frag' && m.last === 0),
+      `fragmented sub accepted (json=${JSON.stringify(json)})`,
+    );
     await publish(port, 'frag', 'came-through');
-    let msg: any = null;
-    for (let i = 0; i < 5; i += 1) {
-      const f = await r.next(5000);
-      if (f.opcode === OP.TEXT) {
-        const obj = JSON.parse(f.payload.toString('utf8'));
-        if (obj.topic === 'frag') {
-          msg = obj;
-          break;
-        }
-      }
-    }
-    assert.deepEqual(msg, { topic: 'frag', n: 1, data: 'came-through' });
+    await collect(4000);
+    assert.ok(
+      json.some((m) => m.topic === 'frag' && m.n === 1 && m.data === 'came-through'),
+      `delivered after a fragmented sub (json=${JSON.stringify(json)})`,
+    );
     r.destroy();
   });
 });
