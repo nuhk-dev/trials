@@ -1,0 +1,12 @@
+# How the token check stays correct
+- Default is refusal: any parse failure, unknown/unusable key, missing key, or unreadable clock yields 401/503; only an exact match grants.
+- Compact JWS: <=8192 chars, exactly 3 parts, canonical base64url (base64 crate; unused bits zero). Header/payload must be UTF-8 JSON objects; a serde visitor rejects any name repeated at any depth.
+- Signature verified with jsonwebtoken (RS256/ES256/EdDSA, rust_crypto) under the kid's key; key kind must match (RSA >= 2048 bits, EC P-256, OKP Ed25519), stated alg must equal the token's, stated use must be sig; two keys with one kid make it unusable; broken keys are skipped, not fatal.
+- Header: alg in the allowed set, typ "at+jwt" any case, non-empty kid, crit refused; jku/jwk/x5u/x5c never used.
+- Time rules use CLOCK_FILE, read on every check: refuse from exp+30 on, before nbf-30, if iat > now+30, if exp > iat+3600; exp/iat required, nbf optional; every time claim must be a finite number >= 0.
+- iss must equal $ISSUER exactly; aud string equal or array containing $AUDIENCE; sub non-empty; grants is an array of objects with exactly action and camera strings.
+- Grant check: exact action and exact camera or camera "*"; genuine-without-grant is 403, 200 returns {"sub"}.
+- Keys: background thread fetches at start and every 5s; any failure (non-200, >2s, >256KB, invalid, redirect kept) keeps the last good set and retries every 1s.
+- Unknown kid triggers an immediate fetch (at most 1/s across all checks) and the check waits for it; checks verify against the live set, so a removed key is refused within one 5s refresh.
+- No good fetch for 20s (or ever) means every check is 503.
+- Checks run on the blocking pool (clock file, rate-limited fetch): a slow key server never delays a known-kid check, and per-connection tasks keep slow/silent clients from holding up anything.
