@@ -12,13 +12,24 @@ const SPS: &[u8] = &[0x67, 0x64, 0x00, 0x1e, 0xac, 0xb4, 0x02];
 const PPS: &[u8] = &[0x68, 0xee, 0x3c, 0x80];
 
 fn app_bin() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let deps = exe.parent().unwrap();
-    let a = deps.join("app");
-    if a.exists() {
-        return a;
+    if let Ok(p) = std::env::var("CARGO_BIN_EXE_app") {
+        let p = PathBuf::from(p);
+        if p.exists() {
+            return p;
+        }
     }
-    deps.join("release").join("app")
+    // walk up from the test binary looking for a sibling `app` binary
+    let exe = std::env::current_exe().unwrap();
+    let mut dir = exe.parent().map(|p| p.to_path_buf());
+    while let Some(d) = dir {
+        for cand in [d.join("app"), d.join("release").join("app")] {
+            if cand.is_file() {
+                return cand;
+            }
+        }
+        dir = d.parent().map(|p| p.to_path_buf());
+    }
+    panic!("app binary not found");
 }
 
 fn temp_dir(tag: &str) -> PathBuf {
