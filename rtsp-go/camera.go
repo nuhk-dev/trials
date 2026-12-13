@@ -3,6 +3,7 @@ package main
 import (
 	"log"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -36,6 +37,38 @@ func runSession(c *CameraCfg, sinkAddr string) bool {
 	}
 	r := newRTSP(conn, c.Username, c.Password)
 
+	// The reader runs from the start: responses, camera requests and
+	// interleaved packets share the connection in any order. dep/q are
+	// wired in once the SDP is known; interleaved data before that is
+	// ignored.
+	var wmu sync.Mutex
+	var dep *depacketizer
+	var q *sinkQ
+	var lastRTP atomic.Int64
+	onInter := func(ch byte, data []byte) error {
+		wmu.Lock()
+		d := dep
+		wmu.Unlock()
+		if d == nil {
+			return nil
+		}
+		switch int(ch) {
+		case int(r.rtpCh.Load()):
+			lastRTP.Store(time.Now().UnixMilli())
+			p, err := parseRTP(data)
+			if err != nil {
+				return err
+			}
+			d.handleRTP(p)
+		case int(r.rtcpCh.Load()):
+			if err := d.handleRTCP(data); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	go r.readerLoop(onInter)
+
 	resp, err := r.request("DESCRIBE", c.URL, map[string]string{"Accept": "application/sdp"})
 	if err != nil {
 		r.close()
@@ -54,46 +87,27 @@ func runSession(c *CameraCfg, sinkAddr string) bool {
 		return false
 	}
 
-	dep := newDepacketizer(byte(info.pt))
+	d := newDepacketizer(byte(info.pt))
 	for i, sp := range info.sprop {
 		if sp[0]&0x1F == 7 {
-			dep.setSPS(sp)
+			d.setSPS(sp)
 		} else if sp[0]&0x1F == 8 || (i == 1 && sp[0]&0x1F != 7) {
-			dep.setPPS(sp)
+			d.setPPS(sp)
 		}
 	}
-
-	q := newSinkQ()
-	dep.onFrame = func(f outFrame) { q.push(f) }
+	dq := newSinkQ()
+	d.onFrame = func(f outFrame) { dq.push(f) }
+	wmu.Lock()
+	dep, q = d, dq
+	wmu.Unlock()
 	sw := &sinkWriter{
-		camera: cam,
-		addr:   sinkAddr,
-		q:      q,
-		epoch:  dep.epoch,
-		frameDelivered: func() {
-			atomic.AddInt32(&dep.delivered, 1)
-		},
+		camera:         cam,
+		addr:           sinkAddr,
+		q:              dq,
+		epoch:          d.epoch,
+		frameDelivered: func() { atomic.AddInt32(&d.delivered, 1) },
 	}
 	go sw.run()
-
-	var lastRTP atomic.Int64
-	onInter := func(ch byte, data []byte) error {
-		switch int(ch) {
-		case int(r.rtpCh.Load()):
-			lastRTP.Store(time.Now().UnixMilli())
-			p, err := parseRTP(data)
-			if err != nil {
-				return err
-			}
-			dep.handleRTP(p)
-		case int(r.rtcpCh.Load()):
-			if err := dep.handleRTCP(data); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	go r.readerLoop(onInter)
 
 	resp, err = r.request("SETUP", info.control, map[string]string{
 		"Transport": "RTP/AVP/TCP;unicast;interleaved=0-1",
