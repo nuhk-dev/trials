@@ -1,0 +1,204 @@
+package main
+
+import (
+	"sync"
+
+	"github.com/gorilla/websocket"
+)
+
+// hub serializes publish numbering with sub/unsub through a single mutex.
+// A publish assigns the sequence number and hands the message to every
+// current subscriber while holding the lock, so a client that subscribes
+// never misses a message: it is either registered before the publish (and
+// gets it) or its "last" is at least that number (so it is not expected).
+type hub struct {
+	mu      sync.Mutex
+	topics  map[string]map[*client]struct{}
+	seq     map[string]int64
+	clients map[*client]struct{}
+	dropped int64
+}
+
+func newHub() *hub {
+	return &hub{
+		topics:  make(map[string]map[*client]struct{}),
+		seq:     make(map[string]int64),
+		clients: make(map[*client]struct{}),
+	}
+}
+
+func (h *hub) add(c *client) {
+	h.mu.Lock()
+	h.clients[c] = struct{}{}
+	h.mu.Unlock()
+}
+
+func (h *hub) publish(topic, data string) int64 {
+	h.mu.Lock()
+	h.seq[topic]++
+	n := h.seq[topic]
+	m := encodeMessage(topic, n, data)
+	for c := range h.topics[topic] {
+		h.deliver(c, m, topic, len(data))
+	}
+	h.mu.Unlock()
+	return n
+}
+
+// deliver appends to the client queue. Called with h.mu held. Passing the
+// queue limits closes the client as slow (1013) and removes it, so a
+// publisher never blocks on a slow client.
+func (h *hub) deliver(c *client, m []byte, topic string, d int) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	if len(c.q)+1 > maxQueueMsgs || c.qb+d > maxQueueBytes {
+		c.closed = true
+		c.code = websocket.CloseTryAgainLater
+		c.reason = "slow consumer"
+		c.q = nil
+		c.qb = 0
+		h.dropped++
+		h.removeLocked(c)
+		c.mu.Unlock()
+		c.notify()
+		return
+	}
+	c.q = append(c.q, entry{m: m, topic: topic, d: d})
+	c.qb += d
+	c.mu.Unlock()
+	c.notify()
+}
+
+// sub registers the client, answers with the topic's highest sequence
+// number, and enqueues the answer under the same lock, so every message
+// published from here on follows the answer in the client's queue and
+// every one of them has n > last.
+func (h *hub) sub(c *client, topic string) {
+	h.mu.Lock()
+	c.mu.Lock()
+	if !c.closed {
+		if _, ok := c.subs[topic]; !ok {
+			if len(c.subs) >= maxTopics {
+				c.closed = true
+				c.code = websocket.ClosePolicyViolation
+				c.reason = "too many topics"
+				h.removeLocked(c)
+				c.mu.Unlock()
+				h.mu.Unlock()
+				c.notify()
+				return
+			}
+			c.subs[topic] = struct{}{}
+		}
+		last := h.seq[topic]
+		if h.topics[topic] == nil {
+			h.topics[topic] = map[*client]struct{}{c: {}}
+		} else {
+			h.topics[topic][c] = struct{}{}
+		}
+		c.q = append(c.q, entry{m: encodeSubReply(topic, last)})
+	}
+	c.mu.Unlock()
+	h.mu.Unlock()
+	c.notify()
+}
+
+// unsub removes the client, strips already-queued messages of that topic
+// from its queue, then enqueues the answer: after the answer, nothing of
+// that topic is sent.
+func (h *hub) unsub(c *client, topic string) {
+	h.mu.Lock()
+	c.mu.Lock()
+	if m := h.topics[topic]; m != nil {
+		delete(m, c)
+		if len(m) == 0 {
+			delete(h.topics, topic)
+		}
+	}
+	delete(c.subs, topic)
+	if !c.closed {
+		keep := c.q[:0]
+		qb := 0
+		for _, e := range c.q {
+			if e.topic == topic {
+				continue
+			}
+			qb += e.d
+			keep = append(keep, e)
+		}
+		c.q = append(keep, entry{m: encodeUnsubReply(topic)})
+		c.qb = qb
+	}
+	c.mu.Unlock()
+	h.mu.Unlock()
+	c.notify()
+}
+
+// closeClient marks the client closed, queues a close frame with code, and
+// unregisters it.
+func (h *hub) closeClient(c *client, code int, reason string) {
+	h.mu.Lock()
+	c.mu.Lock()
+	if !c.closed {
+		c.closed = true
+		c.code = code
+		c.reason = reason
+		h.removeLocked(c)
+	}
+	c.mu.Unlock()
+	h.mu.Unlock()
+	c.notify()
+}
+
+// drop closes a client whose connection is already gone: no close frame.
+func (h *hub) drop(c *client) {
+	h.mu.Lock()
+	c.mu.Lock()
+	if !c.closed {
+		c.closed = true
+		c.code = 0
+		h.removeLocked(c)
+	}
+	c.mu.Unlock()
+	h.mu.Unlock()
+	c.notify()
+}
+
+// removeLocked unregisters the client from all topics. Callers hold h.mu.
+func (h *hub) removeLocked(c *client) {
+	delete(h.clients, c)
+	for t := range c.subs {
+		if m := h.topics[t]; m != nil {
+			delete(m, c)
+			if len(m) == 0 {
+				delete(h.topics, t)
+			}
+		}
+	}
+	c.subs = make(map[string]struct{})
+}
+
+func (h *hub) stats() (int64, int64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return int64(len(h.clients)), h.dropped
+}
+
+// closeAll marks every open client for closing with code (SIGTERM path).
+func (h *hub) closeAll(code int, reason string) {
+	h.mu.Lock()
+	for c := range h.clients {
+		c.mu.Lock()
+		if !c.closed {
+			c.closed = true
+			c.code = code
+			c.reason = reason
+		}
+		c.mu.Unlock()
+		c.notify()
+	}
+	h.mu.Unlock()
+}
