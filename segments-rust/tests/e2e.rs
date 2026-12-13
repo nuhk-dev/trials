@@ -139,6 +139,19 @@ fn poll_files(dir: &Path, n: usize, ms: u64) -> Vec<String> {
     }
 }
 
+fn wait_hidden_empty(dir: &Path, ms: u64) {
+    // the journal is removed right after the last segment rename; allow a grace
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    loop {
+        let h = hidden_files(dir);
+        if h.is_empty() || Instant::now() >= deadline {
+            assert_eq!(h, Vec::<String>::new(), "temp/journal left in {dir:?}");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn hidden_files(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = fs::read_dir(dir)
         .map(|rd| {
@@ -316,7 +329,7 @@ fn basic_record_naming_and_structure() {
     assert_eq!(nal_len as u32, tr.sizes[0] - 4);
     assert_eq!(b[p + 4], 0x65);
     assert_eq!(b[p + 5], 0);
-    assert_eq!(hidden_files(&cam), Vec::<String>::new(), "no temp/journal left");
+    wait_hidden_empty(&cam, 3000);
     app.kill().ok();
 }
 
@@ -417,11 +430,7 @@ fn kill_recovery() {
     drop(s);
     poll_files(&cam, 3, 6000);
     // no temp/journal left once all connections are closed
-    let deadline = Instant::now() + Duration::from_millis(3000);
-    while !hidden_files(&cam).is_empty() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert_eq!(hidden_files(&cam), Vec::<String>::new());
+    wait_hidden_empty(&cam, 3000);
     drop(app2);
 }
 
@@ -544,6 +553,6 @@ fn journal_recovery_is_exact() {
     let (t, _) = parse_trun(&b);
     assert_eq!(t.count, 3);
     assert_eq!(t.durs[2], 3600, "last frame duration = previous");
-    assert_eq!(hidden_files(&cam), Vec::<String>::new());
+    wait_hidden_empty(&cam, 5000);
     app.kill().ok();
 }
