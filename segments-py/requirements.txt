@@ -1,0 +1,4 @@
+# No third-party runtime dependencies.
+# The fragmented-MP4 box writer is a thin struct.pack layer: no permissive
+# pure-Python fMP4 muxer fits (pymp4 is parser-first and pins construct==2.8.8,
+# a 2018 release; PyAV is LGPL and needs system ffmpeg). See NOTES.md.
