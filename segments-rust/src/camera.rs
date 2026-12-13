@@ -54,6 +54,7 @@ impl Live {
         };
         live.append(REC_H, &h_payload(epoch, width, height))?;
         live.jfile.sync_all()?;
+        eprintln!("live start: journal {:?}", jpath);
         Ok(live)
     }
 
@@ -214,8 +215,11 @@ impl Live {
             std::thread::sleep(Duration::from_millis(50));
         }
         if self.pending.is_none() && self.core.seg.is_none() {
+            eprintln!("live finish: remove journal {:?}", self.jpath);
             drop(fs::remove_file(&self.jpath));
             drop(mp4::fsync_dir(&self.dir));
+        } else {
+            eprintln!("live finish: keep journal pending={} seg={}", self.pending.is_some(), self.core.seg.is_some());
         }
     }
 }
@@ -289,5 +293,6 @@ pub fn recover_camera(dir: &Path) -> std::io::Result<()> {
     drop(jfile);
     fs::remove_file(&jpath)?;
     mp4::fsync_dir(dir)?;
+    eprintln!("recover done {}: journal removed", dir.display());
     Ok(())
 }

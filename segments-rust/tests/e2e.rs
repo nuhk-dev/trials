@@ -534,7 +534,7 @@ fn journal_recovery_is_exact() {
     let cam = dir.join("camr");
     let files = poll_files(&cam, 1, 10000);
     // first pts 90000 -> start 1000+1000; end 97200+3600; len (97200+3600-90000)/90 = 120
-    assert_eq!(files[0], "000000002000-120.mp4");
+    assert_eq!(files[0], "0000000002000-120.mp4");
     let b = seg(&cam.join(&files[0]));
     let (t, _) = parse_trun(&b);
     assert_eq!(t.count, 3);
