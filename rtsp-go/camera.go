@@ -1,0 +1,193 @@
+package main
+
+import (
+	"log"
+	"net"
+	"sync/atomic"
+	"time"
+)
+
+// runCamera keeps one camera session alive forever: connect, stream,
+// reconnect with backoff (1 s, doubling to 30 s while attempts keep
+// failing; 1 s again after a session that passed on a frame).
+func runCamera(c *CameraCfg, sinkAddr string) {
+	backoff := time.Second
+	for {
+		delivered := runSession(c, sinkAddr)
+		if delivered {
+			backoff = time.Second
+		}
+		time.Sleep(backoff)
+		backoff *= 2
+		if backoff > 30*time.Second {
+			backoff = 30 * time.Second
+		}
+	}
+}
+
+// runSession runs one full camera session and reports whether it passed
+// on at least one frame.
+func runSession(c *CameraCfg, sinkAddr string) bool {
+	cam := c.Camera
+	conn, err := net.DialTimeout("tcp", hostPort(c.parsed), 5*time.Second)
+	if err != nil {
+		sinkLog(cam, "dial: %v", err)
+		return false
+	}
+	r := newRTSP(conn, c.Username, c.Password)
+
+	resp, err := r.request("DESCRIBE", c.URL, map[string]string{"Accept": "application/sdp"})
+	if err != nil {
+		r.close()
+		sinkLog(cam, "describe: %v", err)
+		return false
+	}
+	if resp.status != 200 {
+		r.close()
+		sinkLog(cam, "describe: status %d", resp.status)
+		return false
+	}
+	info, err := parseSDP(resp.body, c.URL, resp.header.Get("Content-Base"), resp.header.Get("Content-Location"))
+	if err != nil {
+		r.close()
+		sinkLog(cam, "sdp: %v", err)
+		return false
+	}
+
+	dep := newDepacketizer(byte(info.pt))
+	for i, sp := range info.sprop {
+		if sp[0]&0x1F == 7 {
+			dep.setSPS(sp)
+		} else if sp[0]&0x1F == 8 || (i == 1 && sp[0]&0x1F != 7) {
+			dep.setPPS(sp)
+		}
+	}
+
+	q := newSinkQ()
+	dep.onFrame = func(f outFrame) { q.push(f) }
+	sw := &sinkWriter{
+		camera: cam,
+		addr:   sinkAddr,
+		q:      q,
+		epoch:  dep.epoch,
+		frameDelivered: func() {
+			atomic.AddInt32(&dep.delivered, 1)
+		},
+	}
+	go sw.run()
+
+	var lastRTP atomic.Int64
+	onInter := func(ch byte, data []byte) error {
+		switch int(ch) {
+		case int(r.rtpCh.Load()):
+			lastRTP.Store(time.Now().UnixMilli())
+			p, err := parseRTP(data)
+			if err != nil {
+				return err
+			}
+			dep.handleRTP(p)
+		case int(r.rtcpCh.Load()):
+			if err := dep.handleRTCP(data); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	go r.readerLoop(onInter)
+
+	resp, err = r.request("SETUP", info.control, map[string]string{
+		"Transport": "RTP/AVP/TCP;unicast;interleaved=0-1",
+	})
+	if err != nil {
+		sinkLog(cam, "setup: %v", err)
+		r.close()
+		q.close()
+		return atomic.LoadInt32(&dep.delivered) > 0
+	}
+	if resp.status != 200 {
+		sinkLog(cam, "setup: status %d", resp.status)
+		r.close()
+		q.close()
+		return atomic.LoadInt32(&dep.delivered) > 0
+	}
+	rtpC, rtcpC, ok := parseTransport(resp.header.Get("Transport"))
+	if !ok {
+		sinkLog(cam, "setup: no interleaved channels")
+		r.close()
+		q.close()
+		return atomic.LoadInt32(&dep.delivered) > 0
+	}
+	sessID, timeout := parseSession(resp.header.Get("Session"))
+	r.rtpCh.Store(int32(rtpC))
+	r.rtcpCh.Store(int32(rtcpC))
+
+	resp, err = r.request("PLAY", info.aggregate, map[string]string{
+		"Session": sessID,
+		"Range":   "npt=0.000-",
+	})
+	if err != nil {
+		sinkLog(cam, "play: %v", err)
+		r.close()
+		q.close()
+		return atomic.LoadInt32(&dep.delivered) > 0
+	}
+	if resp.status != 200 {
+		sinkLog(cam, "play: status %d", resp.status)
+		r.close()
+		q.close()
+		return atomic.LoadInt32(&dep.delivered) > 0
+	}
+	if sid, to := parseSession(resp.header.Get("Session")); sid != "" {
+		sessID = sid
+		if to > 0 {
+			timeout = to
+		}
+	}
+	if timeout <= 0 {
+		timeout = 60
+	}
+	lastRTP.Store(time.Now().UnixMilli())
+
+	// keepalive: GET_PARAMETER before a third of the timeout has passed
+	keep := time.Duration(timeout-1) * time.Second / 3
+	if keep < time.Second {
+		keep = time.Second
+	}
+	ka := time.NewTicker(keep)
+	wd := time.NewTicker(500 * time.Millisecond)
+	defer ka.Stop()
+	defer wd.Stop()
+
+loop:
+	for {
+		select {
+		case <-r.dead:
+			break loop
+		case <-ka.C:
+			resp, err := r.request("GET_PARAMETER", info.aggregate, map[string]string{
+				"Session":        sessID,
+				"Content-Length": "0",
+			})
+			if err != nil {
+				sinkLog(cam, "keepalive: %v", err)
+				break loop
+			}
+			if resp.status < 200 || resp.status >= 300 {
+				sinkLog(cam, "keepalive: status %d", resp.status)
+				break loop
+			}
+		case <-wd.C:
+			if time.Now().UnixMilli()-lastRTP.Load() > 5000 {
+				sinkLog(cam, "no RTP for 5 s")
+				break loop
+			}
+		}
+	}
+	r.close()
+	q.close()
+	delivered := atomic.LoadInt32(&dep.delivered) > 0
+	if !delivered {
+		log.Printf("["+cam+"] session ended without frames")
+	}
+	return delivered
+}

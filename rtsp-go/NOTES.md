@@ -1,0 +1,15 @@
+# How it stays correct
+- One goroutine per camera; a camera's failure never touches another's frames. One RTSP connection plus one recorder connection per session.
+- CSeq increments per connection; a reader goroutine matches responses to requests by CSeq, answers camera requests with 501, and forwards interleaved packets, so once playing everything is handled in any arrival order.
+- 401: parse the offered challenges, prefer Digest (RFC 2617 MD5, qop=auth when offered), resend once; stale=true means resend once with the new nonce; after a challenge, every later request on that connection carries credentials.
+- SDP: first video media with an `a=rtpmap:<pt> H264/90000`; media/aggregate control URLs resolved (`*`, absolute, relative) against Content-Base, Content-Location or the described URL.
+- RTP: version-2 parse with CSRCs, extension, padding; other PT/SSRC ignored, outside the stream's sequence space.
+- A frame is the NALs of one RTP timestamp, in order, complete at marker bit or next timestamp; STAP-A/FU-A per RFC 6184; other payload types poison the frame; sequence gaps lose the frame in progress (if not complete) and the frame after the gap, and the cascade ends at the first keyframe that is not lost.
+- SPS/PPS are stripped from frames into the configuration (`sprop-parameter-sets` seeds it); a frame with nothing left is not a frame; keyframe = contains NAL type 5.
+- PTS = frame timestamp - first SR's RTP timestamp, both unwrapped to 64-bit; nothing passes before the first SR; negative PTS dropped; epoch = SR NTP as floored Unix ms.
+- Recorder framing: H (with width/height decoded from the SPS, cropping included), C on first frame and on configuration change, F per frame; a frame-size change closes the recorder connection and restarts with H, C and a keyframe.
+- Backpressure: the camera side never blocks on the recorder; when >8 MB is queued, frames are dropped until a keyframe that fits; recorder down → retry each second, new connection starts at H.
+- Session ends on EOF, unreadable bytes, non-2xx response, or 5 s without RTP: the queue is flushed within 1 s, then the recorder connection closes.
+- Keepalive GET_PARAMETER every (timeout-1)/3 s; timeout from the Session header, else 60 s.
+- Reconnect: 1 s, doubling to 30 s while attempts keep failing; a session that delivered a frame resets it to 1 s.
+- Stdlib only: no library fits this exact keepalive/loss/backoff spec, and the build must not need the module proxy.
