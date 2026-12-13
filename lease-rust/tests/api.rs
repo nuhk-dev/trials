@@ -3,7 +3,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
@@ -23,7 +22,6 @@ fn tmpdir(tag: &str) -> PathBuf {
 
 struct Srv {
     port: u16,
-    dir: PathBuf,
     h: JoinHandle<()>,
 }
 
@@ -42,7 +40,7 @@ impl Srv {
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        Srv { port, dir: dir.to_path_buf(), h }
+        Srv { port, h }
     }
 
     async fn stop(self) {
@@ -195,6 +193,7 @@ async fn write_needs_newest_token() {
     // release and take a new lease: old token is no longer the newest ever
     call(p, "POST", "/release", &format!(r#"{{"camera":"c","holder":"h","token":{t1}}}"#)).await;
     let (s, b) = call(p, "POST", "/acquire", r#"{"camera":"c","holder":"h","ttl_ms":60000}"#).await;
+    assert_eq!(s, 200);
     let t2 = j(&b)["token"].as_u64().unwrap();
     let (s, _) = call(p, "POST", "/write", &format!(r#"{{"camera":"c","token":{t1},"seq":2}}"#)).await;
     assert_eq!(s, 409);
@@ -292,7 +291,7 @@ async fn validation_400s() {
     let d = tmpdir("valid");
     let srv = Srv::start(&d).await;
     let p = srv.port;
-    let mut cases: Vec<String> = vec![
+    let cases: Vec<String> = vec![
         r#"{"camera":"","holder":"h","ttl_ms":60000}"#.into(),           // empty camera
         r#"{"holder":"h","ttl_ms":60000}"#.into(),                       // missing camera
         r#"{"camera":"c","ttl_ms":60000}"#.into(),                       // missing holder
@@ -332,7 +331,7 @@ async fn routing() {
     let p = srv.port;
     let (s, _) = call(p, "GET", "/nope", "").await;
     assert_eq!(s, 404);
-    let (s, _) = call(p, "POST", "/acquire", "{}").await; // wrong-method check first? no: bad body -> 400
+    let (_s, _) = call(p, "POST", "/acquire", "{}").await; // bad body -> 400, not 405
     // GET on POST-only path: 405
     let (s, _) = call(p, "GET", "/acquire", "").await;
     assert_eq!(s, 405);
