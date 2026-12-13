@@ -256,18 +256,19 @@ def test_space_phase_two_when_phase_one_runs_out(dirs):
     assert deleted == [BASE - 20_000, BASE - 10_000]
 
 
-def test_space_stops_at_reserve(dirs):
+def test_space_stops_at_reserve(dirs, monkeypatch):
     svc = new_service(dirs)
-    free = svc.free_bytes()
-    assert free is not None
-    # reserve 8 KiB below free: deleting one 16 KiB file is enough
-    assert svc.put_policy(policy(free - 8 * 1024, 0, 100_000)) == 200
     p1 = make_seg(dirs.video, "cam", BASE - 30_000, 1000)
     p2 = make_seg(dirs.video, "cam", BASE - 20_000, 1000)
     p3 = make_seg(dirs.video, "cam", BASE - 10_000, 1000)
+    # Control free_bytes: real statvfs free is noisy on a shared machine.
+    disk = {"free": 1_000}
+    monkeypatch.setattr(svc, "free_bytes", lambda: disk["free"])
+    svc._on_delete = lambda seg: disk.__setitem__("free", disk["free"] + FILE_SIZE)
+    assert svc.put_policy(policy(10_000, 0, 100_000)) == 200
     svc.sweep_once()
-    assert not os.path.exists(p1)  # oldest went
-    assert os.path.exists(p2) and os.path.exists(p3)  # and it stopped there
+    assert not os.path.exists(p1)  # oldest went: free 1000 < 10000
+    assert os.path.exists(p2) and os.path.exists(p3)  # 1000+16384 >= 10000: stopped there
 
 
 def test_hold_protects_from_age_and_space(dirs):
@@ -383,7 +384,8 @@ def test_only_real_segments_count_and_delete(dirs):
     svc.sweep_once()
     assert not os.path.exists(good) and not os.path.exists(edge)
     for p in junk:
-        assert os.path.exists(p), p
+        # a surviving symlink reads as "missing" once its target is deleted
+        assert os.path.islink(p) or os.path.exists(p), p
     assert os.path.exists(deep_ok)  # invalid camera: never deleted
 
 
