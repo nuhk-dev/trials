@@ -211,6 +211,7 @@ type Store struct {
 
 	keyT, idT *table
 	degraded  bool // tables unavailable (disk full): answer from log scans
+	closed    bool
 	recovering atomic.Bool
 
 	failWrite atomic.Bool // test hook: simulate a full disk
@@ -236,6 +237,12 @@ func NewStore(dir string) (*Store, error) {
 }
 
 func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
 	if s.keyT != nil {
 		s.keyT.Close()
 	}
@@ -382,6 +389,9 @@ func (s *Store) readRecordAt(off int64, l int32) (*recordWire, error) {
 // buildTables (re)creates both hash tables from a full log scan. capHint=0
 // picks a capacity for the current record count. Caller must hold s.mu.
 func (s *Store) buildTables(capHint uint64) {
+	if s.closed {
+		return
+	}
 	count := uint64(len(s.idxOff))
 	c := uint64(1024)
 	for c < count*2+64 {
@@ -492,7 +502,7 @@ func (s *Store) tryRecover() {
 	defer s.recovering.Store(false)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.degraded {
+	if s.closed || !s.degraded {
 		return
 	}
 	s.buildTables(0)
