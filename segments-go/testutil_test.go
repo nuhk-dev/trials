@@ -300,7 +300,8 @@ func checkMoov(t *testing.T, moov []byte, w, h uint16, sps, pps []byte) {
 	if mdhd == nil || hdlr == nil || minf == nil {
 		t.Fatal("mdia children")
 	}
-	if ts := binary.BigEndian.Uint32(mdhd.data[8:12]); ts != 90000 {
+	// mdhd payload: vf(4) creation(4) modification(4) timescale(4) ...
+	if ts := binary.BigEndian.Uint32(mdhd.data[12:16]); ts != 90000 {
 		t.Fatalf("mdhd timescale = %d", ts)
 	}
 	if string(hdlr.data[4:8]) != "vide" {

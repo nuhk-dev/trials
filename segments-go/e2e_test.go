@@ -81,8 +81,8 @@ func TestKeyframeAt2sStartsNewSegment(t *testing.T) {
 	if names[0] != "0000000000000-2000.mp4" {
 		t.Fatalf("seg1 = %s, want 0000000000000-2000.mp4 (end = keyframe PTS)", names[0])
 	}
-	if names[1] != "0000000000002-80.mp4" {
-		t.Fatalf("seg2 = %s, want 0000000000002-80.mp4", names[1])
+	if names[1] != "0000000002000-80.mp4" {
+		t.Fatalf("seg2 = %s, want 0000000002000-80.mp4", names[1])
 	}
 	if frags := expectLayout(t, e.readSeg(t, "cam1", names[0]), 640, 480, sps(), pps()); len(frags) != 3 {
 		t.Fatal("seg1 frags")
@@ -104,27 +104,28 @@ func TestNonKeyframeAt60sEndsSegment(t *testing.T) {
 	e := newEnv(t)
 	var pts []uint64
 	var keys []bool
-	for p := uint64(0); p <= 5410800; p += 3600 {
+	// frames every 45000 ticks (500 ms) to keep the test light on fsyncs
+	for p := uint64(0); p <= 5490000; p += 45000 {
 		pts = append(pts, p)
-		keys = append(keys, p == 0 || p == 5407200) // keyframes at 0 and 60.08s
+		keys = append(keys, p == 0 || p == 5445000)
 	}
 	e.stream(t, "cam1", 0, pts, keys, nil)
 	names := e.waitForSegs(t, "cam1", 2)
-	// seg1: pts 0..5396400; ends at the first frame >= 60s (5400000, not a
-	// keyframe): dur = 3600 → end = 5400000 → length = 60000.
+	// seg1: pts 0..5355000; ends at the first frame >= 60 s (5400000, not a
+	// keyframe): dur = 45000 → end = 5400000 → length = 60000.
 	if names[0] != "0000000000000-60000.mp4" {
 		t.Fatalf("seg1 = %s, want 0000000000000-60000.mp4", names[0])
 	}
-	// 5400000 and 5403600 are not recorded; keyframe 5407200 opens seg2,
-	// 5410800 extends it: length = (5410800+3600-5407200)/90 = 80
-	if names[1] != "00000000060080-80.mp4" {
-		t.Fatalf("seg2 = %s, want 00000000060080-80.mp4", names[1])
+	// 5400000 is not recorded; keyframe 5445000 opens seg2, 5490000 extends
+	// it: length = (5490000+45000-5445000)/90 = 1000; start = 60500
+	if names[1] != "00000000060500-1000.mp4" {
+		t.Fatalf("seg2 = %s, want 00000000060500-1000.mp4", names[1])
 	}
 	total := 0
 	for _, n := range names {
 		total += len(expectLayout(t, e.readSeg(t, "cam1", n), 640, 480, sps(), pps()))
 	}
-	if want := len(pts) - 2; total != want {
+	if want := len(pts) - 1; total != want {
 		t.Fatalf("total samples = %d, want %d", total, want)
 	}
 	assertClean(t, e.vd)

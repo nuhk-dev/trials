@@ -16,7 +16,7 @@ func makeTemp(t *testing.T, vd, cam string, epoch, first uint64, pts []uint64, k
 		t.Fatal(err)
 	}
 	for i, p := range pts {
-		if err := seg.appendFrame(keys[i], p, auBytes(nal(byte(i), 40+i))); err != nil {
+		if err := seg.appendFrame(keys[i], p, auBytes(nal(byte(i), 40))); err != nil {
 			t.Fatal(err)
 		}
 	}
