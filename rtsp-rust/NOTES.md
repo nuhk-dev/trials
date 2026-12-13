@@ -1,0 +1,13 @@
+# How it stays correct
+- One tokio task per camera; a reader task splits `$`-interleaved RTP/RTCP from RTSP text (rtsp-types `Message::parse`), so responses, camera requests and packets interleave safely.
+- Requests carry increasing CSeq; responses are matched by CSeq; camera requests get a 501 with their CSeq.
+- Auth: 401s answered with Digest when offered (MD5, qop=auth when offered), else Basic; credentials on every later request; `stale=true` resends that request once with the new nonce.
+- Control URLs resolved per RFC 3986 (url crate) against Content-Base / Content-Location / described URL; SETUP uses the server's returned interleaved channels.
+- RTP v2 parsed with CSRC, extension and padding; other PT/SSRC ignored. Depacketizer (single NAL 1–23, STAP-A, FU-A) builds one frame per RTP timestamp, completed by marker or a new timestamp.
+- Sequence gaps lose the open frame (if incomplete) and the next frame; a lost frame contaminates following frames until a non-lost keyframe (type 5).
+- SPS/PPS are extracted (SDP sprop-parameter-sets seed the config); frames left with no media NAL are not frames. SPS parsed by h264-reader for pixel dimensions.
+- No frame passes before the first RTCP SR: epoch = SR NTP as Unix ms; PTS = RTP timestamp minus SR's, unwrapped from the SR by consecutive deltas; negative PTS dropped.
+- Recorder: one connection per session; H (JSON), C (SPS/PPS), F (flags, PTS, length-prefixed NALs). H+C are resent after every (re)connect, frames start at keyframes; a frame-size change resets the connection.
+- The camera is never blocked on the recorder: an unbounded queue with an 8 MB pending counter; over that, frames drop until a keyframe fits. The writer retries the recorder every second.
+- Session end (EOF, unreadable, non-2xx, unanswerable 401, 5 s without RTP) closes the camera socket and drains the recorder queue within 1 s; reconnect backoff is 1, 2, 4 … 30 s, reset to 1 s by a session that delivered a frame.
+- Libraries (all permissive): rtsp-types, sdp, url, h264-reader+bitreader, md5, base64, serde_json, tokio.
