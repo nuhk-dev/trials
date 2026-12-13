@@ -45,13 +45,13 @@ pub fn parse(text: &str) -> Result<SdpInfo, String> {
             if a.key != "rtpmap" {
                 continue;
             }
-            let v = match a.value.as_deref() {
+            let v: &str = match a.value.as_deref() {
                 Some(v) => v,
                 None => continue,
             };
             // "<pt> H264/90000[/params]"
             let mut it = v.split_whitespace();
-            let pt: u8 = match it.next().and_then(|p| p.parse().ok()) {
+            let pt: u8 = match it.next().and_then(|p| p.parse::<u8>().ok()) {
                 Some(p) => p,
                 None => continue,
             };

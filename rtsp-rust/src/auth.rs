@@ -69,7 +69,7 @@ pub fn parse_challenge(value: &str) -> Challenge {
     let mut ch = Challenge::default();
     let mut cur_scheme = String::new(); // "", "digest", "basic"
     let mut cur_text = String::new();
-    let mut flush = |scheme: String, text: String, ch: &mut Challenge| {
+    let flush = |scheme: String, text: String, ch: &mut Challenge| {
         let params = parse_params(&text);
         match scheme.as_str() {
             "digest" => {

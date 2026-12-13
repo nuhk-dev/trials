@@ -21,14 +21,12 @@ enum Ev {
     Fatal,
 }
 
-fn hdr_name(b: &[u8]) -> rtsp_types::headers::HeaderName {
-    rtsp_types::headers::HeaderName::from_bytes(b).unwrap()
+fn hdr_name(s: &'static str) -> rtsp_types::headers::HeaderName {
+    rtsp_types::headers::HeaderName::from_static_str(s).unwrap()
 }
 
 fn hval(resp: &rtsp_types::Response<Vec<u8>>, name: &rtsp_types::headers::HeaderName) -> Option<String> {
-    resp.header(name)
-        .and_then(|v| v.as_str().ok())
-        .map(|s| s.to_string())
+    resp.header(name).map(|v| v.as_str().to_string())
 }
 
 /// Split one camera's stream from the RTSP text messages on the socket.
@@ -65,7 +63,7 @@ fn spawn_reader(mut r: tokio::net::tcp::OwnedReadHalf, tx: mpsc::Sender<Ev>) {
                                 rtsp_types::Message::Request(req) => Ev::CamReq {
                                     cseq: req
                                         .header(&rtsp_types::headers::CSEQ)
-                                        .and_then(|v| v.as_str().ok())
+                                        .map(|v| v.as_str())
                                         .and_then(|s| s.trim().parse().ok()),
                                 },
                                 rtsp_types::Message::Data(_) => continue,
@@ -179,7 +177,7 @@ impl Sess {
             self.send_all(&bytes).await?;
             let resp = self.await_response(c).await?;
             if status_u16(&resp) == 401 && attempt < 3 {
-                let ch = hval(&resp, &hdr_name(b"WWW-Authenticate")).unwrap_or_default();
+                let ch = hval(&resp, &hdr_name("WWW-Authenticate")).unwrap_or_default();
                 let ch = auth::parse_challenge(&ch);
                 if self.auth.is_none() {
                     self.auth = auth::auth_for(&ch, &self.cfg.username, &self.cfg.password);
@@ -338,8 +336,8 @@ impl Sess {
         self.depkt = Some(Depacketizer::new(info.media.pt));
         let base = urlres::describe_base(
             &url,
-            hval(&resp, &hdr_name(b"Content-Base")).as_deref(),
-            hval(&resp, &hdr_name(b"Content-Location")).as_deref(),
+            hval(&resp, &hdr_name("Content-Base")).as_deref(),
+            hval(&resp, &hdr_name("Content-Location")).as_deref(),
         );
         let media_url = match &info.media.control {
             Some(c) => urlres::resolve_control(&base, c).as_str().to_string(),
@@ -445,7 +443,7 @@ impl Sess {
                             if c == self.ka_cseq {
                                 self.ka_cseq = None;
                                 if status_u16(&resp) == 401 {
-                                    let ch = hval(&resp, &hdr_name(b"WWW-Authenticate")).unwrap_or_default();
+                                    let ch = hval(&resp, &hdr_name("WWW-Authenticate")).unwrap_or_default();
                                     let ch = auth::parse_challenge(&ch);
                                     if self.auth.is_none() {
                                         self.auth = auth::auth_for(&ch, &self.cfg.username, &self.cfg.password);

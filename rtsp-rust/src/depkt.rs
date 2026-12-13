@@ -75,7 +75,7 @@ impl Depacketizer {
             let f = self.cur.take().unwrap();
             out.push(finalize(f));
         }
-        let cur = self.cur.get_or_insert_with(|| OpenFrame {
+        self.cur.get_or_insert_with(|| OpenFrame {
             ts: h.ts,
             nals: Vec::new(),
             lost: gap, // the frame of the packet after a gap is lost
@@ -85,7 +85,9 @@ impl Depacketizer {
         let p = h.payload;
         if p.is_empty() {
             if h.marker {
-                cur.complete = true;
+                if let Some(c) = self.cur.as_mut() {
+                    c.complete = true;
+                }
                 self.flush_fu();
                 let f = self.cur.take().unwrap();
                 out.push(finalize(f));
@@ -95,12 +97,13 @@ impl Depacketizer {
         let t = p[0] & 0x1F;
         match t {
             1..=23 => {
+                let nal = p.to_vec();
                 self.flush_fu();
-                cur.nals.push(p.to_vec());
+                self.push_nal(nal);
             }
             24 => {
                 // STAP-A: 2-byte size, NAL unit, repeated
-                self.flush_fu();
+                let mut nals = Vec::new();
                 let mut i = 1usize;
                 while i + 2 <= p.len() {
                     let n = u16::from_be_bytes([p[i], p[i + 1]]) as usize;
@@ -108,21 +111,30 @@ impl Depacketizer {
                     if i + n > p.len() {
                         break;
                     }
-                    cur.nals.push(p[i..i + n].to_vec());
+                    nals.push(p[i..i + n].to_vec());
                     i += n;
+                }
+                self.flush_fu();
+                for nal in nals {
+                    self.push_nal(nal);
                 }
             }
             28 => {
                 // FU-A
                 if p.len() < 2 {
-                    cur.lost = true;
+                    self.set_lost();
                 } else {
                     let contiguous = self
                         .fu
                         .as_ref()
                         .map(|f| f.ts == h.ts && f.last_seq.wrapping_add(1) == h.seq)
                         .unwrap_or(false);
-                    if !contiguous {
+                    if contiguous {
+                        if let Some(f) = self.fu.as_mut() {
+                            f.last_seq = h.seq;
+                            f.buf.extend_from_slice(&p[2..]);
+                        }
+                    } else {
                         self.flush_fu();
                         self.fu = Some(Fu {
                             ts: h.ts,
@@ -131,26 +143,37 @@ impl Depacketizer {
                             last_seq: h.seq,
                             buf: p[2..].to_vec(),
                         });
-                    } else if let Some(f) = self.fu.as_mut() {
-                        f.last_seq = h.seq;
-                        f.buf.extend_from_slice(&p[2..]);
                     }
                 }
             }
             _ => {
                 // any other payload type loses the frame it is in
                 self.flush_fu();
-                cur.lost = true;
+                self.set_lost();
             }
         }
 
         if h.marker {
-            cur.complete = true;
+            if let Some(c) = self.cur.as_mut() {
+                c.complete = true;
+            }
             self.flush_fu();
             let f = self.cur.take().unwrap();
             out.push(finalize(f));
         }
         out
+    }
+
+    fn push_nal(&mut self, nal: Vec<u8>) {
+        if let Some(c) = self.cur.as_mut() {
+            c.nals.push(nal);
+        }
+    }
+
+    fn set_lost(&mut self) {
+        if let Some(c) = self.cur.as_mut() {
+            c.lost = true;
+        }
     }
 
     fn flush_fu(&mut self) {
