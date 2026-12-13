@@ -1,23 +1,27 @@
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::net::Ipv4Addr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use futures_util::sink::SinkExt;
-use futures_util::stream::{SplitSink, StreamExt};
-use hyper::body::{BoxBody, Incoming};
-use hyper::header::{HeaderMap, HeaderName, HeaderValue};
+use futures_util::stream::StreamExt;
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper::upgrade::{OnUpgraded, Upgraded};
 use hyper::{Method, Request, Response, StatusCode};
-use tokio::io::AsyncWriteExt;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, Notify};
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::frame::Frame;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-use tokio_tungstenite::tungstenite::{Error as WsError, Message, Role, WebSocketConfig};
+use tokio_tungstenite::tungstenite::protocol::frame::Utf8Bytes;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::WebSocketStream;
 
 const MAX_DATA: usize = 16384;
@@ -122,7 +126,7 @@ impl App {
         self.shutdown_tx.send(true).ok();
     }
 
-    fn stats(&self) -> Response<BoxBody> {
+    fn stats(&self) -> Response<String> {
         let reg = self.reg.lock().unwrap();
         json_resp(
             200,
@@ -274,111 +278,79 @@ fn handle_text(app: &App, c: &Arc<Client>, text: &str) -> Result<(), (u16, &'sta
 }
 
 fn map_ws_error(e: &WsError) -> Option<(u16, &'static str)> {
-    use tungstenite::protocol::ProtocolError;
     match e {
-        WsError::Protocol(p) => match p {
-            ProtocolError::ResetWithoutClosingHandshake
-            | ProtocolError::ReceivedAfterClosing
-            | ProtocolError::SendAfterClosing => None,
-            _ => Some((1002, "protocol")),
-        },
+        WsError::Protocol(p) => {
+            // ProtocolError's variants are not public in this version; the debug
+            // name tells us whether the connection is simply gone.
+            let s = format!("{p:?}");
+            if s.contains("Reset") || s.contains("AfterClosing") {
+                None
+            } else {
+                Some((1002, "protocol"))
+            }
+        }
         WsError::Utf8(_) => Some((1007, "bad utf-8")),
         WsError::Capacity(_) => Some((1009, "message too large")),
         _ => None,
     }
 }
 
-// ---------------------------------------------------------------- writer / pinger
+// ---------------------------------------------------------------- send helpers / pinger
 
-type Sink = SplitSink<WebSocketStream<Upgraded>, Message>;
+fn close_frame(code: u16, reason: &'static str) -> CloseFrame {
+    CloseFrame { code: CloseCode::Iana(code), reason: reason.into() }
+}
 
-async fn do_send(sink: &mut Sink, m: Message, to: Duration) -> bool {
-    tokio::time::timeout(to, sink.send(m))
+async fn do_send(ws: &mut WebSocketStream<TcpStream>, m: Message, to: Duration) -> bool {
+    tokio::time::timeout(to, ws.send(m))
         .await
         .map(|r| r.is_ok())
         .unwrap_or(false)
 }
 
-async fn close_graceful(sink: &mut Sink, code: u16, reason: &'static str) {
-    let m = Message::Close(Some(CloseFrame { code, reason: reason.into() }));
-    let _ = tokio::time::timeout(Duration::from_millis(1500), sink.send(m)).await;
-}
-
-async fn raw_close(sink: &mut Sink, code: u16, reason: &'static str) {
-    let mut buf: Vec<u8> = Vec::new();
-    let cf = CloseFrame { code, reason: reason.into() };
-    let _ = Frame::close(Some(cf)).format(&mut buf);
-    let sock = sink.get_mut().get_mut();
-    let _ = tokio::time::timeout(Duration::from_millis(500), async {
-        let _ = sock.write_all(&buf).await;
-        let _ = sock.shutdown().await;
-    })
+async fn graceful_close(ws: &mut WebSocketStream<TcpStream>, code: u16, reason: &'static str) {
+    let _ = tokio::time::timeout(
+        Duration::from_millis(1500),
+        ws.close(Some(close_frame(code, reason))),
+    )
     .await;
 }
 
-/// true = keep going, false = stop the writer
-async fn send_out(sink: &mut Sink, c: &Arc<Client>, o: Out, to: Duration) -> bool {
+/// The websocket layer is dead after a protocol error, so the close frame is
+/// built by hand and pushed straight to the socket.
+fn raw_write_close(ws: &mut WebSocketStream<TcpStream>, code: u16, reason: &'static str) {
+    let mut buf: Vec<u8> = Vec::new();
+    let _ = Frame::close(Some(close_frame(code, reason))).format(&mut buf);
+    let sock = ws.get_mut();
+    let _ = sock.try_write(&buf);
+}
+
+/// true = keep going, false = end the connection task
+async fn send_out(ws: &mut WebSocketStream<TcpStream>, c: &Arc<Client>, o: Out, to: Duration) -> bool {
     match o {
         Out::Data(s, dlen) => {
             c.queued_msgs.fetch_sub(1, Ordering::Relaxed);
             c.queued_bytes.fetch_sub(dlen, Ordering::Relaxed);
-            do_send(sink, Message::Text((*s).clone()), to).await
+            match Utf8Bytes::try_from((*s).clone()) {
+                Ok(t) => do_send(ws, Message::Text(t), to).await,
+                Err(_) => false,
+            }
         }
-        Out::Ctrl(s) => do_send(sink, Message::Text(s), to).await,
-        Out::Pong(p) => do_send(sink, Message::Pong(p.into()), to).await,
-        Out::Ping(p) => do_send(sink, Message::Ping(p.into()), to).await,
+        Out::Ctrl(s) => match Utf8Bytes::try_from(s) {
+            Ok(t) => do_send(ws, Message::Text(t), to).await,
+            Err(_) => false,
+        },
+        Out::Pong(p) => do_send(ws, Message::Pong(p.into()), to).await,
+        Out::Ping(p) => do_send(ws, Message::Ping(p.into()), to).await,
         Out::CloseG(code, reason) => {
-            close_graceful(sink, code, reason).await;
+            graceful_close(ws, code, reason).await;
             false
         }
         Out::CloseP(code, reason) => {
-            raw_close(sink, code, reason).await;
+            raw_write_close(ws, code, reason);
             false
         }
     }
-}
-
-async fn writer_task(
-    mut sink: Sink,
-    mut rx: mpsc::Receiver<Out>,
-    client: Arc<Client>,
-    app: Arc<App>,
-    exit: Arc<Notify>,
-) {
-    let mut sh = app.shutdown_rx.clone();
-    loop {
-        tokio::select! {
-            biased;
-            _ = client.slow_notify.notified() => {
-                close_graceful(&mut sink, 1013, "slow").await;
-                break;
-            }
-            _ = sh.changed() => {
-                close_graceful(&mut sink, 1001, "shutdown").await;
-                break;
-            }
-            _ = exit.notified() => {
-                while let Ok(o) = rx.try_recv() {
-                    if !send_out(&mut sink, &client, o, Duration::from_millis(300)).await {
-                        break;
-                    }
-                }
-                break;
-            }
-            m = rx.recv() => {
-                match m {
-                    Some(o) => {
-                        if !send_out(&mut sink, &client, o, Duration::from_secs(2)).await {
-                            break;
-                        }
-                    }
-                    None => break,
-                }
-            }
-        }
-    }
-    let _ = sink.close().await;
-    app.live.fetch_sub(1, Ordering::SeqCst);
 }
 
 async fn pinger_task(client: Arc<Client>, tx: mpsc::Sender<Out>, app: Arc<App>, exit: Arc<Notify>) {
@@ -408,30 +380,18 @@ async fn pinger_task(client: Arc<Client>, tx: mpsc::Sender<Out>, app: Arc<App>, 
 
 // ---------------------------------------------------------------- websocket connection
 
-async fn ws_connection(up: OnUpgraded, app: Arc<App>) {
+/// One task owns the whole websocket: reads, sends, ping/shutdown/slow signals.
+/// The pinger only pushes frames into the queue.
+async fn ws_connection(sock: TcpStream, app: Arc<App>) {
     app.live.fetch_add(1, Ordering::SeqCst);
-    let up = match tokio::time::timeout(Duration::from_secs(10), up).await {
-        Ok(Ok(u)) => u,
-        _ => {
-            app.live.fetch_sub(1, Ordering::SeqCst);
-            return;
-        }
-    };
     let cfg = WebSocketConfig::default().max_message_size(Some(MAX_MSG));
-    let ws = WebSocketStream::from_raw_socket(up, Role::Server, Some(cfg)).await;
-    let (sink, mut stream) = ws.split();
+    let mut ws = WebSocketStream::from_raw_socket(sock, Role::Server, Some(cfg)).await;
 
-    let (client, rx) = app.register();
+    let (client, mut rx) = app.register();
     let exit = Arc::new(Notify::new());
     let _ = client.tx.try_send(Out::Ctrl(app.hello.clone()));
 
-    app.live.fetch_add(2, Ordering::SeqCst);
-    let w_client = client.clone();
-    let w_app = app.clone();
-    let w_exit = exit.clone();
-    let writer = tokio::spawn(async move {
-        writer_task(sink, rx, w_client, w_app, w_exit).await;
-    });
+    app.live.fetch_add(1, Ordering::SeqCst);
     let p_client = client.clone();
     let p_tx = client.tx.clone();
     let p_app = app.clone();
@@ -440,69 +400,87 @@ async fn ws_connection(up: OnUpgraded, app: Arc<App>) {
         pinger_task(p_client, p_tx, p_app, p_exit).await;
     });
 
+    let mut sh = app.shutdown_rx.clone();
     loop {
-        let item = stream.next().await;
-        let done = match item {
-            None => true,
-            Some(Ok(Message::Text(t))) => {
-                client.touch();
-                match handle_text(&app, &client, t.as_str()) {
-                    Ok(()) => false,
-                    Err((code, reason)) => {
-                        let _ = client.tx.try_send(Out::CloseG(code, reason));
-                        true
+        tokio::select! {
+            biased;
+            _ = client.slow_notify.notified() => {
+                graceful_close(&mut ws, 1013, "slow").await;
+                break;
+            }
+            _ = sh.changed() => {
+                graceful_close(&mut ws, 1001, "shutdown").await;
+                break;
+            }
+            o = rx.recv() => {
+                match o {
+                    Some(o) => {
+                        if !send_out(&mut ws, &client, o, Duration::from_secs(2)).await {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            r = ws.next() => {
+                match r {
+                    None => break,
+                    Some(Ok(Message::Text(t))) => {
+                        client.touch();
+                        match handle_text(&app, &client, t.as_str()) {
+                            Ok(()) => {}
+                            Err((code, reason)) => {
+                                graceful_close(&mut ws, code, reason).await;
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Binary(_))) => {
+                        graceful_close(&mut ws, 1003, "binary").await;
+                        break;
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        client.touch();
+                        let _ = do_send(&mut ws, Message::Pong(p), Duration::from_millis(500)).await;
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        client.touch();
+                    }
+                    Some(Ok(Message::Close(cf))) => {
+                        client.touch();
+                        let code = cf.map(|c| c.code).unwrap_or(CloseCode::Normal);
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            ws.close(Some(CloseFrame { code, reason: "closed".into() })),
+                        )
+                        .await;
+                        break;
+                    }
+                    Some(Ok(Message::Frame(_))) => {}
+                    Some(Err(e)) => {
+                        if let Some((code, reason)) = map_ws_error(&e) {
+                            raw_write_close(&mut ws, code, reason);
+                        }
+                        break;
                     }
                 }
             }
-            Some(Ok(Message::Binary(_))) => {
-                let _ = client.tx.try_send(Out::CloseG(1003, "binary"));
-                true
-            }
-            Some(Ok(Message::Ping(p))) => {
-                client.touch();
-                let _ = client.tx.try_send(Out::Pong(p.to_vec()));
-                false
-            }
-            Some(Ok(Message::Pong(_))) => {
-                client.touch();
-                false
-            }
-            Some(Ok(Message::Close(cf))) => {
-                client.touch();
-                let code = cf.map(|c| c.code).unwrap_or(1000);
-                let _ = client.tx.try_send(Out::CloseG(code, "closed"));
-                true
-            }
-            Some(Err(e)) => {
-                if let Some((code, reason)) = map_ws_error(&e) {
-                    let _ = client.tx.try_send(Out::CloseP(code, reason));
-                }
-                true
-            }
-        };
-        if done {
-            break;
         }
     }
 
     app.cleanup(&client);
     exit.notify_waiters();
-    drop(stream);
-    let _ = tokio::time::timeout(Duration::from_millis(300), async {
-        let _ = writer.await;
-        let _ = pinger.await;
-    })
-    .await;
+    let _ = tokio::time::timeout(Duration::from_millis(300), pinger).await;
     app.live.fetch_sub(1, Ordering::SeqCst);
 }
 
 // ---------------------------------------------------------------- http
 
-fn json_resp(status: u16, body: String) -> Response<BoxBody> {
+fn json_resp(status: u16, body: String) -> Response<String> {
     Response::builder()
         .status(StatusCode::from_u16(status).unwrap())
         .header(hyper::header::CONTENT_TYPE, "application/json")
-        .body(BoxBody::new(body))
+        .body(body)
         .unwrap()
 }
 
@@ -515,54 +493,120 @@ fn ws_accept(key: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(&d[..])
 }
 
-fn has_token(v: &HeaderValue, tok: &str) -> bool {
-    match v.to_str() {
-        Ok(s) => s.split(',').any(|t| t.trim().eq_ignore_ascii_case(tok)),
-        Err(_) => false,
+fn header_get(hdrs: &[(String, String)], name: &str) -> Option<String> {
+    hdrs.iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.clone())
+}
+
+fn token_in(v: &str, tok: &str) -> bool {
+    v.split(',').any(|t| t.trim().eq_ignore_ascii_case(tok))
+}
+
+fn plain_resp(status: u16, reason: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// Handles a websocket request on the raw socket: the connection's header
+/// block has already been read into `head`.
+async fn ws_serve(mut sock: TcpStream, head: Vec<u8>, app: Arc<App>) {
+    let text = String::from_utf8_lossy(&head).into_owned();
+    let mut lines = text.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split(' ');
+    let method = parts.next().unwrap_or("");
+    let path = parts
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("");
+    if method != "GET" || path != "/ws" {
+        let resp = if method == "POST" && path == "/ws" {
+            plain_resp(405, "Method Not Allowed", "{\"error\":\"method not allowed\"}")
+        } else {
+            plain_resp(400, "Bad Request", "{\"error\":\"not a websocket upgrade\"}")
+        };
+        let _ = sock.write_all(resp.as_bytes()).await;
+        return;
+    }
+    let mut hdrs: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            hdrs.push((k.trim().to_lowercase(), v.trim().to_string()));
+        }
+    }
+    let conn_ok = header_get(&hdrs, "connection")
+        .map(|v| token_in(&v, "upgrade"))
+        .unwrap_or(false);
+    let upg_ok = header_get(&hdrs, "upgrade")
+        .map(|v| token_in(&v, "websocket"))
+        .unwrap_or(false);
+    let ver_ok = header_get(&hdrs, "sec-websocket-version")
+        .map(|v| v == "13")
+        .unwrap_or(false);
+    let key = header_get(&hdrs, "sec-websocket-key").filter(|s| !s.is_empty());
+    if !(conn_ok && upg_ok && ver_ok && key.is_some()) {
+        let _ = sock
+            .write_all(plain_resp(400, "Bad Request", "{\"error\":\"not a websocket upgrade\"}").as_bytes())
+            .await;
+        return;
+    }
+    let accept = ws_accept(&key.unwrap());
+    let resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    if sock.write_all(resp.as_bytes()).await.is_err() {
+        return;
+    }
+    ws_connection(sock, app).await;
+}
+
+/// A TcpStream with bytes that were already peeked at, for handing the
+/// connection to hyper after the websocket check.
+struct Prefixed {
+    pre: Vec<u8>,
+    idx: usize,
+    io: TcpStream,
+}
+
+impl AsyncRead for Prefixed {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let me = self.get_mut();
+        if me.idx < me.pre.len() {
+            let n = std::cmp::min(buf.remaining(), me.pre.len() - me.idx);
+            buf.put_slice(&me.pre[me.idx..me.idx + n]);
+            me.idx += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut me.io).poll_read(cx, buf)
     }
 }
 
-fn upgrade_key(h: &HeaderMap) -> Option<String> {
-    let conn_ok = h
-        .get(hyper::header::CONNECTION)
-        .map(|v| has_token(v, "upgrade"))
-        .unwrap_or(false);
-    let upg_ok = h
-        .get(HeaderName::from_static("upgrade"))
-        .map(|v| has_token(v, "websocket"))
-        .unwrap_or(false);
-    let ver_ok = h
-        .get(HeaderName::from_static("sec-websocket-version"))
-        .map(|v| v.as_bytes() == b"13")
-        .unwrap_or(false);
-    let key = h
-        .get(HeaderName::from_static("sec-websocket-key"))
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string())
-        .filter(|s| !s.is_empty())?;
-    if conn_ok && upg_ok && ver_ok {
-        Some(key)
-    } else {
-        None
+impl AsyncWrite for Prefixed {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
     }
-}
-
-async fn ws_upgrade(req: Request<Incoming>, app: Arc<App>) -> Response<BoxBody> {
-    let key = match upgrade_key(req.headers()) {
-        Some(k) => k,
-        None => return json_resp(400, "{\"error\":\"not a websocket upgrade\"}".to_string()),
-    };
-    let accept = ws_accept(&key);
-    let mut req = req;
-    let up = hyper::upgrade::on(&mut req);
-    tokio::spawn(ws_connection(up, app));
-    Response::builder()
-        .status(StatusCode::SWITCHING_PROTOCOLS)
-        .header(HeaderName::from_static("upgrade"), "websocket")
-        .header(hyper::header::CONNECTION, "Upgrade")
-        .header(HeaderName::from_static("sec-websocket-accept"), accept)
-        .body(BoxBody::empty())
-        .unwrap()
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
 }
 
 async fn read_body(mut body: Incoming) -> Result<Vec<u8>, u8> {
@@ -590,7 +634,7 @@ async fn read_body(mut body: Incoming) -> Result<Vec<u8>, u8> {
     Ok(out)
 }
 
-async fn handle_publish(req: Request<Incoming>, app: Arc<App>) -> Response<BoxBody> {
+async fn handle_publish(req: Request<Incoming>, app: Arc<App>) -> Response<String> {
     let body = match read_body(req.into_body()).await {
         Ok(b) => b,
         Err(1) => return json_resp(413, "{\"error\":\"data too large\"}".to_string()),
@@ -625,7 +669,7 @@ async fn handle_publish(req: Request<Incoming>, app: Arc<App>) -> Response<BoxBo
     json_resp(200, format!("{{\"n\":{n}}}"))
 }
 
-async fn route(req: Request<Incoming>, app: Arc<App>) -> Response<BoxBody> {
+async fn route(req: Request<Incoming>, app: Arc<App>) -> Response<String> {
     let path = req.uri().path();
     if path == "/publish" {
         if *req.method() == Method::POST {
@@ -643,9 +687,7 @@ async fn route(req: Request<Incoming>, app: Arc<App>) -> Response<BoxBody> {
         return json_resp(405, "{\"error\":\"method not allowed\"}".to_string());
     }
     if path == "/ws" {
-        if *req.method() == Method::GET {
-            return ws_upgrade(req, app).await;
-        }
+        // GET/POST /ws are handled earlier, on the raw socket
         return json_resp(405, "{\"error\":\"method not allowed\"}".to_string());
     }
     json_resp(404, "{\"error\":\"not found\"}".to_string())
@@ -697,17 +739,49 @@ async fn run() {
     loop {
         tokio::select! {
             r = listener.accept() => {
-                if let Ok((sock, _)) = r {
+                if let Ok((mut sock, _)) = r {
                     let _ = sock.set_nodelay(true);
                     let st = app.clone();
                     tokio::spawn(async move {
+                        // Peek the header block: websocket upgrades run on the raw
+                        // socket; everything else goes to hyper. Headers must arrive
+                        // within 10 s (rule 9).
+                        use tokio::io::AsyncReadExt;
+                        let mut head: Vec<u8> = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let peeked = tokio::time::timeout(REQ_TIMEOUT, async {
+                            loop {
+                                if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    return Some(head[..pos + 4].to_vec());
+                                }
+                                if head.len() >= 64 * 1024 {
+                                    return None;
+                                }
+                                match sock.read(&mut tmp).await {
+                                    Ok(0) => return Some(head.clone()),
+                                    Ok(n) => head.extend_from_slice(&tmp[..n]),
+                                    Err(_) => return Some(head.clone()),
+                                }
+                            }
+                        })
+                        .await;
+                        let head = match peeked {
+                            Err(_) => return, // header timeout: close
+                            Ok(None) => head, // oversized: let hyper deal with it
+                            Ok(Some(h)) => h,
+                        };
+                        if head.starts_with(b"GET /ws ") || head.starts_with(b"POST /ws ") {
+                            ws_serve(sock, head, st).await;
+                            return;
+                        }
                         let svc = service_fn(move |req: Request<Incoming>| {
                             let st = st.clone();
                             async move { Ok::<_, std::convert::Infallible>(route(req, st).await) }
                         });
+                        let io = hyper_util::rt::TokioIo::new(Prefixed { pre: head, idx: 0, io: sock });
                         let conn = hyper::server::conn::http1::Builder::new()
                             .header_read_timeout(Duration::from_secs(10))
-                            .serve_connection(hyper_util::rt::TokioIo::new(sock), svc);
+                            .serve_connection(io, svc);
                         let _ = conn.await;
                     });
                 }
