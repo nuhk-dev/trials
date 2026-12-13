@@ -320,15 +320,15 @@ mod tests {
         // mfhd box 8..24: ver/flags at 16, sequence_number at 20
         assert_eq!(u32::from_be_bytes([m[20], m[21], m[22], m[23]]), 1);
         // traf 24..: tfhd 32..48, tfdt 48..64, trun 64..108:
-        // trun ver/flags 68, sample_count 72, data_offset 76
-        assert_eq!(u32::from_be_bytes(m[72..76].try_into().unwrap()), 2); // sample_count
-        assert_eq!(u32::from_be_bytes(m[76..80].try_into().unwrap()), 92 + 24); // data_offset
+        // trun header 64..72, ver/flags 72, sample_count 76, data_offset 80
+        assert_eq!(u32::from_be_bytes(m[76..80].try_into().unwrap()), 2); // sample_count
+        assert_eq!(u32::from_be_bytes(m[80..84].try_into().unwrap()), 92 + 24); // data_offset
         // sample 1: dur 3600 size 10 flags sync
-        assert_eq!(u32::from_be_bytes(m[80..84].try_into().unwrap()), 3600);
-        assert_eq!(u32::from_be_bytes(m[84..88].try_into().unwrap()), 10);
-        assert_eq!(u32::from_be_bytes(m[88..92].try_into().unwrap()), SYNC_FLAGS);
-        // sample 2 flags at 100
-        assert_eq!(u32::from_be_bytes(m[100..104].try_into().unwrap()), NON_SYNC_FLAGS);
+        assert_eq!(u32::from_be_bytes(m[84..88].try_into().unwrap()), 3600);
+        assert_eq!(u32::from_be_bytes(m[88..92].try_into().unwrap()), 10);
+        assert_eq!(u32::from_be_bytes(m[92..96].try_into().unwrap()), SYNC_FLAGS);
+        // sample 2 flags at 104
+        assert_eq!(u32::from_be_bytes(m[104..108].try_into().unwrap()), NON_SYNC_FLAGS);
     }
 
     #[test]
