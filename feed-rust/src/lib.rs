@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::hash::Hasher as _;
 use std::io::{Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,7 +23,6 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use fs2::FileExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -202,7 +202,7 @@ pub fn recover(path: &Path) -> std::io::Result<Store> {
         if got < 8 {
             break;
         }
-        let len = u32::from_le_bytes(hdr[0..4]) as usize;
+        let len = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
         if len == 0 || len > MAX_FRAME {
             break;
         }
@@ -211,7 +211,7 @@ pub fn recover(path: &Path) -> std::io::Result<Store> {
         if got < len {
             break;
         }
-        let want = u32::from_le_bytes(hdr[4..8]);
+        let want = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
         if crc32fast::hash(&payload) != want {
             break;
         }
@@ -241,6 +241,7 @@ async fn commit(store: &mut Store, rec: &Rec) -> Result<(), u16> {
         return Err(507);
     }
     let frame = frame(rec);
+    let flen = frame.len() as u64;
     let good = store.good_len;
     let mut f = match store.file.try_clone() {
         Ok(f) => f,
@@ -258,8 +259,8 @@ async fn commit(store: &mut Store, rec: &Rec) -> Result<(), u16> {
     .await;
     match res {
         Ok(Ok(())) => {
-            store.good_len = good + frame.len() as u64;
-            store.apply(rec, good, frame.len() as u32);
+            store.good_len = good + flen;
+            store.apply(rec, good, flen as u32);
             Ok(())
         }
         _ => {
