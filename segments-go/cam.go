@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"net"
 	"sync"
+	"time"
 )
 
 const (
@@ -38,9 +39,12 @@ func (c *camConn) serve() {
 	defer c.finish()
 	greeted := false
 	for {
+		if c.isSuperseded() {
+			c.nc.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		}
 		typ, body, err := readMessage(c.r)
 		if err != nil {
-			return
+			return // EOF, timeout (drained), network trouble, protocol trouble
 		}
 		if !greeted {
 			// the first message must be a valid hello

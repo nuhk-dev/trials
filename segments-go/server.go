@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"time"
 )
 
 type Server struct {
@@ -33,7 +34,9 @@ func (s *Server) register(c *camConn, camera string) {
 		old.mu.Lock()
 		old.superseded = true
 		old.mu.Unlock()
-		old.nc.Close()
+		// let messages that have already arrived be recorded ("ends with
+		// what arrived") before the old connection is closed
+		old.nc.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
 	}
 }
 
