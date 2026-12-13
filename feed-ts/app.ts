@@ -11,9 +11,12 @@
 // happened (truncated at startup), so a 200 is only ever answered for a fully durable
 // change and ids never have gaps.
 
-import { createServer, type IncomingMessage, type ServerResponse, type AddressInfo } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { createHash } from "node:crypto";
 import { promises as fsp } from "node:fs";
+
+type FileHandle = Awaited<ReturnType<typeof fsp.open>>;
 import {
   closeSync,
   constants as fsconst,
@@ -233,10 +236,11 @@ class Feed {
   private live = new LiveSet(0);
   private queue: Promise<unknown> = Promise.resolve();
   private waiters: { from: number; done: (v: boolean) => void }[] = [];
-  readFh: fsp.File | null = null;
+  readFh: FileHandle | null = null;
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
+    this.feedPath = join(dataDir, "feed.log");
     mkdirSync(dataDir, { recursive: true });
     const open = (name: string): number => {
       const p = join(dataDir, name);
@@ -333,8 +337,8 @@ class Feed {
       const end = pos + r;
       let i = 0;
       for (;;) {
-        const nl = buf.indexOf(0x0a, i, r);
-        if (nl < 0) break;
+        const nl = buf.indexOf(0x0a, i);
+        if (nl < 0 || nl >= r) break;
         count++;
         offs.push(pos + nl + 1);
         i = nl + 1;
@@ -545,7 +549,7 @@ class Feed {
     return { n: hdr.readUInt32LE(0), fp: hdr.readBigUInt64LE(14), key };
   }
 
-  doPut(id: string, data: string, key: string): Reply {
+  doPut(id: string, data: string, key: string): Promise<Reply> {
     return this.runWrite(() => {
       const kh = hash64(key);
       const fp = fingerprint("put", id, data);
@@ -562,7 +566,7 @@ class Feed {
     });
   }
 
-  doRemove(id: string, key: string): Reply {
+  doRemove(id: string, key: string): Promise<Reply> {
     return this.runWrite(() => {
       const kh = hash64(key);
       const fp = fingerprint("remove", id, undefined);
