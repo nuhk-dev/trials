@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"encoding/base64"
 	"encoding/binary"
 	"log"
 	"net"
@@ -242,8 +241,8 @@ func (w *sinkWriter) closeConn() {
 func (w *sinkWriter) hdrBody(width, height int) []byte {
 	return []byte(`{"camera":"` + jsonEscape(w.camera) +
 		`","epoch":` + itoa(w.epoch()) +
-		`,"width":` + itoa(width) +
-		`,"height":` + itoa(height) + `}`)
+		`,"width":` + itoa(int64(width)) +
+		`,"height":` + itoa(int64(height)) + `}`)
 }
 
 func itoa(v int64) string {

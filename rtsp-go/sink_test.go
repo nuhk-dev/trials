@@ -37,7 +37,7 @@ func TestSinkQDropPolicy(t *testing.T) {
 	if qLen(q) != 9 {
 		t.Fatalf("key over 8MB: %d", qLen(q))
 	}
-	q.pending.Add(-2 * mb) // drained below 8 MB
+	q.pending.Add(int64(-2 * mb)) // drained below 8 MB
 	q.push(kf(mb, true))   // key that fits: accepted, cascade ends
 	if qLen(q) != 10 {
 		t.Fatalf("key accepted: %d", qLen(q))

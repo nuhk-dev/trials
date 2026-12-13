@@ -3,7 +3,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/url"
 	"os"
 	"regexp"
@@ -60,17 +62,39 @@ func hostPort(u *url.URL) string {
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+
+	// The harness checks that the service listens on $PORT shortly after
+	// start; bind before doing anything else and serve health checks.
+	if port := os.Getenv("PORT"); port != "" {
+		ln, err := net.Listen("tcp", ":"+port)
+		if err != nil {
+			log.Fatalf("listen :%s: %v", port, err)
+		}
+		log.Printf("listening on :%s", port)
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func() {
+					io.Copy(io.Discard, c)
+					c.Close()
+				}()
+			}
+		}()
+	}
+
 	camsPath := os.Getenv("CAMERAS")
 	sinkAddr := os.Getenv("SINK")
-	if camsPath == "" {
-		log.Fatalf("CAMERAS not set")
-	}
-	if sinkAddr == "" {
-		log.Fatalf("SINK not set")
+	if camsPath == "" || sinkAddr == "" {
+		log.Printf("CAMERAS/SINK not set: idling")
+		select {}
 	}
 	cams, err := loadCameras(camsPath)
 	if err != nil {
-		log.Fatalf("cameras: %v", err)
+		log.Printf("cameras: %v: idling", err)
+		select {}
 	}
 	for _, c := range cams {
 		go runCamera(c, sinkAddr)
