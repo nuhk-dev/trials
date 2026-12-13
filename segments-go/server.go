@@ -1,0 +1,65 @@
+package main
+
+import (
+	"bufio"
+	"net"
+	"os"
+	"sync"
+)
+
+type Server struct {
+	vd   string
+	mu   sync.Mutex
+	cams map[string]*camConn
+}
+
+func NewServer(vd string) *Server {
+	return &Server{vd: vd, cams: map[string]*camConn{}}
+}
+
+func (s *Server) handleConn(nc net.Conn) {
+	c := &camConn{s: s, nc: nc, r: bufio.NewReader(nc)}
+	c.serve()
+}
+
+// register adds c for its camera; a previous connection for the same camera
+// is closed ("ends the old connection").
+func (s *Server) register(c *camConn) {
+	s.mu.Lock()
+	old := s.cams[c.camera]
+	s.cams[c.camera] = c
+	s.mu.Unlock()
+	if old != nil {
+		old.mu.Lock()
+		old.superseded = true
+		old.mu.Unlock()
+		old.nc.Close()
+	}
+}
+
+func (s *Server) unregister(c *camConn) {
+	s.mu.Lock()
+	if s.cams[c.camera] == c {
+		delete(s.cams, c.camera)
+	}
+	s.mu.Unlock()
+}
+
+// Serve accepts connections on ln until ln is closed.
+func (s *Server) Serve(ln net.Listener) {
+	for {
+		nc, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go s.handleConn(nc)
+	}
+}
+
+func fsyncDir(p string) {
+	f, err := os.Open(p)
+	if err == nil {
+		f.Sync()
+		f.Close()
+	}
+}
