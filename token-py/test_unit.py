@@ -265,7 +265,7 @@ def test_decide_non_canonical_payload_segment(keys: SimpleNamespace,
 def test_decide_padded_segment(keys: SimpleNamespace, tmp_path: Path) -> None:
     c, m, tok = good_setup(keys, tmp_path)
     h, p, s = tok.split(".")
-    assert app.decide(c, m, f"{h}={}.{p}.{s}", "view", "cam1")[0] == 401
+    assert app.decide(c, m, f"{h}=.{p}.{s}", "view", "cam1")[0] == 401
 
 
 def test_decide_part_count(keys: SimpleNamespace, tmp_path: Path) -> None:
