@@ -87,20 +87,4 @@ test('a stalled HTTP request is closed, so a dead client cannot pin resources', 
     child.kill('SIGKILL');
     await finished(child);
   }
-    const died = await new Promise<string>((res2) => {
-      const t = setTimeout(() => res2('timeout'), 12000);
-      const done = (how: string): void => {
-        clearTimeout(t);
-        res2(how);
-      };
-      sock.once('end', () => done('end'));
-      sock.once('close', () => done('close'));
-      sock.once('error', () => done('error'));
-    });
-    assert.notEqual(died, 'timeout', 'the stalled connection was never closed');
-  } finally {
-    sock.destroy();
-    child.kill('SIGKILL');
-    await finished(child);
-  }
 });
