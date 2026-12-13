@@ -12,7 +12,6 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::Read;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -77,7 +76,7 @@ pub struct KeySet {
     pub by_kid: HashMap<String, KidEntry>,
 }
 
-struct Inner {
+pub struct Inner {
     current: Option<Arc<KeySet>>,
     last_good: Option<Instant>,
     last_kid_fetch: Option<Instant>,
@@ -445,7 +444,7 @@ pub enum Verdict {
 
 fn strict_validation(alg: Algorithm) -> Validation {
     let mut v = Validation::new(alg);
-    v.set_required_spec_claims(&[]);
+    v.set_required_spec_claims::<String>(&[]);
     v.validate_exp = false;
     v.validate_nbf = false;
     v.validate_aud = false;
@@ -591,7 +590,7 @@ async fn handle(
         return json_response(StatusCode::METHOD_NOT_ALLOWED, "{}");
     }
     let bytes = match tokio::time::timeout(BODY_TIMEOUT, body.collect()).await {
-        Ok(Ok(c)) => c.into_bytes(),
+        Ok(Ok(c)) => c.to_bytes(),
         _ => return json_response(StatusCode::BAD_REQUEST, "{}"),
     };
     if bytes.len() > MAX_BODY_BYTES {
@@ -647,7 +646,7 @@ pub async fn serve_on(listener: TcpListener, cfg: Arc<Config>, st: Shared) {
         tokio::spawn(async move {
             let io = TokioIo::new(stream);
             let mut b = http1::Builder::new();
-            b.timer(hyper::rt::tokio::TokioTimer::new())
+            b.timer(hyper_util::rt::TokioTimer::new())
                 .header_read_timeout(HEADER_TIMEOUT);
             let _ = b.serve_connection(io, svc).await;
         });

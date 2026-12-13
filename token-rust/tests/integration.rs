@@ -32,7 +32,7 @@ fn es256_happy_path() {
 fn rs256_and_eddsa_happy() {
     let cx = Ctx::start("iss", "aud");
     cx.mock.set_jwks(jwks_body(&[
-        jwk_rsa(&keys().rsa, "r1"),
+        jwk_rsa(&keys().rsa_n, &keys().rsa_e, "r1"),
         jwk_ed(&keys().ed, "e1"),
     ]));
     cx.await_kid("r1");
@@ -435,7 +435,7 @@ fn unusable_keys_are_401() {
     assert_eq!(cx.check(&tok, "view", "cam1").0, 401);
     // RSA below 2048 bits
     cx.mock
-        .set_jwks(jwks_body(&[jwk_rsa(&keys().rsa1024, "k1")]));
+        .set_jwks(jwks_body(&[jwk_rsa(&keys().rsa1024_n, &keys().rsa1024_e, "k1")]));
     cx.refresh();
     assert_eq!(cx.check(&tok, "view", "cam1").0, 401);
     // two keys, one kid: unusable
@@ -508,7 +508,7 @@ fn es256_throughput_300_rps() {
             let stop = Instant::now() + std::time::Duration::from_secs(3);
             while Instant::now() < stop {
                 if let Ok(r) = agent.post(&url).send_string(&body) {
-                    if r.status().into() == 200u16 {
+                    if r.status() == 200 {
                         ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 }

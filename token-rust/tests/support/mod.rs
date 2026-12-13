@@ -11,8 +11,7 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ecdsa::signature::Signer as _;
-use ed25519_dalek::Signer as _;
+use rsa::traits::PublicKeyParts;
 use serde_json::{json, Value};
 
 pub fn b64(bytes: &[u8]) -> String {
@@ -23,8 +22,12 @@ pub struct TestKeys {
     pub ec: p256::ecdsa::SigningKey,
     pub ec2: p256::ecdsa::SigningKey,
     pub ed: ed25519_dalek::SigningKey,
-    pub rsa: rsa::SigningKey<rsa::sha2::Sha256>,
-    pub rsa1024: rsa::SigningKey<rsa::sha2::Sha256>,
+    pub rsa: rsa::pkcs1v15::SigningKey<sha2::Sha256>,
+    pub rsa_n: String,
+    pub rsa_e: String,
+    pub rsa1024: rsa::pkcs1v15::SigningKey<sha2::Sha256>,
+    pub rsa1024_n: String,
+    pub rsa1024_e: String,
 }
 
 static KEYS: OnceLock<TestKeys> = OnceLock::new();
@@ -36,29 +39,39 @@ pub fn keys() -> &'static TestKeys {
         let ed = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
         let mut rng = rand::rngs::OsRng;
         let rsa_priv = rsa::RsaPrivateKey::new(&mut rng, 2048).unwrap();
-        let rsa = rsa::SigningKey::new(rsa_priv);
+        let rsa_n = b64(&rsa_priv.n().to_bytes_be());
+        let rsa_e = b64(&rsa_priv.e().to_bytes_be());
+        let rsa = rsa::pkcs1v15::SigningKey::new(rsa_priv);
         let rsa1024_priv = rsa::RsaPrivateKey::new(&mut rng, 1024).unwrap();
-        let rsa1024 = rsa::SigningKey::new(rsa1024_priv);
+        let rsa1024_n = b64(&rsa1024_priv.n().to_bytes_be());
+        let rsa1024_e = b64(&rsa1024_priv.e().to_bytes_be());
+        let rsa1024 = rsa::pkcs1v15::SigningKey::new(rsa1024_priv);
         TestKeys {
             ec,
             ec2,
             ed,
             rsa,
+            rsa_n,
+            rsa_e,
             rsa1024,
+            rsa1024_n,
+            rsa1024_e,
         }
     })
 }
 
 pub fn sign_ec(sk: &p256::ecdsa::SigningKey, msg: &[u8]) -> Vec<u8> {
-    sk.sign(msg).to_bytes().to_vec()
+    use ecdsa::signature::Signer;
+    let sig: ecdsa::Signature<p256::NistP256> = sk.sign(msg);
+    sig.to_bytes().to_vec()
 }
 pub fn sign_ed(sk: &ed25519_dalek::SigningKey, msg: &[u8]) -> Vec<u8> {
-    sk.sign(msg).to_bytes().to_vec()
+    ed25519_dalek::Signer::sign(sk, msg).to_bytes().to_vec()
 }
-pub fn sign_rsa(sk: &rsa::SigningKey<rsa::sha2::Sha256>, msg: &[u8]) -> Vec<u8> {
+pub fn sign_rsa(sk: &rsa::pkcs1v15::SigningKey<sha2::Sha256>, msg: &[u8]) -> Vec<u8> {
     use rsa::signature::RandomizedSigner;
     let mut rng = rand::rngs::OsRng;
-    sk.sign_with_rng(&mut rng, msg).unwrap().as_ref().to_vec()
+    sk.sign_with_rng(&mut rng, msg).to_bytes().to_vec()
 }
 
 pub fn jwk_ec(sk: &p256::ecdsa::SigningKey, kid: &str) -> Value {
@@ -72,9 +85,8 @@ pub fn jwk_ed(sk: &ed25519_dalek::SigningKey, kid: &str) -> Value {
     json!({"kty":"OKP","kid":kid,"crv":"Ed25519","x":b64(&sk.verifying_key().to_bytes())})
 }
 
-pub fn jwk_rsa(sk: &rsa::SigningKey<rsa::sha2::Sha256>, kid: &str) -> Value {
-    json!({"kty":"RSA","kid":kid,"use":"sig",
-           "n":b64(&sk.n().to_bytes_be()),"e":b64(&sk.e().to_bytes_be())})
+pub fn jwk_rsa(n: &str, e: &str, kid: &str) -> Value {
+    json!({"kty":"RSA","kid":kid,"use":"sig","n":n,"e":e})
 }
 
 pub fn jwks_body(keys: &[Value]) -> String {
@@ -297,7 +309,7 @@ pub fn post(port: u16, body: &str) -> (u16, String) {
             let s = norm(r.status());
             (s, r.into_string().unwrap())
         }
-        Err(ureq::Error::StatusCode(s, _)) => (norm(s), String::new()),
+        Err(ureq::Error::Status(s, _)) => (norm(s), String::new()),
         Err(e) => panic!("request failed: {e}"),
     }
 }
@@ -306,7 +318,7 @@ pub fn post_path(port: u16, path: &str, body: &str) -> u16 {
     let url = format!("http://127.0.0.1:{port}{path}");
     match ureq::post(&url).send_string(body) {
         Ok(r) => norm(r.status()),
-        Err(ureq::Error::StatusCode(s, _)) => norm(s),
+        Err(ureq::Error::Status(s, _)) => norm(s),
         Err(e) => panic!("request failed: {e}"),
     }
 }
@@ -315,7 +327,7 @@ pub fn get(port: u16, path: &str) -> u16 {
     let url = format!("http://127.0.0.1:{port}{path}");
     match ureq::get(&url).call() {
         Ok(r) => norm(r.status()),
-        Err(ureq::Error::StatusCode(s, _)) => norm(s),
+        Err(ureq::Error::Status(s, _)) => norm(s),
         Err(e) => panic!("request failed: {e}"),
     }
 }
