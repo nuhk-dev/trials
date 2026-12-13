@@ -249,14 +249,14 @@ def test_body_over_64kib_is_413(server: Server) -> None:
             data += chunk
     assert data.split(b" ", 2)[1] == b"413"
 
-    # Exactly 64 KiB must not be 413: pad holder so the JSON is exactly 65536 bytes.
+    # Exactly 64 KiB must not be 413 (the padded holder is over 200 chars, so
+    # a 400 is fine; the point is that 64 KiB exactly is accepted, not 413).
     head = json.dumps({"camera": "cam", "holder": "", "ttl_ms": 60000}).encode()
     pad = 64 * 1024 - len(head)
     body = json.dumps({"camera": "cam", "holder": "a" * pad, "ttl_ms": 60000}).encode()
     assert len(body) == 64 * 1024
     with httpx.Client(base_url=server.base, timeout=10) as c:
         r = c.post("/acquire", content=body)
-    assert r.status_code in (200, 409)
     assert r.status_code != 413
 
 
@@ -366,15 +366,16 @@ def test_slow_clients_do_not_block_others(server: Server) -> None:
 
 
 def test_sustained_acquire_rate(server: Server) -> None:
-    """12 acquires/second for 2 seconds must all succeed (each fsynced)."""
+    """12 acquires/second for ~2 seconds must all succeed (each one fsynced)."""
     with httpx.Client(base_url=server.base, timeout=10) as c:
         start = time.time()
         for i in range(24):
-            deadline = start + i / 6.0
+            deadline = start + i / 12.0  # one acquire every ~83 ms => 12/s
             now = time.time()
             if now < deadline:
                 time.sleep(deadline - now)
             r = acquire(c, camera=f"cam{i}", ttl_ms=60000)
             assert r.status_code == 200
             assert r.json() == {"token": 1}
-        assert time.time() - start >= 3.9  # paced as required, all accepted
+        # The whole run is paced as required; nothing was dropped.
+        assert time.time() - start >= 23 / 12.0 - 0.1
