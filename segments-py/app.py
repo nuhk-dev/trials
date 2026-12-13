@@ -72,10 +72,12 @@ def build_avcc(sps: bytes, pps: bytes) -> bytes:
 
 
 def build_avc1(width: int, height: int, sps: bytes, pps: bytes) -> bytes:
+    # VisualSampleEntry fixed fields (70 B after the box header), then avcC.
     payload = (b"\x00" * 6 + struct.pack(">H", 1) + b"\x00" * 16
                + struct.pack(">HH", width, height)
                + struct.pack(">II", 0x00480000, 0x00480000)
-               + struct.pack(">I", 1) + b"segments\0".ljust(32, b"\x00")
+               + struct.pack(">I", 0) + struct.pack(">I", 1)
+               + b"segments\0".ljust(32, b"\x00")
                + struct.pack(">HH", 0x0018, 0xFFFF)
                + build_avcc(sps, pps))
     return _box(b"avc1", payload)
