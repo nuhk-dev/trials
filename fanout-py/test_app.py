@@ -355,7 +355,7 @@ def test_subscribe_mid_publish_no_gap(app: App) -> None:
             await ws.send(json.dumps({"sub": "t"}))
             ack = json.loads(await asyncio.wait_for(ws.recv(), 10))
             last = ack["last"]
-            ns = [last]
+            ns = []
             for _ in range(N - last):
                 ns.append(json.loads(await asyncio.wait_for(ws.recv(), 10))["n"])
             await pub
@@ -543,29 +543,52 @@ def test_idle_client_closed(app: App) -> None:
 # ------------------------------------------------------------------- rules
 
 
+def scan_close_code(buf: bytes) -> int | None:
+    """Parse server frames from buf; return first close code seen."""
+    i = 0
+    while i + 2 <= len(buf):
+        b0, b1 = buf[i], buf[i + 1]
+        assert not (b1 & 0x80)
+        ln = b1 & 0x7F
+        j = i + 2
+        if ln == 126:
+            ln = struct.unpack(">H", buf[j:j + 2])[0]
+            j += 2
+        elif ln == 127:
+            ln = struct.unpack(">Q", buf[j:j + 8])[0]
+            j += 8
+        if i + 2 + ln > len(buf):
+            break
+        if (b0 & 0x0F) == 0x8:
+            return struct.unpack(">H", buf[j:j + 2])[0]
+        i = j + ln
+    return None
+
+
 def test_slow_client_shed_1013(app: App) -> None:
-    async def go() -> None:
-        ws = await ws_connect(app)
-        async with ws:
-            await ws.send(json.dumps({"sub": "t"}))
-            await asyncio.wait_for(ws.recv(), 5)
-            N = 1100
-            pubs = asyncio.gather(
-                *[asyncio.to_thread(publish, app, "t", "x" * 100)
-                  for _ in range(N)]
-            )
-            codes = []
-            try:
-                while True:
-                    await asyncio.wait_for(ws.recv(), 15)
-            except websockets.ConnectionClosed as e:
-                assert e.rcvd is not None
-                codes.append(e.rcvd.code)
-            await pubs
-            assert codes == [1013]
-            _status, obj = http(app, "GET", "/stats")
-            assert obj["dropped"] >= 1
-    asyncio.run(go())
+    """A client that stops reading is closed with 1013 (or the connection
+    is broken) once > 1000 msgs / 1 MiB pile up."""
+    s = raw_handshake(app)
+    send_json(s, {"sub": "t"})
+    N = 1100
+    for _ in range(N):
+        publish(app, "t", "x" * 1024)
+    s.settimeout(6)
+    buf = b""
+    code = None
+    while code is None:
+        try:
+            chunk = s.recv(65536)
+        except (ConnectionResetError, TimeoutError, socket.timeout, OSError):
+            break
+        if not chunk:
+            break
+        buf += chunk
+        code = scan_close_code(buf)
+    assert code == 1013
+    status, obj = http(app, "GET", "/stats")
+    assert obj["dropped"] >= 1
+    s.close()
 
 
 def test_burst_500x1k_survives(app: App) -> None:
