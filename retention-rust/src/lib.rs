@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -559,7 +559,7 @@ fn json_body(body: &str) -> Option<Value> {
     serde_json::from_str(body).ok()
 }
 
-fn handle(rq: tiny_http::Request, app: &Arc<App>, state_dir: &Path) {
+fn handle(mut rq: tiny_http::Request, app: &Arc<App>, state_dir: &Path) {
     use tiny_http::Method;
     let method = rq.method();
     let path = rq.url().split('?').next().unwrap_or("/").to_string();
@@ -812,9 +812,10 @@ mod tests {
 
     #[test]
     fn eff_now_capped() {
-        let segs = vec![seg("c", 999_000_000_000, 1000, 1)]; // end 1e12
-        assert_eq!(eff_now(Some(1_000_000_000_000), &segs), Some(1_000_000_000_000));
-        assert_eq!(eff_now(Some(1e15 as i64), &segs), Some(1_000_000_001_000));
+        let segs = vec![seg("c", 999_000_000_000, 1000, 1)]; // end 999_000_001_000
+        assert_eq!(eff_now(Some(999_000_000_500), &segs), Some(999_000_000_500)); // under the cap
+        assert_eq!(eff_now(Some(1_000_000_000_000), &segs), Some(999_000_601_000)); // capped
+        assert_eq!(eff_now(Some(1e15 as i64), &segs), Some(999_000_601_000));
         assert_eq!(eff_now(None, &segs), None);
     }
 
@@ -934,9 +935,11 @@ pub fn start() -> std::io::Result<()> {
     });
 
     let engine_state_dir = state_dir.clone();
-    thread::spawn(move || engine(video_dir, engine_state_dir, clock_file, app.clone()));
+    let engine_app = app.clone();
+    thread::spawn(move || engine(video_dir, engine_state_dir, clock_file, engine_app));
 
-    let server = tiny_http::Server::http(("127.0.0.1", port))?;
+    let server = tiny_http::Server::http(("127.0.0.1", port))
+        .map_err(|e| std::io::Error::other(format!("bind: {e}")))?;
     for rq in server.incoming_requests() {
         let a = app.clone();
         let sd = state_dir.clone();
