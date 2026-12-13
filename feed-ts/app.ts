@@ -75,6 +75,7 @@ class KeyTable {
     this.mask = cap - 1;
   }
 
+  // returns the keys.bin offset of the record, or -1 when absent (0 is a real offset)
   find(keyHash: bigint): number {
     const dv = this.dv;
     const m = this.mask;
@@ -82,11 +83,11 @@ class KeyTable {
     for (let p = 0; p <= m; p++) {
       const o = i * 12;
       const kh = dv.getBigUint64(o);
-      if (kh === 0n) return 0;
-      if (kh === keyHash) return dv.getUint32(o + 8);
+      if (kh === 0n) return -1;
+      if (kh === keyHash) return dv.getUint32(o + 8) - 1;
       i = (i + 1) & m;
     }
-    return 0;
+    return -1;
   }
 
   insert(keyHash: bigint, off: number): void {
@@ -99,7 +100,7 @@ class KeyTable {
       const kh = dv.getBigUint64(o);
       if (kh === 0n || kh === keyHash) {
         dv.setBigUint64(o, keyHash);
-        dv.setUint32(o + 8, off);
+        dv.setUint32(o + 8, off + 1); // 0 means "empty"
         this.size++;
         return;
       }
@@ -113,7 +114,7 @@ class KeyTable {
     const entries: [bigint, number][] = [];
     for (let i = 0; i < slots; i++) {
       const kh = old.getBigUint64(i * 12);
-      if (kh !== 0n) entries.push([kh, old.getUint32(i * 12 + 8)]);
+      if (kh !== 0n) entries.push([kh, old.getUint32(i * 12 + 8) - 1]);
     }
     this.dv = new DataView(new ArrayBuffer(slots * 2 * 12));
     this.mask = slots * 2 - 1;
@@ -221,6 +222,11 @@ interface KeyRecord {
   key: string;
 }
 
+interface Plan {
+  appended: boolean; // did bytes go into the files (needs the fsync round)?
+  reply: Reply;
+}
+
 class Feed {
   readonly dataDir: string;
   readonly feedPath: string;
@@ -237,6 +243,14 @@ class Feed {
   private queue: Promise<unknown> = Promise.resolve();
   private waiters: { from: number; done: (v: boolean) => void }[] = [];
   readFh: FileHandle | null = null;
+  // group commit: many appends share one fsync round; a 200 is answered only after
+  // the round completed, so the change is durable.
+  private goodFeed = 0; // last fsync'd sizes (the durable boundary)
+  private goodLive = 0;
+  private goodKeys = 0;
+  private pendingLastN = 0; // n after the appended-but-not-yet-fsynced tail
+  private gate: Promise<boolean> = Promise.resolve(true);
+  private flushQueued = false;
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
@@ -278,7 +292,29 @@ class Feed {
 
   // ---------- recovery ----------
 
+  // Rebuild all in-memory state from the three files: scan feed.log, scan keys.bin,
+  // truncate every file back to the last committed record, replay the live journal.
+  // Called at startup and after a failed group fsync (roll the files back to the last
+  // fsync'd sizes first, then rebuild).
+  private rebuildMemory(): void {
+    this.feedSize = fstatSync(this.feedFd).size;
+    this.liveSize = fstatSync(this.liveFd).size;
+    this.keysSize = fstatSync(this.keysFd).size;
+    this.keys = new KeyTable(0);
+    this.recoverFromFiles();
+    this.goodFeed = this.feedSize;
+    this.goodLive = this.liveSize;
+    this.goodKeys = this.keysSize;
+  }
+
   private recover(): void {
+    this.recoverFromFiles();
+    this.goodFeed = this.feedSize;
+    this.goodLive = this.liveSize;
+    this.goodKeys = this.keysSize;
+  }
+
+  private recoverFromFiles(): void {
     // 1. count complete lines in feed.log
     const feedLines = this.scanFeed(0).lines;
     // 2. scan keys.bin; records past feedLines are uncommitted (impossible given the
@@ -305,6 +341,7 @@ class Feed {
     }
     // scanKeys() already truncated a torn record at the tail of keys.bin.
     this.lastN = lastN;
+    this.pendingLastN = lastN;
     // 3. feed.log: keep exactly lastN complete lines
     const keep = lastN === 0 ? 0 : this.scanFeed(lastN).bytes;
     if (keep < this.feedSize) {
@@ -425,10 +462,12 @@ class Feed {
     }
   }
 
-  // Appends one change durably; returns its n. On any write failure every file is
-  // truncated back to its pre-commit size, so nothing partial survives.
+  // Appends one change to all three files; returns its n. No fsync here: the group
+  // fsync round (ensureFlush) makes a batch durable, and a 200 is only answered after
+  // that round. On any write failure every file is truncated back to its pre-append
+  // size, so nothing partial survives.
   private commit(op: "put" | "remove", id: string, data: string | undefined, key: string, keyHash: bigint, fp: bigint): number {
-    const n = this.lastN + 1;
+    const n = this.pendingLastN + 1;
     const rec: Record<string, string | number> = { n, id, op };
     if (op === "put") rec.data = data ?? "";
     const line = Buffer.from(JSON.stringify(rec) + "\n", "utf8");
@@ -448,16 +487,13 @@ class Feed {
     const keyOff = this.keysSize;
     try {
       this.append(this.feedFd, line, feedOff);
-      fsyncSync(this.feedFd);
       this.feedSize += line.length;
       this.append(this.liveFd, lrec, liveOff);
-      fsyncSync(this.liveFd);
       this.liveSize += LIVE_REC;
       this.append(this.keysFd, krec, keyOff);
-      fsyncSync(this.keysFd);
       this.keysSize += krec.length;
     } catch (e) {
-      // roll back the partially written change on every file
+      // roll back the partially appended change on every file
       try {
         if (this.feedSize > feedOff) {
           ftruncateSync(this.feedFd, feedOff);
@@ -481,9 +517,50 @@ class Feed {
     this.keys.insert(keyHash, keyOff);
     if (op === "put") this.live.add(hash64id(id));
     else this.live.remove(hash64id(id));
-    this.lastN = n;
-    this.notify();
+    this.pendingLastN = n;
     return n;
+  }
+
+  // ---------- group fsync ----------
+  // One fsync round covers every append queued on the current event loop turn.
+  // Resolves true once the appended bytes are durable; on fsync failure the files are
+  // rolled back to the last durable sizes, memory is rebuilt from disk, and this
+  // resolves false (those callers answer 507; the records leave no trace).
+  private ensureFlush(): Promise<boolean> {
+    if (!this.flushQueued) {
+      this.flushQueued = true;
+      this.gate = new Promise<boolean>((resolve) => {
+        setImmediate(() => {
+          this.flushQueued = false;
+          let ok = true;
+          try {
+            fsyncSync(this.feedFd);
+            fsyncSync(this.liveFd);
+            fsyncSync(this.keysFd); // keys.bin last: it is the commit point
+          } catch {
+            ok = false;
+          }
+          if (ok) {
+            this.goodFeed = this.feedSize;
+            this.goodLive = this.liveSize;
+            this.goodKeys = this.keysSize;
+            this.lastN = this.pendingLastN;
+            this.notify();
+          } else {
+            try {
+              ftruncateSync(this.feedFd, this.goodFeed);
+              ftruncateSync(this.liveFd, this.goodLive);
+              ftruncateSync(this.keysFd, this.goodKeys);
+            } catch {
+              /* startup recovery drops the tail */
+            }
+            this.rebuildMemory();
+          }
+          resolve(ok);
+        });
+      });
+    }
+    return this.gate;
   }
 
   private notify(): void {
@@ -516,19 +593,30 @@ class Feed {
     });
   }
 
-  // Serialize every mutation so same-key retries cannot race.
-  private enqueue<T>(fn: () => T): Promise<T> {
-    const p = this.queue.then(fn, fn);
-    this.queue = p.then(
+  // Serialize every mutation so same-key retries cannot race: every job appends
+  // synchronously on the queue; answers for appended jobs are held until the group
+  // fsync round that made them durable completes.
+  private runWrite(fn: () => Plan): Promise<Reply> {
+    let plan: Plan = { appended: false, reply: { status: 500, body: {} } };
+    let gate: Promise<boolean> | null = null;
+    const step = this.queue.then(() => {
+      plan = fn();
+      if (plan.appended) gate = this.ensureFlush();
+    });
+    this.queue = step.then(
       () => undefined,
       () => undefined,
     );
-    return p;
+    return step.then(() => {
+      const g = gate;
+      if (g === null) return plan.reply;
+      return g.then((ok) => (ok ? plan.reply : { status: 507, body: {} }));
+    });
   }
 
   private lookupKey(keyHash: bigint, key: string): KeyRecord | null {
     const off = this.keys.find(keyHash);
-    if (off === 0) return null;
+    if (off < 0) return null;
     const hdr = Buffer.allocUnsafe(KEY_HDR);
     let pos = 0;
     while (pos < KEY_HDR) {
@@ -555,13 +643,13 @@ class Feed {
       const fp = fingerprint("put", id, data);
       const found = this.lookupKey(kh, key);
       if (found) {
-        return found.fp === fp ? { status: 200, body: { n: found.n } } : { status: 409, body: {} };
+        return { appended: false, reply: found.fp === fp ? { status: 200, body: { n: found.n } } : { status: 409, body: {} } };
       }
       try {
         const n = this.commit("put", id, data, key, kh, fp);
-        return { status: 200, body: { n } };
+        return { appended: true, reply: { status: 200, body: { n } } };
       } catch {
-        return { status: 507, body: {} };
+        return { appended: false, reply: { status: 507, body: {} } };
       }
     });
   }
@@ -572,21 +660,16 @@ class Feed {
       const fp = fingerprint("remove", id, undefined);
       const found = this.lookupKey(kh, key);
       if (found) {
-        return found.fp === fp ? { status: 200, body: { n: found.n } } : { status: 409, body: {} };
+        return { appended: false, reply: found.fp === fp ? { status: 200, body: { n: found.n } } : { status: 409, body: {} } };
       }
-      if (!this.live.has(hash64id(id))) return { status: 404, body: {} };
+      if (!this.live.has(hash64id(id))) return { appended: false, reply: { status: 404, body: {} } };
       try {
         const n = this.commit("remove", id, undefined, key, kh, fp);
-        return { status: 200, body: { n } };
+        return { appended: true, reply: { status: 200, body: { n } } };
       } catch {
-        return { status: 507, body: {} };
+        return { appended: false, reply: { status: 507, body: {} } };
       }
     });
-  }
-
-  // Synchronous write executed on the serialized queue.
-  private runWrite(fn: () => Reply): Promise<Reply> {
-    return this.enqueue(fn);
   }
 
   // ---------- reads ----------
