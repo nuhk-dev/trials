@@ -1,0 +1,9 @@
+# How it stays correct
+- Answers no (401) on anything broken: non-canonical base64url (decoded segments are re-encoded and compared), non-object header/payload, repeated JSON names at any depth (token-stream parser), bad header alg/typ/kid, present crit, any claim, time, grant-shape or signature failure.
+- jku/jwk/x5u/x5c in a header are never read; keys come only from the JWKS at $JWKS_URL (parsed with lestrrat-go/jwx; signature checks use Go's crypto).
+- A key is usable only if its kind matches alg (RSA>=2048 / P-256 EC / Ed25519), its use is sig, its stated alg equals the token's; two keys with one kid make that kid unusable; unparsable keys are skipped.
+- The clock file is read as one integer for every check; exp gets 30 s of leeway, nbf 30 s, iat 30 s of future, and exp-iat is capped at 3600 s.
+- Key set: fetched at start, then every 5 s; failures keep the last good set and retry every 1 s; bodies over 256 KB, non-200s, redirects and >2 s responses are failures.
+- An unknown kid triggers one fetch (rate-limited to 1/s overall) that the check waits for; a kid known not to work needs no fetch.
+- With no good fetch for 20 s (or ever), every check is 503; a slow key server only ever delays checks for unknown kids, never known ones.
+- Routing: POST /check only; 400 for any other body, 404 for other paths, 405 for other methods. Nothing is written to disk.
