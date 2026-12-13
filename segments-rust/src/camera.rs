@@ -151,6 +151,10 @@ impl Live {
         Ok(())
     }
 
+    pub fn has_cfg(&self) -> bool {
+        self.core.cfg.is_some()
+    }
+
     pub fn on_config(&mut self, cfg: Config) -> std::io::Result<()> {
         if let Some(cur) = &self.core.cfg {
             if cur.sps == cfg.sps && cur.pps == cfg.pps {
@@ -232,6 +236,7 @@ pub fn recover_camera(dir: &Path) -> std::io::Result<()> {
         Err(_) => return Ok(()),
     };
     let recs = journal::parse(&data);
+    eprintln!("recover {}: {} journal records", dir.display(), recs.len());
     let mut core: Option<Core> = None;
     let mut jfile = File::open(&jpath)?;
     let mut seq = 0u32;

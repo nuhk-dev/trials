@@ -49,8 +49,11 @@ fn main() {
         for e in rd.flatten() {
             let p = e.path();
             if p.is_dir() {
-                if let Err(err) = camera::recover_camera(&p) {
-                    eprintln!("recover {:?}: {err}", p);
+                let r = std::panic::catch_unwind(|| camera::recover_camera(&p));
+                match r {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => eprintln!("recover {:?}: {err}", p),
+                    Err(_) => eprintln!("recover {:?}: panic", p),
                 }
             }
         }
@@ -121,7 +124,10 @@ fn handle(stream: std::net::TcpStream, vdir: PathBuf, reg: Reg) {
         }
         let c = conn.clone().unwrap();
         let mut lg = c.live.lock().unwrap();
-        let l = lg.as_mut().unwrap();
+        let l = match lg.as_mut() {
+            Some(l) => l,
+            None => break, // taken over by a new connection for this camera
+        };
         match msg.typ {
             b'H' => break, // second hello
             b'C' => match protocol::parse_cfg(&msg.body) {
@@ -132,6 +138,9 @@ fn handle(stream: std::net::TcpStream, vdir: PathBuf, reg: Reg) {
             },
             b'F' => match protocol::parse_frame(&msg.body) {
                 Some(f) => {
+                    if !l.has_cfg() {
+                        break; // frame before a configuration ends the connection
+                    }
                     let _ = l.on_frame(f.key, f.pts, f.au);
                 }
                 None => break,

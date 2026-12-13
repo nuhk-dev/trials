@@ -296,6 +296,7 @@ pub fn write_segment(
     }
     fs::rename(&tmp, dir.join(&name))?;
     fsync_dir(dir)?;
+    eprintln!("segment written: {name} (n={n})");
     Ok(())
 }
 

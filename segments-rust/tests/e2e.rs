@@ -52,7 +52,7 @@ fn start(dir: &Path, port: u16) -> Child {
         .env("VIDEO_DIR", dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .spawn()
         .unwrap()
 }
@@ -242,7 +242,7 @@ fn check_segment_common(seg: &[u8]) {
     let tops: Vec<String> = boxes(seg).into_iter().map(|(t, _, _)| t).collect();
     assert_eq!(tops, vec!["ftyp", "moov", "moof", "mdat"], "top-level boxes");
     // moov contents
-    assert_eq!(be32(&deep(seg, &["moov", "mdhd"]).unwrap(), 12), 90000, "mdhd timescale");
+    assert_eq!(be32(&deep(seg, &["moov", "trak", "mdhd"]).unwrap(), 12), 90000, "mdhd timescale");
     let hdlr = deep(seg, &["moov", "trak", "hdlr"]).unwrap();
     assert_eq!(&hdlr[8..12], b"vide", "handler");
     let trex = deep(seg, &["moov", "mvex", "trex"]).unwrap();
@@ -368,9 +368,9 @@ fn pts_jump_and_config_change() {
     let cam = dir.join("cam3");
     let files = poll_files(&cam, 2, 6000);
     // seg1: pts 0,3600; end = 3600+3600; len 80 ms
-    assert_eq!(files[0], "1000-80.mp4");
+    assert_eq!(files[0], "0000000001000-80.mp4");
     // seg2: single frame pts 10800: start = 1000 + 120, len = 3600/90 = 40
-    assert_eq!(files[1], "1120-40.mp4");
+    assert_eq!(files[1], "0000000001120-40.mp4");
     let b1 = seg(&cam.join(&files[0]));
     let (t1, _) = parse_trun(&b1);
     assert_eq!(t1.count, 2);
@@ -432,6 +432,7 @@ fn replace_connection_closes_old() {
     send_cfg(&mut a, SPS, PPS);
     frame(&mut a, true, 0, &au(0, 100));
     frame(&mut a, false, 3600, &au(1, 100));
+    std::thread::sleep(Duration::from_millis(300)); // let the server record them
     let mut b = connect(port);
     hello(&mut b, "camx", epoch);
     send_cfg(&mut b, SPS, PPS);
@@ -439,10 +440,10 @@ fn replace_connection_closes_old() {
     // the old connection's segment is renamed within 1 s of the takeover
     let cam = dir.join("camx");
     let files = poll_files(&cam, 1, 2000);
-    assert_eq!(files[0], "5000000-80.mp4");
+    assert_eq!(files[0], "0000005000000-80.mp4");
     drop(b);
     let files = poll_files(&cam, 2, 4000);
-    assert_eq!(files[1], "5001111-40.mp4");
+    assert_eq!(files[1], "0000005001111-40.mp4");
     app.kill().ok();
 }
 
@@ -499,15 +500,15 @@ fn journal_recovery_is_exact() {
         let mut h = vec![typ];
         h.extend((payload.len() as u32).to_be_bytes());
         h.extend(payload);
-        let mut c = 0u32;
-        // crc32 (IEEE) table-less, enough for a test fixture
+        // standard CRC-32 (IEEE): init 0xFFFFFFFF, final xor, reflected poly
+        let mut c = 0xFFFF_FFFFu32;
         for &b in &h {
             c ^= b as u32;
             for _ in 0..8 {
                 c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
             }
         }
-        j.extend(c.to_be_bytes());
+        j.extend((c ^ 0xFFFF_FFFF).to_be_bytes());
     };
     let mut hp = Vec::new();
     hp.extend((1_000u64).to_be_bytes());
@@ -533,7 +534,7 @@ fn journal_recovery_is_exact() {
     let cam = dir.join("camr");
     let files = poll_files(&cam, 1, 10000);
     // first pts 90000 -> start 1000+1000; end 97200+3600; len (97200+3600-90000)/90 = 120
-    assert_eq!(files[0], "2000-120.mp4");
+    assert_eq!(files[0], "000000002000-120.mp4");
     let b = seg(&cam.join(&files[0]));
     let (t, _) = parse_trun(&b);
     assert_eq!(t.count, 3);

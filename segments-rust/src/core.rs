@@ -61,30 +61,23 @@ impl Core {
         }
         self.last_pts = Some(pts);
         if self.seg.is_none() && key {
-            self.seg = Some(Seg {
-                first: pts,
-                cfg: self.cfg.clone().unwrap(),
-                metas: Vec::new(),
-            });
+            let Some(cfg) = self.cfg.clone() else {
+                return closed;
+            };
+            self.seg = Some(Seg { first: pts, cfg, metas: Vec::new() });
         }
         if let Some(s) = self.seg.as_mut() {
             if key && pts - s.first >= SEG_MIN_TICKS {
                 let old = self.seg.take().unwrap();
                 closed = Some(old);
-                self.seg = Some(Seg {
-                    first: pts,
-                    cfg: self.cfg.clone().unwrap(),
-                    metas: Vec::new(),
-                });
+                let cfg = self.cfg.clone().unwrap();
+                self.seg = Some(Seg { first: pts, cfg, metas: Vec::new() });
             } else if pts - s.first >= SEG_MAX_TICKS {
                 let old = self.seg.take().unwrap();
                 closed = Some(old);
                 if key {
-                    self.seg = Some(Seg {
-                        first: pts,
-                        cfg: self.cfg.clone().unwrap(),
-                        metas: Vec::new(),
-                    });
+                    let cfg = self.cfg.clone().unwrap();
+                    self.seg = Some(Seg { first: pts, cfg, metas: Vec::new() });
                 }
             }
         }
