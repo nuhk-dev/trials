@@ -207,32 +207,32 @@ func usableKeyFor(k jwk.Key, alg string) (any, bool) {
 		if kt != "RSA" {
 			return nil, false
 		}
-		var pk *rsa.PublicKey
-		if err := k.Raw(&pk); err != nil || pk == nil {
+		var pk rsa.PublicKey
+		if err := k.Raw(&pk); err != nil {
 			return nil, false
 		}
 		if pk.Size()*8 < 2048 {
 			return nil, false
 		}
-		return pk, true
+		return &pk, true
 	case "ES256":
 		if kt != "EC" {
 			return nil, false
 		}
-		var pk *ecdsa.PublicKey
-		if err := k.Raw(&pk); err != nil || pk == nil {
+		var pk ecdsa.PublicKey
+		if err := k.Raw(&pk); err != nil {
 			return nil, false
 		}
 		if pk.Curve != elliptic.P256() {
 			return nil, false
 		}
-		return pk, true
+		return &pk, true
 	case "EdDSA":
 		if kt != "OKP" {
 			return nil, false
 		}
 		var pk ed25519.PublicKey
-		if err := k.Raw(&pk); err != nil || pk == nil {
+		if err := k.Raw(&pk); err != nil || len(pk) != ed25519.PublicKeySize {
 			return nil, false
 		}
 		return pk, true

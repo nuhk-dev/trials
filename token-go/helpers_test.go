@@ -9,6 +9,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -67,7 +68,7 @@ func newKeyFixture(t *testing.T, alg, kid string, bits ...int) *keyFixture {
 	default:
 		t.Fatalf("unknown alg %q", alg)
 	}
-	jk, err := jwk.New(pub)
+	jk, err := jwk.FromRaw(pub)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +144,7 @@ func serializeKeys(keys ...*keyFixture) []byte {
 			panic(err)
 		}
 	}
-	data, err := jwk.Serialize(set)
+	data, err := json.Marshal(set)
 	if err != nil {
 		panic(err)
 	}

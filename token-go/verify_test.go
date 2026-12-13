@@ -68,7 +68,11 @@ func TestGrantMatching(t *testing.T) {
 	if got := f.checkToken(f.ecKey, p, "other", "cam2"); got != http.StatusOK {
 		t.Fatalf("second grant: got %d, want 200", got)
 	}
-	if got := f.checkToken(f.ecKey, p, "view", "cam2"); got != http.StatusForbidden {
+	// The view/"*" grant matches any camera, including cam2.
+	if got := f.checkToken(f.ecKey, p, "view", "cam2"); got != http.StatusOK {
+		t.Fatalf("star camera covers cam2: got %d, want 200", got)
+	}
+	if got := f.checkToken(f.ecKey, p, "other", "cam3"); got != http.StatusForbidden {
 		t.Fatalf("no matching camera: got %d, want 403", got)
 	}
 	if got := f.checkToken(f.ecKey, p, "edit", "cam2"); got != http.StatusForbidden {
@@ -278,9 +282,9 @@ func TestTimeBoundaries(t *testing.T) {
 		over   map[string]string
 		want   int
 	}{
-		{"exp = now+29", map[string]string{"exp": n(f.now + 29)}, http.StatusOK},
-		{"exp = now+30 (leeway over)", map[string]string{"exp": n(f.now + 30)}, http.StatusUnauthorized},
-		{"exp = now+29.9", map[string]string{"exp": n(f.now+29) + ".9"}, http.StatusOK},
+		{"exp = now-29 (inside leeway)", map[string]string{"exp": n(f.now - 29)}, http.StatusOK},
+		{"exp = now-30 (leeway over)", map[string]string{"exp": n(f.now - 30)}, http.StatusUnauthorized},
+		{"exp = now-30.1 (leeway over)", map[string]string{"exp": n(f.now-31) + ".9"}, http.StatusUnauthorized},
 		{"iat = now+30", map[string]string{"iat": n(f.now + 30), "exp": n(f.now + 3600)}, http.StatusOK},
 		{"iat = now+31", map[string]string{"iat": n(f.now + 31), "exp": n(f.now + 3600)}, http.StatusUnauthorized},
 		{"nbf = now+29", map[string]string{"nbf": n(f.now + 29)}, http.StatusOK},
@@ -336,13 +340,28 @@ func TestTokenShape(t *testing.T) {
 func TestTokenLengthBoundary(t *testing.T) {
 	f := newFixture(t)
 	h := fmt.Sprintf(`{"alg":"ES256","typ":"at+jwt","kid":%q}`, f.ecKey.kid)
-	p := f.basePayload()
-	target := 8192
-	pad := target - (len(b64s(h)) + 1 + len(b64s(p)) + 1 + 43)
-	p += strings.Repeat(" ", pad)
+	hLen := len(b64s(h))
+	// ES256 signature is 64 bytes -> 86 base64url characters.
+	wantSeg := 8192 - hLen - 1 - 1 - 86
+	pBase := f.basePayload()
+	if len(b64s(pBase)) >= wantSeg {
+		t.Fatal("base payload too long")
+	}
+	// Pick the padded payload byte length whose base64 is exactly wantSeg.
+	pLen := 0
+	for n := wantSeg * 3 / 4; n <= wantSeg*3/4+4; n++ {
+		if (n+2)/3*4 == wantSeg {
+			pLen = n
+			break
+		}
+	}
+	if pLen < len(pBase) {
+		t.Fatalf("cannot pad payload to %d base64 chars", wantSeg)
+	}
+	p := pBase + strings.Repeat(" ", pLen-len(pBase))
 	tok := f.tokenHeader(f.ecKey, h, p)
-	if len(tok) != target {
-		t.Fatalf("token length %d, want %d", len(tok), target)
+	if len(tok) != 8192 {
+		t.Fatalf("token length %d, want 8192", len(tok))
 	}
 	if got := f.checkResult(tok); got != http.StatusOK {
 		t.Fatalf("8192-char valid token: got %d, want 200", got)
@@ -439,10 +458,13 @@ func TestDuplicateKidUnusable(t *testing.T) {
 func TestUnparsableKeySkipped(t *testing.T) {
 	f := newFixture(t)
 	// A broken key must not stop the good key from being used.
-	setData := serializeKeys(f.rsaKey)
+	setData := string(serializeKeys(f.rsaKey))
 	bad := `{"kty":"RSA","kid":"kid-bad","n":"!!!notbase64!!!","e":"AQAB"}`
-	raw := setData[:len(setData)-1] + "," + bad + "]}"
-	f.ks.publishRaw(http.StatusOK, raw)
+	if !strings.HasSuffix(setData, "]}" ) {
+		t.Fatalf("unexpected key set shape: %s", setData)
+	}
+	raw := setData[:len(setData)-2] + "," + bad + "]}"
+	f.ks.publishRaw(http.StatusOK, []byte(raw))
 	if !f.store.fetch() {
 		t.Fatal("fetch failed")
 	}
