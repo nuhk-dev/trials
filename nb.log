@@ -1,0 +1,15 @@
+== dependencies: npm install --ignore-scripts --no-audit --no-fund
+
+added 5 packages in 4s
+== your tests: npm run build && npm test
+
+> fanout-ts@1.0.0 build
+> tsc -p tsconfig.json
+
+test/lifecycle.test.ts(101,5): error TS1005: ',' expected.
+test/lifecycle.test.ts(106,1): error TS1128: Declaration or statement expected.
+test/lifecycle.test.ts(106,2): error TS1128: Declaration or statement expected.
+== the build the scorer uses: true
+== start check: run it as the scorer does, with PORT and DATA_DIR set; it must listen within 10 s
+starts: listening on 127.0.0.1:20947
+== exit 1

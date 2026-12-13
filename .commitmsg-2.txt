@@ -1,0 +1,8 @@
+fanout-ts: import ws by name, drop unsupported closeTimeout
+
+The ESM entry point of ws default-exports the WebSocket class, so the
+namespace destructuring gave undefined at runtime; named imports are what
+the wrapper exposes. closeTimeout is not in the ws server option types, so
+the 900 ms force terminate alone tears down a peer that never reads.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
