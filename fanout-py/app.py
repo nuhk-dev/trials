@@ -17,6 +17,7 @@ import re
 import signal
 import sys
 import time
+import traceback
 import uuid
 from collections import deque
 from typing import Any
@@ -323,7 +324,7 @@ class Client:
                 self.pending_n -= 1
                 self.pending_b -= dlen
                 if self.proto.state is State.OPEN:
-                    self.proto.send_text(s)
+                    self.proto.send_text(s.encode("utf-8"))
                     self._write(self._drain_proto())
                 try:
                     await self.writer.drain()
@@ -379,7 +380,7 @@ class Client:
                 self._frag = [ev.data]
         elif op is Opcode.BINARY:
             self.send_close(1003, "binary messages not supported")
-        elif op is Opcode.CONTINUATION:
+        elif op is Opcode.CONT:
             frag = getattr(self, "_frag", None)
             if frag is None:
                 return  # protocol error already handled by websockets
@@ -478,6 +479,18 @@ async def _run_ws(
         )
     client.sender = asyncio.create_task(client.sender_loop())
     client.keeper = asyncio.create_task(client.keeper_loop())
+
+    def _log_task(task: "asyncio.Task[None]") -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            traceback.print_exception(type(exc), exc, exc.__traceback__,
+                                      file=sys.stderr)
+            sys.stderr.flush()
+
+    client.sender.add_done_callback(_log_task)
+    client.keeper.add_done_callback(_log_task)
     try:
         await client.reader_loop()
     finally:

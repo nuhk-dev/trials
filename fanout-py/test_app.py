@@ -34,11 +34,13 @@ def _free_port() -> int:
 class App:
     def __init__(self, port: int) -> None:
         self.port = port
+        self.log_path = os.path.join("/tmp", f"fanout-{port}.log")
+        self.log = open(self.log_path, "wb")
         self.proc = subprocess.Popen(
             [sys.executable, os.path.join(HERE, "app.py")],
             env={**os.environ, "PORT": str(port)},
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=self.log,
+            stderr=self.log,
         )
         deadline = time.time() + 10
         while True:
@@ -67,6 +69,12 @@ def app() -> App:
     a = App(_free_port())
     yield a
     rc = a.stop()
+    a.log.close()
+    data = open(a.log_path, "rb").read()
+    if data:
+        print("---- app stderr ----")
+        print(data.decode("utf-8", "replace")[-4000:])
+        print("--------------------")
     assert rc == 0, "app did not exit 0 on SIGTERM"
 
 
