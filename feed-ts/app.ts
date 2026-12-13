@@ -1,15 +1,17 @@
 // Change feed service. See NOTES.md for the correctness argument.
 //
-// Storage in $DATA_DIR (all append-only, positional writes, fsync before answering):
-//   feed.log  - JSON lines {n, id, op, data?}; the feed itself.
-//   keys.bin  - commit log: [u32 n][u16 keyLen][u64 keyHash][u64 fp][key...].
-//               The last complete record's n is the highest committed number.
+// Storage in $DATA_DIR (all append-only, positional writes):
+//   feed.log  - JSON lines {n, id, op, data?}; the feed, served from disk.
+//   keys.bin  - the commit log and commit point. Each record carries the WHOLE change
+//               plus its idempotency key and request fingerprint:
+//               [u32 n][u8 op][u16 idLen][u16 keyLen][u32 dataLen][u64 keyHash][u64 fp]
+//               [id][key][data]. The last complete record's n is the committed number.
 //   live.bin  - [u8 op(1=put,0=remove)][u64 idHash] per committed change; rebuilds the
 //               set of ids that exist "now" (for /remove's 404).
-// Commit order: feed.log fsync -> live.bin fsync -> keys.bin fsync -> answer 200.
-// keys.bin is the commit point: anything not in keys.bin is treated as never having
-// happened (truncated at startup), so a 200 is only ever answered for a fully durable
-// change and ids never have gaps.
+// A 200 is answered only after the change's keys.bin record is fsync'd (batched: one
+// async fsync covers many appends). feed.log and live.bin are caches: if a power cut
+// lost their tail, startup rebuilds them from keys.bin; records not in keys.bin are
+// truncated everywhere. Numbers therefore start at 1 and rise by exactly 1 with no gaps.
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -20,6 +22,7 @@ type FileHandle = Awaited<ReturnType<typeof fsp.open>>;
 import {
   closeSync,
   constants as fsconst,
+  fsync as fsyncAsync,
   fsyncSync,
   fstatSync,
   ftruncateSync,
@@ -31,10 +34,20 @@ import {
 import { join } from "node:path";
 
 const U64MAX = 0xffffffffffffffffn;
-const KEY_HDR = 22; // u32 n | u16 keyLen | u64 keyHash | u64 fp
+const KEY_HDR = 29; // u32 n | u8 op | u16 idLen | u16 keyLen | u32 dataLen | u64 keyHash | u64 fp
 const LIVE_REC = 9; // u8 op | u64 idHash
 const CHUNK = 1 << 22;
 const BODY_LIMIT = 65536;
+
+function fsyncP(fd: number): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    fsyncAsync(fd, (e) => (e ? reject(e) : resolve()));
+  });
+}
+
+function fsyncFire(fd: number): void {
+  fsyncAsync(fd, () => undefined);
+}
 
 type Status = number;
 interface Reply {
@@ -227,6 +240,20 @@ interface Plan {
   reply: Reply;
 }
 
+// A parsed keys.bin record; id/key/data decoded lazily from raw (valid only during
+// the scanKeys callback).
+interface KeyRecView {
+  n: number;
+  op: number; // 1 put, 0 remove
+  idLen: number;
+  keyLen: number;
+  dataLen: number;
+  keyHash: bigint;
+  fp: bigint;
+  off: number; // byte offset of the record in keys.bin
+  raw: Buffer;
+}
+
 class Feed {
   readonly dataDir: string;
   readonly feedPath: string;
@@ -243,14 +270,15 @@ class Feed {
   private queue: Promise<unknown> = Promise.resolve();
   private waiters: { from: number; done: (v: boolean) => void }[] = [];
   readFh: FileHandle | null = null;
-  // group commit: many appends share one fsync round; a 200 is answered only after
-  // the round completed, so the change is durable.
+  // Group commit: many appends share one fsync round; a 200 is answered only after
+  // the round completed, so the change is durable. The round's fsync (keys.bin, the
+  // commit point) is async and covers every append made before it was issued; appends
+  // that arrive while it runs open the next round.
   private goodFeed = 0; // last fsync'd sizes (the durable boundary)
   private goodLive = 0;
   private goodKeys = 0;
   private pendingLastN = 0; // n after the appended-but-not-yet-fsynced tail
-  private gate: Promise<boolean> = Promise.resolve(true);
-  private flushQueued = false;
+  private round: { gate: Promise<boolean>; issued: boolean } | null = null;
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
@@ -315,34 +343,28 @@ class Feed {
   }
 
   private recoverFromFiles(): void {
-    // 1. count complete lines in feed.log
-    const feedLines = this.scanFeed(0).lines;
-    // 2. scan keys.bin; records past feedLines are uncommitted (impossible given the
-    //    write order, handled defensively). lastN = last committed n.
-    let lastN = 0;
-    let recCount = 0;
-    let keysCut = 0; // keys.bin byte offset where the first record with n > feedLines begins
-    this.scanKeys((n, keyHash, _fp, keyOff, _keyLen, keyBytes) => {
-      if (n > feedLines && keysCut === 0) keysCut = keyOff;
-      if (n <= feedLines) {
-        this.keys.insert(keyHash, keyOff);
-        recCount++;
-        lastN = n;
-      }
-      void keyBytes;
-      void _keyLen;
-    });
-    if (keysCut > 0) {
-      // keys.bin claimed more changes than feed.log has complete lines (defensive;
-      // the commit order makes this impossible in practice)
-      ftruncateSync(this.keysFd, keysCut);
-      fsyncSync(this.keysFd);
-      this.keysSize = keysCut;
+    // 1. feed.log: drop a torn last line.
+    const scan = this.scanFeed(0);
+    const feedLines = scan.lines;
+    if (scan.bytes < this.feedSize) {
+      ftruncateSync(this.feedFd, scan.bytes);
+      this.feedSize = scan.bytes;
     }
+    // 2. scan keys.bin (the commit point): rebuild the key table; keys.bin holds the
+    //    whole change, so a lost tail of feed.log is rebuilt from complete records.
+    let lastN = 0;
+    this.scanKeys((rec) => {
+      this.keys.insert(rec.keyHash, rec.off);
+      if (rec.n > feedLines) this.appendFeedLine(rec);
+      lastN = rec.n;
+    });
     // scanKeys() already truncated a torn record at the tail of keys.bin.
     this.lastN = lastN;
     this.pendingLastN = lastN;
-    // 3. feed.log: keep exactly lastN complete lines
+    if (lastN > feedLines) {
+      fsyncSync(this.feedFd);
+      this.feedSize = fstatSync(this.feedFd).size;
+    }
     const keep = lastN === 0 ? 0 : this.scanFeed(lastN).bytes;
     if (keep < this.feedSize) {
       ftruncateSync(this.feedFd, keep);
@@ -350,15 +372,43 @@ class Feed {
       this.feedSize = keep;
     }
     if (lastN === 0) this.offs = [0];
-    // 4. live.bin: keep exactly lastN records, replay into the live set
+    // 3. live.bin: keep exactly lastN journal records; if its tail was lost, rewrite
+    //    the whole journal from keys.bin. Then replay it into the live set.
     const liveKeep = lastN * LIVE_REC;
     if (this.liveSize > liveKeep) {
       ftruncateSync(this.liveFd, liveKeep);
       fsyncSync(this.liveFd);
       this.liveSize = liveKeep;
+    } else if (this.liveSize < liveKeep) {
+      this.rewriteLiveJournal();
     }
-    this.live = new LiveSet(recCount + 16);
+    this.live = new LiveSet(lastN + 16);
     this.replayLive();
+  }
+
+  private appendFeedLine(r: KeyRecView): void {
+    const id = r.raw.subarray(KEY_HDR, KEY_HDR + r.idLen).toString("utf8");
+    const obj: Record<string, string | number> = { n: r.n, id, op: r.op === 1 ? "put" : "remove" };
+    if (r.op === 1) {
+      const dOff = KEY_HDR + r.idLen + r.keyLen;
+      obj.data = r.raw.subarray(dOff, dOff + r.dataLen).toString("utf8");
+    }
+    const line = Buffer.from(JSON.stringify(obj) + "\n", "utf8");
+    writeSync(this.feedFd, line, 0, line.length, this.feedSize);
+    this.feedSize += line.length;
+  }
+
+  private rewriteLiveJournal(): void {
+    ftruncateSync(this.liveFd, 0);
+    this.liveSize = 0;
+    const rec = Buffer.allocUnsafe(LIVE_REC);
+    this.scanKeys((r) => {
+      rec[0] = r.op;
+      rec.writeBigUInt64LE(hash64id(r.raw.subarray(KEY_HDR, KEY_HDR + r.idLen).toString("utf8")), 1);
+      writeSync(this.liveFd, rec, 0, LIVE_REC, this.liveSize);
+      this.liveSize += LIVE_REC;
+    });
+    fsyncSync(this.liveFd);
   }
 
   // Scan feed.log, fill this.offs with line offsets. With limit > 0 stop after that many
@@ -390,7 +440,7 @@ class Feed {
     return { bytes: pos, lines: count };
   }
 
-  private scanKeys(cb: (n: number, keyHash: bigint, fp: bigint, off: number, keyLen: number, key: Buffer) => void): void {
+  private scanKeys(cb: (rec: KeyRecView) => void): void {
     let pos = 0;
     let carry = Buffer.alloc(0);
     const buf = Buffer.allocUnsafe(CHUNK);
@@ -404,14 +454,17 @@ class Feed {
       let i = 0;
       for (;;) {
         if (data.length - i < KEY_HDR) break;
-        const keyLen = data.readUInt16LE(i + 4);
-        const total = KEY_HDR + keyLen;
-        if (data.length - i < total) break;
         const n = data.readUInt32LE(i);
-        const keyHash = data.readBigUInt64LE(i + 6);
-        const fp = data.readBigUInt64LE(i + 14);
+        const op = data[i + 4];
+        const idLen = data.readUInt16LE(i + 5);
+        const keyLen = data.readUInt16LE(i + 7);
+        const dataLen = data.readUInt32LE(i + 9);
+        const keyHash = data.readBigUInt64LE(i + 13);
+        const fp = data.readBigUInt64LE(i + 21);
+        const total = KEY_HDR + idLen + keyLen + dataLen;
+        if (data.length - i < total) break;
         const off = pos - carry.length + i;
-        cb(n, keyHash, fp, off, keyLen, data.subarray(i + KEY_HDR, i + total));
+        cb({ n, op, idLen, keyLen, dataLen, keyHash, fp, off, raw: data.subarray(i, i + total) });
         i += total;
       }
       carry = Buffer.from(data.subarray(i)); // keep the partial tail
@@ -474,13 +527,20 @@ class Feed {
     const lrec = Buffer.allocUnsafe(LIVE_REC);
     lrec[0] = op === "put" ? 1 : 0;
     lrec.writeBigUInt64LE(hash64id(id), 1);
+    const idBuf = Buffer.from(id, "utf8");
     const keyBuf = Buffer.from(key, "utf8");
-    const krec = Buffer.allocUnsafe(KEY_HDR + keyBuf.length);
+    const dataBuf = op === "put" ? Buffer.from(data ?? "", "utf8") : Buffer.alloc(0);
+    const krec = Buffer.allocUnsafe(KEY_HDR + idBuf.length + keyBuf.length + dataBuf.length);
     krec.writeUInt32LE(n, 0);
-    krec.writeUInt16LE(keyBuf.length, 4);
-    krec.writeBigUInt64LE(keyHash, 6);
-    krec.writeBigUInt64LE(fp, 14);
-    keyBuf.copy(krec, KEY_HDR);
+    krec[4] = op === "put" ? 1 : 0;
+    krec.writeUInt16LE(idBuf.length, 5);
+    krec.writeUInt16LE(keyBuf.length, 7);
+    krec.writeUInt32LE(dataBuf.length, 9);
+    krec.writeBigUInt64LE(keyHash, 13);
+    krec.writeBigUInt64LE(fp, 21);
+    idBuf.copy(krec, KEY_HDR);
+    keyBuf.copy(krec, KEY_HDR + idBuf.length);
+    dataBuf.copy(krec, KEY_HDR + idBuf.length + keyBuf.length);
 
     const feedOff = this.feedSize;
     const liveOff = this.liveSize;
@@ -522,45 +582,46 @@ class Feed {
   }
 
   // ---------- group fsync ----------
-  // One fsync round covers every append queued on the current event loop turn.
-  // Resolves true once the appended bytes are durable; on fsync failure the files are
-  // rolled back to the last durable sizes, memory is rebuilt from disk, and this
-  // resolves false (those callers answer 507; the records leave no trace).
+  // Resolves true once this caller's bytes are durable. One async keys.bin fsync
+  // covers every append issued before it; appends arriving while it runs chain onto
+  // the next round. On fsync failure the files are rolled back to the last durable
+  // sizes, memory is rebuilt from disk, and the round resolves false (callers 507;
+  // the records leave no trace, so "507 adds nothing" holds).
   private ensureFlush(): Promise<boolean> {
-    if (!this.flushQueued) {
-      this.flushQueued = true;
-      this.gate = new Promise<boolean>((resolve) => {
-        setImmediate(() => {
-          this.flushQueued = false;
-          let ok = true;
-          try {
-            fsyncSync(this.feedFd);
-            fsyncSync(this.liveFd);
-            fsyncSync(this.keysFd); // keys.bin last: it is the commit point
-          } catch {
-            ok = false;
-          }
-          if (ok) {
-            this.goodFeed = this.feedSize;
-            this.goodLive = this.liveSize;
-            this.goodKeys = this.keysSize;
-            this.lastN = this.pendingLastN;
-            this.notify();
-          } else {
-            try {
-              ftruncateSync(this.feedFd, this.goodFeed);
-              ftruncateSync(this.liveFd, this.goodLive);
-              ftruncateSync(this.keysFd, this.goodKeys);
-            } catch {
-              /* startup recovery drops the tail */
-            }
-            this.rebuildMemory();
-          }
-          resolve(ok);
-        });
-      });
+    const r = this.round;
+    if (r !== null && !r.issued) return r.gate; // fsync not issued yet: it will cover this append
+    const prev = r === null ? Promise.resolve(true) : r.gate;
+    const rec: { gate: Promise<boolean>; issued: boolean } = { gate: Promise.resolve(true), issued: false };
+    rec.gate = prev.then(() => {
+      rec.issued = true;
+      return this.doFsync();
+    });
+    this.round = rec;
+    return rec.gate;
+  }
+
+  private async doFsync(): Promise<boolean> {
+    try {
+      await fsyncP(this.keysFd); // the commit point
+      fsyncFire(this.feedFd); // caches: best-effort flush, shortens a future rebuild
+      fsyncFire(this.liveFd);
+      this.goodFeed = this.feedSize;
+      this.goodLive = this.liveSize;
+      this.goodKeys = this.keysSize;
+      this.lastN = this.pendingLastN;
+      this.notify();
+      return true;
+    } catch {
+      try {
+        ftruncateSync(this.feedFd, this.goodFeed);
+        ftruncateSync(this.liveFd, this.goodLive);
+        ftruncateSync(this.keysFd, this.goodKeys);
+      } catch {
+        /* startup recovery drops the tail */
+      }
+      this.rebuildMemory();
+      return false;
     }
-    return this.gate;
   }
 
   private notify(): void {
@@ -624,17 +685,23 @@ class Feed {
       if (r <= 0) break;
       pos += r;
     }
-    const keyLen = hdr.readUInt16LE(4);
-    const body = Buffer.allocUnsafe(keyLen);
+    const idLen = hdr.readUInt16LE(5);
+    const keyLen = hdr.readUInt16LE(7);
+    const dataLen = hdr.readUInt32LE(9);
+    const body = Buffer.allocUnsafe(idLen + keyLen + dataLen);
     pos = 0;
-    while (pos < keyLen) {
-      const r = readSync(this.keysFd, body, pos, keyLen - pos, off + KEY_HDR + pos);
+    while (pos < body.length) {
+      const r = readSync(this.keysFd, body, pos, body.length - pos, off + KEY_HDR + pos);
       if (r <= 0) break;
       pos += r;
     }
-    // slot match: same stored 64-bit hash; confirm it is really this key
-    if (body.toString("utf8") !== key) return { n: hdr.readUInt32LE(0), fp: hdr.readBigUInt64LE(14), key: body.toString("utf8") };
-    return { n: hdr.readUInt32LE(0), fp: hdr.readBigUInt64LE(14), key };
+    const storedKey = body.subarray(idLen, idLen + keyLen).toString("utf8");
+    const n = hdr.readUInt32LE(0);
+    const fp = hdr.readBigUInt64LE(21);
+    // slot match: same stored 64-bit hash; confirm it is really this key (astronomically
+    // rare hash collisions answer 409, never a silent merge)
+    if (storedKey !== key) return { n, fp, key: storedKey };
+    return { n, fp, key };
   }
 
   doPut(id: string, data: string, key: string): Promise<Reply> {
