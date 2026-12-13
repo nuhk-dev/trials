@@ -54,7 +54,7 @@ impl Live {
         };
         live.append(REC_H, &h_payload(epoch, width, height))?;
         live.jfile.sync_all()?;
-        eprintln!("live start: journal {:?}", jpath);
+        eprintln!("live start: journal {:?}", live.jpath);
         Ok(live)
     }
 
