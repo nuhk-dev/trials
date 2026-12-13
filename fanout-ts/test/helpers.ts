@@ -54,6 +54,38 @@ export async function publishMany(port: number, topic: string, datas: string[], 
   return out;
 }
 
+// Pipelined publishes on one keep-alive socket: many messages land in the
+// server in a fraction of a second, which is what the slow-client tests need.
+export async function pipelinePublishes(port: number, topic: string, datas: string[]): Promise<net.Socket> {
+  const sock = await connectSocket(port);
+  const parts: string[] = [];
+  for (const d of datas) {
+    const body = JSON.stringify({ topic, data: d });
+    parts.push(
+      `POST /publish HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n` +
+        `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
+    );
+  }
+  const buf = Buffer.from(parts.join(''), 'utf8');
+  await new Promise<void>((res, rej) => {
+    let off = 0;
+    const writeMore = (): void => {
+      while (off < buf.length) {
+        const chunk = buf.subarray(off, Math.min(off + 262144, buf.length));
+        off += chunk.length;
+        if (!sock.write(chunk)) {
+          sock.once('drain', writeMore);
+          return;
+        }
+      }
+      res();
+    };
+    sock.once('error', rej);
+    writeMore();
+  });
+  return sock;
+}
+
 export async function rawHTTP(port: number, text: string, timeout = 5000): Promise<string> {
   const sock = await connectSocket(port);
   return new Promise<string>((res, rej) => {

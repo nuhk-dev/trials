@@ -112,7 +112,7 @@ test('a message over 4096 bytes closes with 1009', async () => {
   await withServer(async (port) => {
     await withRaw(port, async (r) => {
       r.text('a'.repeat(3000), { fin: false });
-      r.text('b'.repeat(2000));
+      r.send(OP.CONT, Buffer.from('b'.repeat(2000)));
       assert.equal(await r.expectClose(), 1009);
     });
   });
@@ -167,7 +167,7 @@ test('fragmented messages with control frames between the pieces are accepted', 
       }
     }
     assert.ok(pongSeen, 'ping between fragments was answered');
-    r.text('ag">}', { fin: true });
+    r.send(OP.CONT, Buffer.from('ag">}', 'utf8'));
     let subReply: any = null;
     for (let i = 0; i < 5; i += 1) {
       const f = await r.next(5000);

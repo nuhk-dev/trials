@@ -1,38 +1,59 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { withServer, publish, publishMany, connectClient, RawWS } from './helpers.ts';
+import { withServer, publish, publishMany, pipelinePublishes, connectClient, RawWS } from './helpers.ts';
 
-test('a client that falls behind by over 1 MiB is closed 1013 and counted', async () => {
+// A client that is not reading must be closed for falling behind, not left
+// open with messages it will never get. Many KiB are published so its kernel
+// buffers are certainly overrun.
+test('a client that falls behind is closed 1013 and counted as dropped', async () => {
   await withServer(async (port) => {
     const r = await RawWS.connect(port);
     await r.next(); // hello
     r.text('{"sub":"slow1"}');
     await r.next(); // sub reply
-    r.stopReading(); // kernel buffer fills, server writes stall
-    const datas = Array.from({ length: 1500 }, () => 'x'.repeat(1024));
-    const res = await publishMany(port, 'slow1', datas, 16);
-    assert.equal(res[res.length - 1].body.n, 1500);
+    r.stopReading(); // kernel buffers fill, server writes stall
+    const pub = await pipelinePublishes(
+      port,
+      'slow1',
+      Array.from({ length: 6000 }, () => 'x'.repeat(1024)),
+    );
     r.resumeReading();
-    assert.equal(await r.expectClose(8000), 1013);
+    assert.equal(await r.expectClose(10000), 1013);
     const stats: any = await (await fetch(`http://127.0.0.1:${port}/stats`)).json();
     assert.ok(stats.dropped >= 1, `dropped=${stats.dropped}`);
+    pub.destroy();
     r.destroy();
   });
 });
 
-test('a client that falls behind by over 1000 messages is closed 1013', async () => {
+test('publishers keep going at full speed while a client is being dropped', async () => {
   await withServer(async (port) => {
     const r = await RawWS.connect(port);
     await r.next();
     r.text('{"sub":"slow2"}');
     await r.next();
     r.stopReading();
-    const datas = Array.from({ length: 1200 }, (_, i) => `m${i}`); // small payloads
-    const res = await publishMany(port, 'slow2', datas, 16);
-    assert.equal(res[res.length - 1].body.n, 1200);
+    const t0 = Date.now();
+    const pub = await pipelinePublishes(
+      port,
+      'slow2',
+      Array.from({ length: 6000 }, (_, i) => `${i}${'x'.repeat(1023)}`),
+    );
+    const wroteMs = Date.now() - t0;
+    // A healthy publisher path: 6000 messages of 1 KiB handed over quickly.
+    assert.ok(wroteMs < 10000, `publishing 6 MiB took ${wroteMs}ms`);
+    const c = await connectClient(port);
+    c.send({ sub: 'slow2' });
+    const reply = await c.expect((m) => m.sub === 'slow2');
+    assert.ok(reply.last >= 1);
+    await publish(port, 'slow2', 'after');
+    const m = await c.expect((x) => x.topic === 'slow2' && x.data === 'after', 5000);
+    assert.equal(m.data, 'after');
     r.resumeReading();
-    assert.equal(await r.expectClose(8000), 1013);
+    assert.equal(await r.expectClose(10000), 1013);
+    pub.destroy();
     r.destroy();
+    c.ws.close();
   });
 });
 
