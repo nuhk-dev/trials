@@ -221,7 +221,7 @@ func TestEndToEndAuth(t *testing.T) {
 				return "", "", ""
 			}
 			f := strings.Fields(strings.TrimRight(line, "\r\n"))
-			var auth string
+			var auth, cseq string
 			for {
 				l, err := br.ReadString('\n')
 				if err != nil {
@@ -232,14 +232,19 @@ func TestEndToEndAuth(t *testing.T) {
 				if l == "" {
 					break
 				}
-				if k, v, ok := strings.Cut(l, ":"); ok && strings.EqualFold(k, "Authorization") {
-					auth = strings.TrimSpace(v)
+				if k, v, ok := strings.Cut(l, ":"); ok {
+					if strings.EqualFold(k, "Authorization") {
+						auth = strings.TrimSpace(v)
+					}
+					if strings.EqualFold(k, "CSeq") {
+						cseq = strings.TrimSpace(v)
+					}
 				}
 			}
 			if len(f) == 0 {
 				return "", "", auth
 			}
-			return f[0], f[1], auth
+			return f[0], cseq, auth
 		}
 
 		m, cs, auth := readMsg()

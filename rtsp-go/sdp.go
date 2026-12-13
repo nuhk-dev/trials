@@ -57,7 +57,7 @@ func parseSDP(body []byte, descURL, contentBase, contentLoc string) (*sdpInfo, e
 			continue
 		}
 		fields := strings.Fields(l)
-		if len(fields) < 4 || fields[1] != "video" {
+		if len(fields) < 4 || strings.TrimPrefix(fields[0], "m=") != "video" {
 			continue
 		}
 		var pts []int
