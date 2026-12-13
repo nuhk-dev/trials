@@ -95,7 +95,7 @@ test('acquire, conflict, get, renew, release, write, token rises', async () => {
     const r = await post(s, '/renew', { camera: 'cam', holder: 'alice', token: 1, ttl_ms: 600000 });
     assert.equal(r.status, 200);
 
-    const rOld = await post(s, '/renew', { camera: 'cam', holder: 'alice', token: 0, ttl_ms: 600000 });
+    const rOld = await post(s, '/renew', { camera: 'cam', holder: 'alice', token: 999, ttl_ms: 600000 });
     assert.equal(rOld.status, 409);
     const rWho = await post(s, '/renew', { camera: 'cam', holder: 'bob', token: 1, ttl_ms: 600000 });
     assert.equal(rWho.status, 409);
