@@ -1,0 +1,10 @@
+- State lives in one JSON file in STATE_DIR with a SHA-256 trailer; written temp -> fsync -> rename -> fsync(dir) before answering 200, so an answered change survives a power cut and an unanswered one never appears applied.
+- Load checks the hash and a strict schema: any changed byte, missing end, or emptied file means "stopped" - no deletions, changes 503, file left untouched. A missing file is a fresh start (no policy yet -> stopped). bbolt was checked and rejected: it tolerates a damaged meta page and treats an empty file as fresh, so it cannot meet that rule.
+- Deletions touch only regular files $VIDEO_DIR/<camera>/<13digits>-<1..60000>.mp4; links, directories, odd names and deeper paths are never deleted.
+- A segment overlapping any hold is excluded from every plan, always; "held" counts the same overlap.
+- CLOCK_FILE is re-read every cycle; effective time = min(clock, newest end + 10 min). A clock that is not a whole number deletes nothing for age and puts every segment inside its min (space deletes fall back to the oldest-first "rest" pass).
+- Age pass: segments ended more than max ago. Space pass: while free < reserve, oldest start first, min-protected segments only after the rest of the min-eligible list runs out; stop as soon as free >= reserve.
+- free = statfs Bavail*Bsize, i.e. what an ordinary user can still write.
+- A 200 ms loop scans, plans, deletes, and publishes the status snapshot (served cached, at most 3 s old).
+- ENOSPC on the state disk -> 507, in-memory state unchanged, retries succeed once space returns; failed file removals are skipped, not blockers.
+- Camera names are interned and each cycle allocates one segment slice: 60,000 segments stay far under 160 MB.
