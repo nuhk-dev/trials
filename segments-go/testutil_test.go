@@ -304,8 +304,9 @@ func checkMoov(t *testing.T, moov []byte, w, h uint16, sps, pps []byte) {
 	if ts := binary.BigEndian.Uint32(mdhd.data[12:16]); ts != 90000 {
 		t.Fatalf("mdhd timescale = %d", ts)
 	}
-	if string(hdlr.data[4:8]) != "vide" {
-		t.Fatalf("handler = %q", hdlr.data[4:8])
+	// hdlr payload: vf(4) predefined(4) handler_type(4) ...
+	if string(hdlr.data[8:12]) != "vide" {
+		t.Fatalf("handler = %q", hdlr.data[8:12])
 	}
 	mnk, _ := parseBoxes(minf.data)
 	var stsd *pbox

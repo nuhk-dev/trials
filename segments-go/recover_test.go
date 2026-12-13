@@ -143,8 +143,8 @@ func TestScanFragmentsMonotonic(t *testing.T) {
 	vd := t.TempDir()
 	path := makeTemp(t, vd, "cam1", 0, 0, []uint64{0, 3600, 7200}, []bool{true, false, false})
 	data, _ := os.ReadFile(path)
-	// last fragment: mdat = 8+40 bytes, moof = 96 bytes
-	off := len(data) - 96 - (8 + 40)
+	// last fragment: mdat = 8 + (4+40) bytes, moof = 96 bytes
+	off := len(data) - 96 - (8 + 44)
 	end, n, last, _, ok := scanFragments(data, 0)
 	if !ok || n != 3 || last != 7200 || end != int64(len(data)) {
 		t.Fatalf("end=%d n=%d last=%d ok=%v", end, n, last, ok)

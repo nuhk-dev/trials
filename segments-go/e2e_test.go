@@ -118,8 +118,8 @@ func TestNonKeyframeAt60sEndsSegment(t *testing.T) {
 	}
 	// 5400000 is not recorded; keyframe 5445000 opens seg2, 5490000 extends
 	// it: length = (5490000+45000-5445000)/90 = 1000; start = 60500
-	if names[1] != "00000000060500-1000.mp4" {
-		t.Fatalf("seg2 = %s, want 00000000060500-1000.mp4", names[1])
+	if names[1] != "0000000060500-1000.mp4" {
+		t.Fatalf("seg2 = %s, want 0000000060500-1000.mp4", names[1])
 	}
 	total := 0
 	for _, n := range names {
