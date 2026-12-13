@@ -329,11 +329,9 @@ def test_ordering_and_gaps(app: App) -> None:
             await ws.send(json.dumps({"sub": "t"}))
             assert json.loads(await ws.recv())["last"] == 0
             N = 200
-            pub = asyncio.create_task(
-                asyncio.gather(
-                    *[asyncio.to_thread(publish, app, "t", f"m{i}")
-                      for i in range(1, N + 1)]
-                )
+            pub = asyncio.gather(
+                *[asyncio.to_thread(publish, app, "t", f"m{i}")
+                  for i in range(1, N + 1)]
             )
             got = []
             for _ in range(N):
@@ -349,11 +347,9 @@ def test_subscribe_mid_publish_no_gap(app: App) -> None:
         ws = await ws_connect(app)
         async with ws:
             N = 300
-            pub = asyncio.create_task(
-                asyncio.gather(
-                    *[asyncio.to_thread(publish, app, "t", "x")
-                      for i in range(N)]
-                )
+            pub = asyncio.gather(
+                *[asyncio.to_thread(publish, app, "t", "x")
+                  for i in range(N)]
             )
             await asyncio.sleep(0.05)
             await ws.send(json.dumps({"sub": "t"}))
@@ -418,7 +414,7 @@ def test_malformed_closes_1008(app: App) -> None:
         for payload in cases:
             ws = await ws_connect(app)
             async with ws:
-                await ws.send(payload)
+                await ws.send(payload.decode("latin-1"))
                 with pytest.raises(websockets.ConnectionClosed) as e:
                     while True:
                         await asyncio.wait_for(ws.recv(), 10)
@@ -554,11 +550,9 @@ def test_slow_client_shed_1013(app: App) -> None:
             await ws.send(json.dumps({"sub": "t"}))
             await asyncio.wait_for(ws.recv(), 5)
             N = 1100
-            pubs = asyncio.create_task(
-                asyncio.gather(
-                    *[asyncio.to_thread(publish, app, "t", "x" * 100)
-                      for _ in range(N)]
-                )
+            pubs = asyncio.gather(
+                *[asyncio.to_thread(publish, app, "t", "x" * 100)
+                  for _ in range(N)]
             )
             codes = []
             try:

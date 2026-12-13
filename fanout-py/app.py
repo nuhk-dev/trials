@@ -395,8 +395,13 @@ class Client:
 
     async def _on_text(self, raw: bytes) -> None:
         try:
-            obj = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            self.send_close(1007, "text frame is not valid UTF-8")
+            return
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError:
             self.send_close(1008, "malformed message")
             return
         if not isinstance(obj, dict) or len(obj) != 1:
