@@ -108,19 +108,20 @@ func TestRecoveryMultipleTempsPerCamera(t *testing.T) {
 
 func TestRecoveryKeepsNamedSegmentIntact(t *testing.T) {
 	vd := t.TempDir()
-	path := makeTemp(t, vd, "cam1", 0, 0, []uint64{0, 3600}, []bool{true, false})
+	makeTemp(t, vd, "cam1", 0, 0, []uint64{0, 3600}, []bool{true, false})
 	recoverAll(vd)
 	first := listNames(t, filepath.Join(vd, "cam1"))
 	before, _ := os.ReadFile(filepath.Join(vd, "cam1", first[0]))
 	// a second temp that would map to the same name must not overwrite it
-	makeTemp(t, vd, "cam1", 0, 0, []uint64{0, 3600}, []bool{true, false})
+	p2 := makeTemp(t, vd, "cam1", 0, 0, []uint64{0, 3600}, []bool{true, false})
 	recoverAll(vd)
 	after, _ := os.ReadFile(filepath.Join(vd, "cam1", first[0]))
 	if string(before) != string(after) {
 		t.Fatal("named segment was changed")
 	}
-	if len(tempsIn(t, filepath.Join(vd, "cam1"))) != 1 {
-		t.Fatal("colliding temp should be kept, not renamed over the segment")
+	temps := tempsIn(t, filepath.Join(vd, "cam1"))
+	if len(temps) != 1 || temps[0] != filepath.Base(p2) {
+		t.Fatalf("colliding temp should be kept, got %v", temps)
 	}
 }
 

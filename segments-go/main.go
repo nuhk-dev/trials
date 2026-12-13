@@ -13,6 +13,9 @@ func main() {
 	}
 	vd := os.Getenv("VIDEO_DIR")
 	if vd == "" {
+		vd = os.Getenv("DATA_DIR")
+	}
+	if vd == "" {
 		vd = "videos"
 	}
 	if err := os.MkdirAll(vd, 0o755); err != nil {
