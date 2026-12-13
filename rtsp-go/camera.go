@@ -187,7 +187,7 @@ loop:
 	q.close()
 	delivered := atomic.LoadInt32(&dep.delivered) > 0
 	if !delivered {
-		log.Printf("["+cam+"] session ended without frames")
+		log.Printf("[%s] session ended without frames", cam)
 	}
 	return delivered
 }

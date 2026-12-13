@@ -256,7 +256,7 @@ func TestEndToEndAuth(t *testing.T) {
 		}
 		m, cs, auth = readMsg()
 		if !strings.HasPrefix(auth, "Digest ") || !strings.Contains(auth, `realm="cam"`) {
-			t.Fatalf("resend with Digest, got %q", auth)
+			t.Errorf("resend with Digest, got %q", auth)
 		}
 		send(cs, sdp)
 
