@@ -10,7 +10,8 @@ async fn main() {
         .filter(|p: &u16| *p > 0)
         .unwrap_or(8080);
     let path = PathBuf::from(data_dir).join("feed.log");
-    let store = match tokio::task::spawn_blocking(move || app::recover(&path)).await {
+    let pcopy = path.clone();
+    let store = match tokio::task::spawn_blocking(move || app::recover(&pcopy)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             eprintln!("cannot open {}: {}", path.display(), e);
