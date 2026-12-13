@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
@@ -76,7 +77,8 @@ func damageFile(t *testing.T, dir string, f func([]byte) []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(p, f(data), 0o644); err != nil {
+	want := f(data) // f mutates data; want is the damaged content
+	if err := os.WriteFile(p, want, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	s := openStore(t, dir)
@@ -96,7 +98,7 @@ func damageFile(t *testing.T, dir string, f func([]byte) []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(after, f(data)) {
+	if !bytes.Equal(after, want) {
 		t.Fatal("damaged records must be left as they are")
 	}
 }

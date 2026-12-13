@@ -94,10 +94,10 @@ func TestClockCapAtNewestEndPlusTenMinutes(t *testing.T) {
 	if !exists(p) {
 		t.Fatal("with a newer segment the cap is higher, keep")
 	}
-	setClock(t, cfg, start+1000+1_300_000) // honest clock: p is over 20 min past its end
+	setClock(t, cfg, start+1000+1_300_000) // wild clock is capped to newest end + 10 min < max 20 min
 	srv.cycle()
-	if exists(p) {
-		t.Fatal("clock cap lifts with a newer segment: p is past max now")
+	if !exists(p) {
+		t.Fatal("clock cap must keep p: its age under the capped time is 10 min")
 	}
 }
 
@@ -125,21 +125,26 @@ func TestHoldProtectsFromAge(t *testing.T) {
 	if !exists(p) {
 		t.Fatal("held segment must never be deleted")
 	}
-	call(srv, "DELETE", "/hold/h")
+	call(srv, "DELETE", "/hold/h", "")
 	srv.cycle()
 	if exists(p) {
 		t.Fatal("after the hold is removed, age rule applies")
 	}
 }
 
+// Segments are megabytes and the reserve margin is tens of megabytes so the
+// real statfs numbers of the test machine (shared, moving) cannot flip the
+// delete decision.
+const bigSeg = 8 << 20
+
 func TestSpaceDeleteOldestFirst(t *testing.T) {
 	srv, cfg := newTestServer(t)
 	start := int64(1_700_000_000_000)
-	oldest := mkSeg(t, cfg.VideoDir, "cam1", start, 1000, 1000)
-	mid := mkSeg(t, cfg.VideoDir, "cam1", start+10_000, 1000, 1000)
-	newest := mkSeg(t, cfg.VideoDir, "cam1", start+20_000, 1000, 1000)
+	oldest := mkSeg(t, cfg.VideoDir, "cam1", start, 1000, bigSeg)
+	mid := mkSeg(t, cfg.VideoDir, "cam1", start+10_000, 1000, bigSeg)
+	newest := mkSeg(t, cfg.VideoDir, "cam1", start+20_000, 1000, bigSeg)
 	free := statfsFree(cfg.VideoDir)
-	call(srv, "PUT", "/policy", fmt.Sprintf(`{"reserve":%d,"cameras":{"*":{"min":0,"max":600000}}}`, free+1500))
+	call(srv, "PUT", "/policy", fmt.Sprintf(`{"reserve":%d,"cameras":{"*":{"min":0,"max":600000}}}`, free+13<<20))
 	setClock(t, cfg, start+30_000)
 	srv.cycle()
 	if exists(oldest) || exists(mid) {
@@ -153,10 +158,10 @@ func TestSpaceDeleteOldestFirst(t *testing.T) {
 func TestSpaceDeleteAllUnreadableClock(t *testing.T) {
 	srv, cfg := newTestServer(t)
 	start := int64(1_700_000_000_000)
-	a := mkSeg(t, cfg.VideoDir, "cam1", start, 1000, 1000)
-	b := mkSeg(t, cfg.VideoDir, "cam1", start+10_000, 1000, 1000)
+	a := mkSeg(t, cfg.VideoDir, "cam1", start, 1000, bigSeg)
+	b := mkSeg(t, cfg.VideoDir, "cam1", start+10_000, 1000, bigSeg)
 	free := statfsFree(cfg.VideoDir)
-	call(srv, "PUT", "/policy", fmt.Sprintf(`{"reserve":%d,"cameras":{"*":{"min":100000,"max":600000}}}`, free+2500))
+	call(srv, "PUT", "/policy", fmt.Sprintf(`{"reserve":%d,"cameras":{"*":{"min":100000,"max":600000}}}`, free+50<<20))
 	os.WriteFile(cfg.ClockFile, []byte("abc"), 0o644)
 	srv.cycle()
 	if exists(a) || exists(b) {
@@ -172,14 +177,14 @@ func TestUnremovableFileDoesNotStopOthers(t *testing.T) {
 		t.Fatal(err)
 	}
 	bad := filepath.Join(dir, "1700000000000-1000.mp4")
-	if err := os.WriteFile(bad, make([]byte, 1000), 0o644); err != nil {
+	if err := os.WriteFile(bad, make([]byte, bigSeg), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	// a plain file a plain user can remove; make it "unremovable" via the
 	// failed map the way a real failure would, by removing the parent later.
-	good := mkSeg(t, cfg.VideoDir, "cam1", start+10_000, 1000, 1000)
+	good := mkSeg(t, cfg.VideoDir, "cam1", start+10_000, 1000, bigSeg)
 	free := statfsFree(cfg.VideoDir)
-	call(srv, "PUT", "/policy", fmt.Sprintf(`{"reserve":%d,"cameras":{"*":{"min":0,"max":600000}}}`, free+2500))
+	call(srv, "PUT", "/policy", fmt.Sprintf(`{"reserve":%d,"cameras":{"*":{"min":0,"max":600000}}}`, free+13<<20))
 	setClock(t, cfg, start+30_000)
 	srv.failed[bad] = true
 	srv.cycle()

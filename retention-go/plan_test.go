@@ -2,16 +2,6 @@ package main
 
 import "testing"
 
-func mkSeg(cam string, start, length, size int64) seg {
-	return seg{
-		Camera: cam,
-		Start:  start,
-		Length: length,
-		Size:   size,
-		Path:   cam + "/" + string(rune('a'+int(start%26))) + ".mp4",
-	}
-}
-
 func paths(ss []seg) []string {
 	out := make([]string, 0, len(ss))
 	for _, s := range ss {
@@ -21,7 +11,7 @@ func paths(ss []seg) []string {
 }
 
 func TestEffClockCap(t *testing.T) {
-	if got := effClock(5000, true, 1000); got != 601000 {
+	if got := effClock(5_000_000, true, 1000); got != 601000 {
 		t.Fatalf("cap: %d", got)
 	}
 	if got := effClock(1000, true, 5000); got != 1000 {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -43,17 +44,42 @@ func NewServer(cfg Config) *Server {
 	return s
 }
 
+// Routes: known path + right method -> handler; known path + wrong method
+// -> 405; anything else -> 404.
 func (s *Server) Routes() http.Handler {
-	m := http.NewServeMux()
-	m.HandleFunc("PUT /policy", s.handlePutPolicy)
-	m.HandleFunc("PUT /hold", s.handlePutHold)
-	m.HandleFunc("DELETE /hold/{id}", s.handleDeleteHold)
-	m.HandleFunc("GET /holds", s.handleGetHolds)
-	m.HandleFunc("GET /status", s.handleGetStatus)
-	m.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		switch {
+		case p == "/policy":
+			s.route(w, r, http.MethodPut, s.handlePutPolicy)
+		case p == "/hold":
+			s.route(w, r, http.MethodPut, s.handlePutHold)
+		case p == "/holds":
+			s.route(w, r, http.MethodGet, s.handleGetHolds)
+		case p == "/status":
+			s.route(w, r, http.MethodGet, s.handleGetStatus)
+		case strings.HasPrefix(p, "/hold/"):
+			id := p[len("/hold/"):]
+			if id == "" || strings.Contains(id, "/") {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+				return
+			}
+			s.route(w, r, http.MethodDelete, func(w http.ResponseWriter, r *http.Request) {
+				s.handleDeleteHold(w, r, id)
+			})
+		default:
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		}
 	})
-	return m
+}
+
+func (s *Server) route(w http.ResponseWriter, r *http.Request, allowed string, h http.HandlerFunc) {
+	if r.Method != allowed {
+		w.Header().Set("Allow", allowed)
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	h(w, r)
 }
 
 func (s *Server) handlePutPolicy(w http.ResponseWriter, r *http.Request) {
@@ -90,8 +116,8 @@ func (s *Server) handlePutHold(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
 
-func (s *Server) handleDeleteHold(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.DeleteHold(r.PathValue("id")); err != nil {
+func (s *Server) handleDeleteHold(w http.ResponseWriter, r *http.Request, id string) {
+	if err := s.store.DeleteHold(id); err != nil {
 		writeStoreErr(w, err)
 		return
 	}

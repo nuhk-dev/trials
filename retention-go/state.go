@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -47,22 +48,23 @@ type Hold struct {
 	To     int64  `json:"to"`
 }
 
-// Wire types with json.Number so floats and out-of-range integers are rejected.
+// Numeric fields are raw JSON: an int64 is required, so quoted numbers
+// ("10"), floats (1.5) and out-of-range values are all rejected.
 type wireLimits struct {
-	Min *json.Number `json:"min"`
-	Max *json.Number `json:"max"`
+	Min json.RawMessage `json:"min"`
+	Max json.RawMessage `json:"max"`
 }
 
 type wirePolicy struct {
-	Reserve *json.Number           `json:"reserve"`
+	Reserve json.RawMessage        `json:"reserve"`
 	Cameras map[string]*wireLimits `json:"cameras"`
 }
 
 type wireHold struct {
-	ID     *string      `json:"id"`
-	Camera *string      `json:"camera"`
-	From   *json.Number `json:"from"`
-	To     *json.Number `json:"to"`
+	ID     *string         `json:"id"`
+	Camera *string         `json:"camera"`
+	From   json.RawMessage `json:"from"`
+	To     json.RawMessage `json:"to"`
 }
 
 type wireState struct {
@@ -74,7 +76,6 @@ var errBad = errors.New("bad record")
 
 func decodeJSON(r io.Reader, v any) error {
 	dec := json.NewDecoder(r)
-	dec.UseNumber()
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		return err
@@ -85,14 +86,23 @@ func decodeJSON(r io.Reader, v any) error {
 	return nil
 }
 
+// num parses raw JSON as a plain int64: "10", 1.5, null, 1e3 and huge values
+// all fail.
+func num(raw json.RawMessage) (int64, error) {
+	if len(raw) == 0 {
+		return 0, errBad
+	}
+	return strconv.ParseInt(string(raw), 10, 64)
+}
+
 func convertPolicy(wp *wirePolicy) (*Policy, error) {
 	if wp == nil {
 		return nil, nil
 	}
-	if wp.Reserve == nil || wp.Cameras == nil {
+	if wp.Cameras == nil {
 		return nil, errBad
 	}
-	res, err := wp.Reserve.Int64()
+	res, err := num(wp.Reserve)
 	if err != nil || res < 0 {
 		return nil, errBad
 	}
@@ -104,11 +114,11 @@ func convertPolicy(wp *wirePolicy) (*Policy, error) {
 		} else if !nameRe.MatchString(k) {
 			return nil, errBad
 		}
-		if v == nil || v.Min == nil || v.Max == nil {
+		if v == nil {
 			return nil, errBad
 		}
-		mn, e1 := v.Min.Int64()
-		mx, e2 := v.Max.Int64()
+		mn, e1 := num(v.Min)
+		mx, e2 := num(v.Max)
 		if e1 != nil || e2 != nil || mn < 0 || mx < mn {
 			return nil, errBad
 		}
@@ -130,7 +140,7 @@ func decodePolicy(r io.Reader) (*Policy, error) {
 
 func convertHold(wh *wireHold) (Hold, error) {
 	var h Hold
-	if wh.ID == nil || wh.Camera == nil || wh.From == nil || wh.To == nil {
+	if wh.ID == nil || wh.Camera == nil {
 		return h, errBad
 	}
 	h.ID = *wh.ID
@@ -138,8 +148,8 @@ func convertHold(wh *wireHold) (Hold, error) {
 	if !nameRe.MatchString(h.ID) || !nameRe.MatchString(h.Camera) {
 		return h, errBad
 	}
-	f, e1 := wh.From.Int64()
-	t, e2 := wh.To.Int64()
+	f, e1 := num(wh.From)
+	t, e2 := num(wh.To)
 	if e1 != nil || e2 != nil || f < 0 || t < 0 || f >= t {
 		return h, errBad
 	}

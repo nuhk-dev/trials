@@ -258,7 +258,7 @@ func TestDamagedStateServer(t *testing.T) {
 	if code, _ := call(srv, "PUT", "/hold", `{"id":"h","camera":"c","from":1,"to":2}`); code != 503 {
 		t.Fatalf("damaged hold: %d", code)
 	}
-	if code, _ := call(srv, "DELETE", "/hold/h"); code != 503 {
+	if code, _ := call(srv, "DELETE", "/hold/h", ""); code != 503 {
 		t.Fatalf("damaged delete: %d", code)
 	}
 	_, body := call(srv, "GET", "/status", "")

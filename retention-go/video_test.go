@@ -44,7 +44,7 @@ func TestScanFindsOnlySegments(t *testing.T) {
 		t.Fatal(err)
 	}
 	// symlink to a valid segment name, linked from a camera dir
-	target := filepath.Join(video, "cam-2", "1700000000000-1000.mp4")
+	target := filepath.Join(video, "cam-2", "target.bin")
 	if err := os.WriteFile(target, make([]byte, 3), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -75,6 +75,14 @@ func TestScanFindsOnlySegments(t *testing.T) {
 		switch sg.Path {
 		case a:
 			if sg.Size != 5 || sg.Start != 1700000000000 || sg.Length != 1000 {
+				t.Fatalf("seg fields: %+v", sg)
+			}
+		case b:
+			if sg.Size != 6 || sg.Length != 1 {
+				t.Fatalf("seg fields: %+v", sg)
+			}
+		case c:
+			if sg.Size != 7 || sg.Length != 60000 {
 				t.Fatalf("seg fields: %+v", sg)
 			}
 		case d:
