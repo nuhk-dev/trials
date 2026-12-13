@@ -35,12 +35,15 @@ class Server:
         self.data_dir = data_dir
         self.port = _free_port()
         self.base = f"http://127.0.0.1:{self.port}"
+        self.log_path = os.path.join(data_dir, "server.log")
+        log = open(self.log_path, "ab")
         self.proc = subprocess.Popen(
             [sys.executable, str(APP)],
             env={**os.environ, "PORT": str(self.port), "DATA_DIR": data_dir},
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
         )
+        log.close()
         deadline = time.time() + 10.0
         while time.time() < deadline:
             if self.proc.poll() is not None:
@@ -58,11 +61,22 @@ class Server:
         self.proc.wait(timeout=5)
 
 
+def _dump_log(srv: Server) -> None:
+    """Show the server's own log (its tracebacks) on teardown; pytest keeps
+    teardown output visible when the test failed."""
+    try:
+        text = open(srv.log_path, "r", errors="replace").read()
+    except OSError:
+        return
+    print(f"--- server.log ({srv.base}) ---\n{text}")
+
+
 @pytest.fixture()
 def server(tmp_path: Path) -> Iterator[Server]:
     srv = Server(str(tmp_path))
     yield srv
     srv.kill()
+    _dump_log(srv)
 
 
 def acquire(client: httpx.Client, camera: str = "cam", holder: str = "alice",
@@ -282,6 +296,7 @@ def test_lease_expires_while_down(tmp_path: Path) -> None:
             assert r.json() == {"token": 2}  # tokens only ever rise, for the folder
     finally:
         srv2.kill()
+        _dump_log(srv2)
 
 
 def test_restart_does_not_change_expiry(tmp_path: Path) -> None:
@@ -299,6 +314,7 @@ def test_restart_does_not_change_expiry(tmp_path: Path) -> None:
             assert c.get("/lease", params={"camera": "cam"}).status_code == 404
     finally:
         srv2.kill()
+        _dump_log(srv2)
 
 
 def test_concurrent_acquires_exactly_one_wins(server: Server) -> None:

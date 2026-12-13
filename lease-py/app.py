@@ -185,20 +185,18 @@ async def _http_exception_handler(
 
 async def _json_object_body(request: Request) -> dict[str, Any]:
     """Read the body (counting bytes); answer 413 over 64 KiB, 400 on junk."""
-    chunks: list[bytes] = []
-    total = 0
+    body = bytearray()
     try:
         async for chunk in request.stream():
-            total += len(chunk)
-            if total > MAX_BODY_BYTES:
+            body += chunk
+            if len(body) > MAX_BODY_BYTES:
                 raise StarletteHTTPException(status_code=413)
-            chunks.append(chunk)
     except StarletteHTTPException:
         raise
     except Exception:  # client disconnect mid-body, bad transfer, ...
         raise StarletteHTTPException(status_code=400)
     try:
-        data = json.loads(bytes(chunks))
+        data = json.loads(body)
     except (ValueError, UnicodeDecodeError):
         raise StarletteHTTPException(status_code=400)
     if not isinstance(data, dict):
