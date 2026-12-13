@@ -13,6 +13,7 @@ import socket
 import struct
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 import time
 import urllib.error
 import urllib.request
@@ -585,8 +586,8 @@ def test_slow_client_shed_1013(app: App) -> None:
     assert b"101" in head.split(b"\r\n", 1)[0]
     send_json(s, {"sub": "t"})
     N = 1100
-    for _ in range(N):
-        publish(app, "t", "x" * 1024)
+    with ThreadPoolExecutor(32) as ex:
+        list(ex.map(lambda _i: publish(app, "t", "x" * 1024), range(N)))
     s.settimeout(6)
     buf = b""
     code = None
