@@ -34,24 +34,24 @@ test("put, since, numbering, last", async () => {
   cleanup(test, h);
   const r1 = await h.post("/put", { id: "a", data: "hello", key: "k1" });
   assert.equal(r1.status, 200);
-  assert.deepEqual(await r1.json(), { n: 1 });
+  assert.deepEqual(await r1.json() as any, { n: 1 });
   const r2 = await h.post("/put", { id: "b", data: "", key: "k2" });
-  assert.deepEqual(await r2.json(), { n: 2 });
+  assert.deepEqual(await r2.json() as any, { n: 2 });
 
-  const s = await (await h.get("/since?n=0")).json();
+  const s = await (await h.get("/since?n=0")).json() as any;
   assert.equal(s.last, 2);
   assert.equal(s.changes.length, 2);
   assert.deepEqual(s.changes[0], { n: 1, id: "a", op: "put", data: "hello" });
   assert.deepEqual(s.changes[1], { n: 2, id: "b", op: "put", data: "" });
 
-  const s2 = await (await h.get("/since?n=2")).json();
+  const s2 = await (await h.get("/since?n=2")).json() as any;
   assert.deepEqual(s2, { changes: [], last: 2 });
 });
 
 test("empty feed", async () => {
   const h = await fresh();
   cleanup(test, h);
-  const s = await (await h.get("/since?n=0")).json();
+  const s = await (await h.get("/since?n=0")).json() as any;
   assert.deepEqual(s, { changes: [], last: 0 });
 });
 
@@ -61,14 +61,14 @@ test("remove: op, no data, 404, id not live", async () => {
   await h.post("/put", { id: "x", data: "d", key: "kp" });
   const rm = await h.post("/remove", { id: "x", key: "kr" });
   assert.equal(rm.status, 200);
-  assert.deepEqual(await rm.json(), { n: 2 });
-  const s = await (await h.get("/since?n=0")).json();
+  assert.deepEqual(await rm.json() as any, { n: 2 });
+  const s = await (await h.get("/since?n=0")).json() as any;
   assert.deepEqual(s.changes[1], { n: 2, id: "x", op: "remove" });
   assert.ok(!("data" in s.changes[1]));
   // removing again: id not live
   const rm2 = await h.post("/remove", { id: "x", key: "kr9" });
   assert.equal(rm2.status, 404);
-  const s2 = await (await h.get("/since?n=0")).json();
+  const s2 = await (await h.get("/since?n=0")).json() as any;
   assert.equal(s2.last, 2);
 });
 
@@ -80,21 +80,21 @@ test("404 remove does not use up the key", async () => {
   await h.post("/put", { id: "ghost", data: "v", key: "kput" });
   const r2 = await h.post("/remove", { id: "ghost", key: "kk" });
   assert.equal(r2.status, 200);
-  assert.deepEqual(await r2.json(), { n: 2 });
+  assert.deepEqual(await r2.json() as any, { n: 2 });
   // key now consumed: same key, same request returns the first answer's n
   const r3 = await h.post("/remove", { id: "ghost", key: "kk" });
   assert.equal(r3.status, 200);
-  assert.deepEqual(await r3.json(), { n: 2 });
+  assert.deepEqual(await r3.json() as any, { n: 2 });
 });
 
 test("key idempotency and 409", async () => {
   const h = await fresh();
   cleanup(test, h);
-  const a = await (await h.post("/put", { id: "a", data: "v", key: "K" })).json();
+  const a = await (await h.post("/put", { id: "a", data: "v", key: "K" })).json() as any;
   assert.deepEqual(a, { n: 1 });
-  const b = await (await h.post("/put", { id: "a", data: "v", key: "K" })).json();
+  const b = await (await h.post("/put", { id: "a", data: "v", key: "K" })).json() as any;
   assert.deepEqual(b, { n: 1 }); // same answer, adds nothing
-  const s = await (await h.get("/since?n=0")).json();
+  const s = await (await h.get("/since?n=0")).json() as any;
   assert.equal(s.last, 1);
   const c = await h.post("/put", { id: "a", data: "other", key: "K" });
   assert.equal(c.status, 409);
@@ -102,7 +102,7 @@ test("key idempotency and 409", async () => {
   assert.equal(d.status, 409);
   const e = await h.post("/remove", { id: "a", key: "K" });
   assert.equal(e.status, 409); // remove is a different request for key K
-  const s2 = await (await h.get("/since?n=0")).json();
+  const s2 = await (await h.get("/since?n=0")).json() as any;
   assert.equal(s2.last, 1);
 });
 
@@ -110,10 +110,10 @@ test("since: limit, 410, param validation", async () => {
   const h = await fresh();
   cleanup(test, h);
   for (let i = 1; i <= 5; i++) await h.post("/put", { id: "i" + i, data: "d", key: "k" + i });
-  const s = await (await h.get("/since?n=0&limit=2")).json();
+  const s = await (await h.get("/since?n=0&limit=2")).json() as any;
   assert.equal(s.changes.length, 2);
   assert.equal(s.last, 5);
-  const s2 = await (await h.get("/since?n=4&limit=1000")).json();
+  const s2 = await (await h.get("/since?n=4&limit=1000")).json() as any;
   assert.equal(s2.changes.length, 1);
   assert.equal(s2.changes[0].n, 5);
 
@@ -145,7 +145,7 @@ test("put/remove validation: 400 and 413", async () => {
   assert.equal((await h.post("/put", { id: "a", data: "y".repeat(32769), key: "k" })).status, 413);
   assert.equal((await h.post("/put", { id: "a", data: "y".repeat(32768), key: "k" })).status, 200);
   assert.equal((await h.post("/remove", { id: "a" })).status, 400);
-  const s = await (await h.get("/since?n=0")).json();
+  const s = await (await h.get("/since?n=0")).json() as any;
   assert.equal(s.last, 1); // only the one 200 landed
 });
 
@@ -170,14 +170,14 @@ test("long poll: waits, wakes on put, times out", async () => {
   const p = h.get("/since?n=1&wait_ms=5000");
   await new Promise((r) => setTimeout(r, 150));
   setTimeout(() => void h.post("/put", { id: "b", data: "v", key: "k2" }), 50);
-  const s = await (await p).json();
+  const s = await (await p).json() as any;
   const dt = Date.now() - t0;
   assert.ok(dt < 3000, "should wake early, took " + dt + "ms");
   assert.equal(s.changes.length, 1);
   assert.equal(s.changes[0].n, 2);
 
   const t1 = Date.now();
-  const s2 = await (await h.get("/since?n=2&wait_ms=300")).json();
+  const s2 = await (await h.get("/since?n=2&wait_ms=300")).json() as any;
   const dt2 = Date.now() - t1;
   assert.ok(dt2 >= 250, "should wait near the timeout, took " + dt2 + "ms");
   assert.deepEqual(s2, { changes: [], last: 2 });
@@ -190,7 +190,7 @@ test("many concurrent readers, 150 long polls", async () => {
   const readers: Promise<Response>[] = [];
   for (let i = 0; i < 150; i++) readers.push(h.get("/since?n=1&wait_ms=4000"));
   setTimeout(() => void h.post("/put", { id: "b", data: "v", key: "k1" }), 30);
-  const results = await Promise.all(readers.map(async (r) => await (await r).json()));
+  const results = await Promise.all(readers.map(async (r) => await (await r).json() as any));
   assert.equal(results.filter((s) => s.changes.length === 1 && s.changes[0].n === 2).length, 150);
 });
 
@@ -206,11 +206,11 @@ test("concurrent writers with 16 writers", async () => {
   for (const w of writes) {
     const r = await w;
     assert.equal(r.status, 200);
-    ns.push((await r.json()).n);
+    ns.push((await r.json() as any).n);
   }
   const sorted = ns.slice().sort((a, b) => a - b);
   for (let i = 0; i < N; i++) assert.equal(sorted[i], i + 1); // no gaps, no reuse
-  const s = await (await h.get("/since?n=0&limit=1000")).json();
+  const s = await (await h.get("/since?n=0&limit=1000")).json() as any;
   assert.equal(s.last, N);
   assert.equal(new Set(s.changes.map((c: { n: number }) => c.n)).size, N);
 });
@@ -224,10 +224,10 @@ test("same key in a race is answered once", async () => {
   const ns = new Set<number>();
   for (const r of rs) {
     assert.equal(r.status, 200);
-    ns.add((await r.json()).n);
+    ns.add((await r.json() as any).n);
   }
   assert.equal(ns.size, 1);
-  const s = await (await h.get("/since?n=0")).json();
+  const s = await (await h.get("/since?n=0")).json() as any;
   assert.equal(s.last, 1);
 });
 
@@ -236,10 +236,10 @@ test("unicode data survives", async () => {
   cleanup(test, h);
   const weird = "emoji 🎉 line\nbreak tab\t quote\" back\\ nul\u0000 nulE";
   await h.post("/put", { id: "uí😀", data: weird, key: "k😀" });
-  const s = await (await h.get("/since?n=0")).json();
+  const s = await (await h.get("/since?n=0")).json() as any;
   assert.deepEqual(s.changes[0], { n: 1, id: "uí😀", op: "put", data: weird });
   // retry with the NUL-laden key
   const r = await h.post("/put", { id: "uí😀", data: weird, key: "k😀" });
   assert.equal(r.status, 200);
-  assert.deepEqual(await r.json(), { n: 1 });
+  assert.deepEqual(await r.json() as any, { n: 1 });
 });

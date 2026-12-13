@@ -57,7 +57,7 @@ class Server {
 async function postOk(s: Server, o: unknown): Promise<number> {
   const r = await s.post("/put", o);
   assert.equal(r.status, 200);
-  return (await r.json()).n;
+  return (await r.json() as any).n;
 }
 
 test("survives SIGKILL: numbering, keys, live ids, reader monotonicity", async () => {
@@ -71,7 +71,7 @@ test("survives SIGKILL: numbering, keys, live ids, reader monotonicity", async (
     s.killNow();
 
     await s.start(); // same folder, fresh process
-    const s1 = await (await s.get("/since?n=0")).json();
+    const s1 = await (await s.get("/since?n=0")).json() as any;
     assert.equal(s1.last, 3);
     assert.deepEqual(s1.changes[0], { n: 1, id: "a", op: "put", data: "one" });
     assert.deepEqual(s1.changes[2], { n: 3, id: "a", op: "remove" });
@@ -79,7 +79,7 @@ test("survives SIGKILL: numbering, keys, live ids, reader monotonicity", async (
     // keys survive restarts
     const retry = await s.post("/put", { id: "a", data: "one", key: "K1" });
     assert.equal(retry.status, 200);
-    assert.deepEqual(await retry.json(), { n: 1 });
+    assert.deepEqual(await retry.json() as any, { n: 1 });
     const clash = await s.post("/put", { id: "a", data: "changed", key: "K1" });
     assert.equal(clash.status, 409);
 
@@ -114,11 +114,11 @@ test("torn last record is dropped, numbers keep going", async () => {
       writeFileSync(join(dir, f), Buffer.concat([readFileSync(join(dir, f)), Buffer.from(junk, "latin1")], ));
     }
     await s.start();
-    const s1 = await (await s.get("/since?n=0")).json();
+    const s1 = await (await s.get("/since?n=0")).json() as any;
     assert.equal(s1.last, 1);
     assert.deepEqual(s1.changes[0], { n: 1, id: "a", op: "put", data: "one" });
     assert.equal(await postOk(s, { id: "z", data: "next", key: "K2" }), 2);
-    const s2 = await (await s.get("/since?n=1")).json();
+    const s2 = await (await s.get("/since?n=1")).json() as any;
     assert.equal(s2.changes.length, 1);
     assert.equal(s2.changes[0].n, 2);
   } finally {

@@ -276,7 +276,7 @@ class Feed {
 
   private recover(): void {
     // 1. count complete lines in feed.log
-    const feedLines = this.scanFeed(0);
+    const feedLines = this.scanFeed(0).lines;
     // 2. scan keys.bin; records past feedLines are uncommitted (impossible given the
     //    write order, handled defensively). lastN = last committed n.
     let lastN = 0;
@@ -302,7 +302,7 @@ class Feed {
     // scanKeys() already truncated a torn record at the tail of keys.bin.
     this.lastN = lastN;
     // 3. feed.log: keep exactly lastN complete lines
-    const keep = lastN === 0 ? 0 : this.scanFeed(lastN);
+    const keep = lastN === 0 ? 0 : this.scanFeed(lastN).bytes;
     if (keep < this.feedSize) {
       ftruncateSync(this.feedFd, keep);
       fsyncSync(this.feedFd);
@@ -320,9 +320,9 @@ class Feed {
     this.replayLive();
   }
 
-  // Scan feed.log, fill this.offs with line offsets, return bytes that belong to
-  // complete records (truncating collection at limit complete lines when limit > 0).
-  private scanFeed(limit: number): number {
+  // Scan feed.log, fill this.offs with line offsets. With limit > 0 stop after that many
+  // complete lines; bytes = end offset of the last collected line (file size when no limit).
+  private scanFeed(limit: number): { bytes: number; lines: number } {
     const offs: number[] = [0];
     let pos = 0;
     const buf = Buffer.allocUnsafe(CHUNK);
@@ -340,13 +340,13 @@ class Feed {
         i = nl + 1;
         if (limit > 0 && count >= limit) {
           this.offs = offs;
-          return offs[offs.length - 1];
+          return { bytes: offs[offs.length - 1], lines: count };
         }
       }
       pos = end;
     }
     this.offs = offs;
-    return pos;
+    return { bytes: pos, lines: count };
   }
 
   private scanKeys(cb: (n: number, keyHash: bigint, fp: bigint, off: number, keyLen: number, key: Buffer) => void): void {
