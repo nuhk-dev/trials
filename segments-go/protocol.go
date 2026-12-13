@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"regexp"
+	"strconv"
 )
 
 const maxBody = 4 << 20 // 4 MiB
@@ -75,19 +76,7 @@ func jsonUint(v any) (uint64, error) {
 	if !ok {
 		return 0, errors.New("not a number")
 	}
-	iv, err := n.Int64()
-	if err != nil {
-		// try unsigned (epoch may exceed int64)
-		iv2, err2 := n.Uint64()
-		if err2 != nil {
-			return 0, err
-		}
-		return iv2, nil
-	}
-	if iv < 0 {
-		return 0, errors.New("negative")
-	}
-	return uint64(iv), nil
+	return strconv.ParseUint(n.String(), 10, 64)
 }
 
 type config struct {

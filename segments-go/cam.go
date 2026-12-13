@@ -52,7 +52,7 @@ func (c *camConn) serve() {
 				return
 			}
 			c.hello = h
-			c.s.register(c)
+			c.s.register(c, h.Camera)
 			greeted = true
 			continue
 		}
@@ -138,7 +138,7 @@ func (c *camConn) endSeg(hasNext bool, nextPTS uint64) {
 func (c *camConn) finish() {
 	c.endSeg(false, 0) // "as if it had closed"
 	if c.hello != nil {
-		c.s.unregister(c)
+		c.s.unregister(c, c.hello.Camera)
 	}
 	c.nc.Close()
 }

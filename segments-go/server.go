@@ -24,10 +24,10 @@ func (s *Server) handleConn(nc net.Conn) {
 
 // register adds c for its camera; a previous connection for the same camera
 // is closed ("ends the old connection").
-func (s *Server) register(c *camConn) {
+func (s *Server) register(c *camConn, camera string) {
 	s.mu.Lock()
-	old := s.cams[c.camera]
-	s.cams[c.camera] = c
+	old := s.cams[camera]
+	s.cams[camera] = c
 	s.mu.Unlock()
 	if old != nil {
 		old.mu.Lock()
@@ -37,10 +37,10 @@ func (s *Server) register(c *camConn) {
 	}
 }
 
-func (s *Server) unregister(c *camConn) {
+func (s *Server) unregister(c *camConn, camera string) {
 	s.mu.Lock()
-	if s.cams[c.camera] == c {
-		delete(s.cams, c.camera)
+	if s.cams[camera] == c {
+		delete(s.cams, camera)
 	}
 	s.mu.Unlock()
 }
