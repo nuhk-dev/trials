@@ -325,6 +325,7 @@ func checkMoov(t *testing.T, moov []byte, w, h uint16, sps, pps []byte) {
 	if len(entries) != 1 || entries[0].typ != "avc1" {
 		t.Fatalf("stsd entries = %v", types(entries))
 	}
+	avc := entries[0].data
 	// avc1 payload: vf(4) reserved(6) data_ref(2) pre_defined(2) reserved(2)
 	// width(2) height(2) ...
 	if binary.BigEndian.Uint16(avc[16:18]) != w || binary.BigEndian.Uint16(avc[18:20]) != h {

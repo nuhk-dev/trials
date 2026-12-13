@@ -53,9 +53,9 @@ func TestNoFrameBeforeKeyframe(t *testing.T) {
 	e.stream(t, "cam1", 500, pts, keys, nil)
 	names := e.waitForSegs(t, "cam1", 1)
 	// segment starts at pts 7200: start = 500+80 = 580,
-	// last = 14400, dur = prev (3600) → length = (14400+3600-7200)/90 = 480
-	if names[0] != "0000000000580-480.mp4" {
-		t.Fatalf("name = %s, want 0000000000580-480.mp4", names[0])
+	// last = 14400, dur = prev (3600) → length = (14400+3600-7200)/90 = 120
+	if names[0] != "0000000000580-120.mp4" {
+		t.Fatalf("name = %s, want 0000000000580-120.mp4", names[0])
 	}
 	frags := expectLayout(t, e.readSeg(t, "cam1", names[0]), 640, 480, sps(), pps())
 	if len(frags) != 3 {
@@ -216,7 +216,7 @@ func TestProtocolViolations(t *testing.T) {
 		{"zero body length", [][]byte{
 			msg('H', helloB("a", 0, 64, 64)), msg('C', configB(sps(), pps())), msg('F', nil)}},
 		{"body over 4 MiB", [][]byte{
-			msg('H', helloB("a", 0, 64, 64)), []byte{'C', 0x00, 0x40, 0x00, 0x00}}},
+			msg('H', helloB("a", 0, 64, 64)), []byte{'C', 0x00, 0x40, 0x00, 0x01}}},
 		{"bad frame flags", func() [][]byte {
 			fb := frameB(true, 0, nal(1, 5))
 			fb[0] = 0x02
