@@ -315,10 +315,19 @@ def test_decide_aud_string_and_array(keys: SimpleNamespace, tmp_path: Path) -> N
                       "view", "cam1")[0] == 401
     assert app.decide(c, m, token_es256(keys.ec, hdr(), pl(CLOCK, aud=7)),
                       "view", "cam1")[0] == 401
-    # non-string entries do not count
+    # a list of strings only: a non-string element invalidates the aud
     assert app.decide(c, m, token_es256(keys.ec, hdr(),
                                         pl(CLOCK, aud=[AUDIENCE, 1])),
-                      "view", "cam1")[0] == 200  # AUDIENCE is contained
+                      "view", "cam1")[0] == 401
+    assert app.decide(c, m, token_es256(keys.ec, hdr(),
+                                        pl(CLOCK, aud=[[AUDIENCE]])),
+                      "view", "cam1")[0] == 401
+    assert app.decide(c, m, token_es256(keys.ec, hdr(),
+                                        pl(CLOCK, aud={AUDIENCE: 1})),
+                      "view", "cam1")[0] == 401
+    assert app.decide(c, m, token_es256(keys.ec, hdr(),
+                                        pl(CLOCK, aud=1)),
+                      "view", "cam1")[0] == 401
     assert app.decide(c, m, token_es256(keys.ec, hdr(), pl(CLOCK, aud=[7, None])),
                       "view", "cam1")[0] == 401
 
@@ -387,6 +396,62 @@ def test_decide_time_1e999_rejected(keys: SimpleNamespace,
     pay = json.dumps(pl(CLOCK)).encode()[:-1] + b',"exp":1e999}'
     tok = token_es256_sig_raw(keys, pay)
     assert app.decide(c, m, tok, "view", "cam1")[0] == 401
+
+
+def test_decide_numbers_too_big_for_a_float(keys: SimpleNamespace,
+                                            tmp_path: Path) -> None:
+    """Huge integers must not crash the check: no float conversion; the
+    answer is 401 and decide() must not raise."""
+    c, m, _ = good_setup(keys, tmp_path)
+    nines_400 = "9" * 400
+    zeros_400 = "1" + "0" * 400
+    base = json.dumps(pl(CLOCK)).encode()[:-1]
+    # exp a 400-digit integer of nines
+    tok = token_es256_sig_raw(keys, base + b',"exp":' + nines_400.encode() + b'}')
+    assert app.decide(c, m, tok, "view", "cam1")[0] == 401
+    # iat a 400-digit integer
+    tok = token_es256_sig_raw(keys, base + b',"iat":' + nines_400.encode() + b'}')
+    assert app.decide(c, m, tok, "view", "cam1")[0] == 401
+    # added nbf a 400-digit integer
+    tok = token_es256_sig_raw(keys, base + b',"nbf":' + nines_400.encode() + b'}')
+    assert app.decide(c, m, tok, "view", "cam1")[0] == 401
+    # exp 1 followed by 400 zeros and '.5' (float overflow)
+    tok = token_es256_sig_raw(keys, base + b',"exp":' + zeros_400.encode() + b'.5}')
+    assert app.decide(c, m, tok, "view", "cam1")[0] == 401
+
+
+def test_decide_huge_numbers_over_http_are_answered(keys: SimpleNamespace,
+                                                    tmp_path: Path) -> None:
+    """The whole chain answers 401, it never dies (the client always gets a
+    code, the service keeps running)."""
+    c, m, _ = good_setup(keys, tmp_path)
+    pay = json.dumps(pl(CLOCK)).encode()[:-1] + b',"exp":' + b"9" * 400 + b'}'
+    tok = token_es256_sig_raw(keys, pay)
+    code, _ = app.decide(c, m, tok, "view", "cam1")
+    assert code == 401
+    # the good token still works right after
+    c2, m2, tok2 = good_setup(keys, tmp_path)
+    assert app.decide(c2, m2, tok2, "view", "cam1")[0] == 200
+
+
+def test_decide_stale_answers_503_for_anything(keys: SimpleNamespace,
+                                               tmp_path: Path) -> None:
+    """With no good fetch (ever) every check is 503: garbage tokens and
+    alg-none tokens included, not 401."""
+    m = app.JwksManager("http://127.0.0.1:1/jwks.json", start=False)
+    c = cfg(tmp_path)
+    assert app.decide(c, m, "junk", "view", "cam1") == (503, {})
+    none_tok = token_raw(b'{"alg":"none","typ":"at+jwt","kid":"k1"}',
+                         json.dumps(pl(CLOCK)).encode(), lambda msg: b"")
+    assert app.decide(c, m, none_tok, "view", "cam1") == (503, {})
+    assert app.decide(c, m, _good_tok(keys), "view", "cam1") == (503, {})
+
+
+def test_decide_fresh_keys_garbage_is_401(keys: SimpleNamespace,
+                                          tmp_path: Path) -> None:
+    """503 is only about keys: with a good set, garbage stays 401."""
+    c, m, _ = good_setup(keys, tmp_path)
+    assert app.decide(c, m, "junk", "view", "cam1")[0] == 401
 
 
 # ---------- grants shape ----------
@@ -576,3 +641,50 @@ def test_parse_jwks_doc_rejects_non_keysets() -> None:
     assert app.parse_jwks_doc({}) is None
     assert app.parse_jwks_doc({"keys": "no"}) is None
     assert app.parse_jwks_doc({"keys": [7]}) == {}
+
+
+def test_debug_fetch(jwks_server: Any, keys: SimpleNamespace) -> None:
+    """TEMP debug: what does the raw fetch see?"""
+    import socket
+    import time as _t
+    st, _ = jwks_server
+    with st.lock:
+        st.keys = [ec_jwk(keys.ec, "k1")]
+    url = f"http://127.0.0.1:{st.port}/jwks.json"
+    from urllib.parse import urlparse
+    parsed = urlparse(url)
+    buf = bytearray()
+    err = None
+    try:
+        with socket.create_connection((parsed.hostname, parsed.port),
+                                      timeout=2.0) as sock:
+            sock.sendall(b"GET /jwks.json HTTP/1.1\r\nHost: h\r\n"
+                         b"Connection: close\r\n\r\n")
+            deadline = _t.monotonic() + 2.0
+            while True:
+                rem = deadline - _t.monotonic()
+                if rem <= 0:
+                    break
+                sock.settimeout(rem)
+                c = sock.recv(65536)
+                if not c:
+                    break
+                buf += c
+    except OSError as exc:
+        err = repr(exc)
+    import http.client as _hc
+    import io as _io
+    m = app.JwksManager(url, start=False)
+    state = m._message_state(buf)
+    idx = buf.find(b"\r\n\r\n")
+    lines = _hc._read_headers(_io.BytesIO(bytes(buf[:idx + 4])))
+    hdrs = _hc.parse_headers(_io.BytesIO(bytes(buf[:idx + 4])))
+    resp = _hc.HTTPResponse(app._BufferedSocket(bytes(buf)))
+    resp.begin()
+    body = resp.read()
+    raise AssertionError(f"idx={idx} len={len(buf)} state={state} "
+                         f"status={resp.code} bodylen={len(body)} "
+                         f"lines={[l[:30] for l in lines]} "
+                         f"hdrs={list(hdrs.keys())} "
+                         f"cl={hdrs.get('Content-Length')!r} "
+                         f"fetch_ok={m._fetch() is not None}")

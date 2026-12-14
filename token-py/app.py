@@ -9,18 +9,20 @@ from __future__ import annotations
 
 import base64
 import binascii
+import http.client
+import io
 import json
 import math
 import os
 import re
+import socket
 import threading
 import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Union
 from urllib.parse import urlparse
 
-import requests
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
@@ -28,8 +30,10 @@ from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 MAX_TOKEN_CHARS: int = 8192
 MAX_JWKS_BYTES: int = 262144
 MAX_BODY_BYTES: int = 65536
-CLOCK_SKEW_SECONDS: float = 30.0
-MAX_LIFETIME_SECONDS: float = 3600.0
+# Integers: claim numbers are compared in int arithmetic so that huge JSON
+# integers (hundreds of digits) never touch float conversion.
+CLOCK_SKEW_SECONDS: int = 30
+MAX_LIFETIME_SECONDS: int = 3600
 ALLOWED_ALGS: tuple[str, ...] = ("RS256", "ES256", "EdDSA")
 REQUIRED_BODY_KEYS: frozenset[str] = frozenset({"token", "action", "camera"})
 GRANT_KEYS: frozenset[str] = frozenset({"action", "camera"})
@@ -238,6 +242,37 @@ def parse_jwks_doc(doc: Any) -> Optional[dict[str, KidState]]:
     return out
 
 
+class _BufferedSocket:
+    """Feed an already-received HTTP response buffer to http.client's
+    response parser (it only speaks to objects with makefile())."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    def makefile(self, mode: str = "rb", bufsize: int = -1) -> io.BytesIO:
+        return io.BytesIO(self._data)
+
+
+def _chunked_complete(data: bytes) -> bool:
+    """True when a transfer-encoded chunk stream (RFC 9112 §7.1) is complete:
+    the zero-size terminator chunk is fully present."""
+    pos = 0
+    while True:
+        nl = data.find(b"\r\n", pos)
+        if nl < 0:
+            return False
+        try:
+            size = int(data[pos:nl].split(b";")[0].strip(), 16)
+        except ValueError:
+            return True  # malformed: stop reading; the parse will fail
+        if size == 0:
+            return True  # terminator chunk header seen
+        end = nl + 2 + size + 2
+        if len(data) < end:
+            return False
+        pos = end
+
+
 class JwksManager:
     """Fetches and keeps the signing key set, per the rules: fetch at start,
     every 5 s (1 s after a failure), unknown kids trigger an immediate fetch
@@ -254,7 +289,6 @@ class JwksManager:
         self._stale_after = stale_after
         self._http_timeout = http_timeout
         self._max_bytes = max_bytes
-        self._session = requests.Session()
         self._cv = threading.Condition()
         self._keys: dict[str, KidState] = {}
         self._last_good: Optional[float] = None
@@ -352,43 +386,110 @@ class JwksManager:
                     self._next_due = time.monotonic() + self._retry
                 self._cv.notify_all()
 
+    def _message_state(self, buf: bytearray) -> str:
+        """'complete' when a whole HTTP response (body framing included) is in
+        buf, 'over' when the body exceeds the cap, else 'reading'. Framing is
+        checked so a keep-alive server that has answered fully is not waited
+        on; a body that never completes hits the wall-clock deadline."""
+        idx = buf.find(b"\r\n\r\n")
+        if idx < 0:
+            return "over" if len(buf) > self._max_bytes + 8192 else "reading"
+        try:
+            headers = http.client.parse_headers(io.BytesIO(bytes(buf[:idx + 4])))
+        except Exception:
+            return "complete"  # unparseable: stop reading, the parse fails
+        if len(buf) > self._max_bytes + idx + 4:
+            return "over"
+        if "chunked" in headers.get("Transfer-Encoding", "").lower():
+            return ("complete" if _chunked_complete(bytes(buf[idx + 4:]))
+                    else "reading")
+        raw_len = headers.get("Content-Length")
+        if raw_len is not None:
+            try:
+                need = int(raw_len)
+            except ValueError:
+                return "complete"
+            return "complete" if len(buf) >= idx + 4 + need else "reading"
+        return "reading"  # no length: the body runs to EOF
+
     def _fetch(self) -> Optional[dict[str, KidState]]:
-        """One fetch: 200 with a valid key set of at most max_bytes within the
-        timeout, no redirects. Any other answer is a failure."""
-        try:
-            resp = self._session.get(
-                self._url,
-                timeout=(self._http_timeout, self._http_timeout),
-                allow_redirects=False,
-                stream=True,
-                headers={"Accept": "application/json"},
-            )
-        except Exception:
+        """One fetch, fully bounded: connect, headers and body together get
+        http_timeout seconds of wall clock, no redirects, at most max_bytes.
+        A per-operation socket timeout (requests' float) never fires against
+        a server dribbling bytes; the deadline here shrinks every recv, so a
+        slow or hanging key server can never tie up this thread for long.
+        Response parsing is stdlib http.client. Any failure is None."""
+        parsed = urlparse(self._url)
+        if parsed.scheme != "http" or not parsed.hostname:
             return None
+        host = parsed.hostname
+        port = parsed.port or 80
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        request = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Accept: application/json\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        deadline = time.monotonic() + self._http_timeout
+        buf = bytearray()
         try:
-            if resp.status_code != 200:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
                 return None
-            data = resp.raw.read(self._max_bytes + 1, decode_content=True)
-        except Exception:
+            with socket.create_connection((host, port),
+                                          timeout=remaining) as sock:
+                sock.sendall(request)
+                while True:
+                    state = self._message_state(buf)
+                    if state == "complete":
+                        break
+                    if state == "over":
+                        return None
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        return None  # no complete answer within the timeout
+                    sock.settimeout(remaining)
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break  # EOF
+                    buf += chunk
+        except OSError:
             return None
-        finally:
-            resp.close()
-        if data is None or len(data) > self._max_bytes:
+        if not buf:
             return None
         try:
-            doc = json.loads(data.decode("utf-8"))
+            resp = http.client.HTTPResponse(_BufferedSocket(bytes(buf)))
+            resp.begin()
+            if resp.status != 200:
+                return None
+            body = resp.read()
+        except Exception:
+            return None
+        if len(body) > self._max_bytes:
+            return None
+        try:
+            doc = json.loads(body.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             return None
         return parse_jwks_doc(doc)
 
 
-def _num(value: Any) -> Optional[float]:
-    """A JSON number, finite, 0 or more."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+def _num(value: Any) -> Optional[Union[int, float]]:
+    """A JSON number, finite, 0 or more. Integers stay integers: a 400-digit
+    int must not be converted to float (that raises OverflowError), the int
+    comparisons below are exact."""
+    if isinstance(value, bool):
         return None
-    if not math.isfinite(value) or value < 0:
-        return None
-    return float(value)
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        if math.isinf(value) or math.isnan(value) or value < 0:
+            return None
+        return value
+    return None
 
 
 def decide(cfg: Config, jwks: JwksManager, token: str, action: str,
@@ -396,6 +497,10 @@ def decide(cfg: Config, jwks: JwksManager, token: str, action: str,
     """Full check: (status, json body)."""
     now = read_clock_int(cfg.clock_file)
     if now is None:
+        return 503, {}
+    # Fail closed on keys first: with no good fetch within stale_after
+    # (or ever) every check is 503, even for a garbage token.
+    if jwks.stale():
         return 503, {}
     if len(token) > MAX_TOKEN_CHARS:
         return 401, {}
@@ -450,7 +555,10 @@ def decide(cfg: Config, jwks: JwksManager, token: str, action: str,
         if aud != cfg.audience:
             return 401, {}
     elif isinstance(aud, list):
-        if not any(isinstance(x, str) and x == cfg.audience for x in aud):
+        # a list of strings only; any non-string element makes it invalid
+        if not all(isinstance(x, str) for x in aud):
+            return 401, {}
+        if cfg.audience not in aud:
             return 401, {}
     else:
         return 401, {}
@@ -536,14 +644,18 @@ def make_handler(cfg: Config, jwks: JwksManager) -> type[BaseHTTPRequestHandler]
                 return None
             return data
 
-        def _method_not_allowed(self) -> None:
+        def _not_post(self) -> None:
+            """Any method other than POST: the path decides 404 vs 405."""
             body = self._read_body()
             if body is None:
                 return
-            self._send(405, {})
+            if urlparse(self.path).path == "/check":
+                self._send(405, {})
+            else:
+                self._send(404, {})
 
         def do_GET(self) -> None:
-            self._method_not_allowed()
+            self._not_post()
 
         do_HEAD = do_GET
         do_PUT = do_GET
@@ -553,7 +665,7 @@ def make_handler(cfg: Config, jwks: JwksManager) -> type[BaseHTTPRequestHandler]
 
         def __getattr__(self, name: str) -> Callable[[], None]:
             if name.startswith("do_"):
-                return self._method_not_allowed
+                return self._not_post
             raise AttributeError(name)
 
         def do_POST(self) -> None:
@@ -577,17 +689,28 @@ def make_handler(cfg: Config, jwks: JwksManager) -> type[BaseHTTPRequestHandler]
             if not (isinstance(token, str) and isinstance(act, str) and isinstance(cam, str)):
                 self._send(400, {})
                 return
-            code, out = decide(cfg, jwks, token, act, cam)
+            try:
+                code, out = decide(cfg, jwks, token, act, cam)
+            except Exception:
+                # never answer with a dead connection: an unexplained token
+                # is a no (and the service keeps running)
+                code, out = 401, {}
             self._send(code, out)
 
     return Handler
 
 
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    # default is 5: 30 simultaneous clients overflow the accept queue and
+    # the kernel drops SYNs, retransmitting ~1 s later (a ~1 s check stall)
+    request_queue_size = 256
+
+
 def create_server(cfg: Config, jwks: JwksManager, host: str = "127.0.0.1",
                   port: int = 0) -> ThreadingHTTPServer:
-    httpd = ThreadingHTTPServer((host, port), make_handler(cfg, jwks))
-    httpd.daemon_threads = True
-    return httpd
+    return _Server((host, port), make_handler(cfg, jwks))
 
 
 def main() -> None:

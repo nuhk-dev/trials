@@ -1,0 +1,64 @@
+== dependencies: rm -rf /home/coder/nuhk-dev/tools/work/token-py-1-swift-g/venv && /home/coder/nuhk-dev/tools/toolchains/python/cpython-3.13.18-linux-x86_64-gnu/bin/python3.13 -m venv /home/coder/nuhk-dev/tools/work/token-py-1-swift-g/venv && /home/coder/nuhk-dev/tools/work/token-py-1-swift-g/venv/bin/pip install -q --only-binary=:all: -r requirements.txt pytest
+== your tests: python -m pytest -q
+ssssssssssssssssssssssssssssssssssssssssssssssssss...................... [ 39%]
+........................................................................ [ 78%]
+......................................F                                  [100%]
+=================================== FAILURES ===================================
+_______________________________ test_debug_fetch _______________________________
+
+jwks_server = (<conftest.JwksState object at 0x7f16597c12b0>, <http.server.ThreadingHTTPServer object at 0x7f16597c1400>)
+keys = namespace(rsa=<cryptography.hazmat.bindings._rust.openssl.rsa.RSAPrivateKey object at 0x7f16597fec70>, rsa_small=<cryp...at 0x7f16593d4a70>, ed=<cryptography.hazmat.bindings._rust.openssl.ed25519.Ed25519PrivateKey object at 0x7f16593d75b0>)
+
+    def test_debug_fetch(jwks_server: Any, keys: SimpleNamespace) -> None:
+        """TEMP debug: what does the raw fetch see?"""
+        import socket
+        import time as _t
+        st, _ = jwks_server
+        with st.lock:
+            st.keys = [ec_jwk(keys.ec, "k1")]
+        url = f"http://127.0.0.1:{st.port}/jwks.json"
+        from urllib.parse import urlparse
+        parsed = urlparse(url)
+        buf = bytearray()
+        err = None
+        try:
+            with socket.create_connection((parsed.hostname, parsed.port),
+                                          timeout=2.0) as sock:
+                sock.sendall(b"GET /jwks.json HTTP/1.1\r\nHost: h\r\n"
+                             b"Connection: close\r\n\r\n")
+                deadline = _t.monotonic() + 2.0
+                while True:
+                    rem = deadline - _t.monotonic()
+                    if rem <= 0:
+                        break
+                    sock.settimeout(rem)
+                    c = sock.recv(65536)
+                    if not c:
+                        break
+                    buf += c
+        except OSError as exc:
+            err = repr(exc)
+        import http.client as _hc
+        import io as _io
+        m = app.JwksManager(url, start=False)
+        state = m._message_state(buf)
+        idx = buf.find(b"\r\n\r\n")
+        hdrs = _hc.parse_headers(_io.BytesIO(bytes(buf[:idx + 4])))
+        need = int(hdrs.get("Content-Length", -1))
+        resp = _hc.HTTPResponse(app._BufferedSocket(bytes(buf)))
+        resp.begin()
+        body = resp.read()
+>       raise AssertionError(f"idx={idx} len={len(buf)} need={need} state={state} "
+                             f"status={resp.code} bodylen={len(body)} "
+                             f"hdrs={list(hdrs.keys())} "
+                             f"fetch_ok={m._fetch() is not None}")
+E       AssertionError: idx=142 len=304 need=-1 state=reading status=200 bodylen=158 hdrs=[] fetch_ok=True
+
+test_unit.py:685: AssertionError
+=========================== short test summary info ============================
+FAILED test_unit.py::test_debug_fetch - AssertionError: idx=142 len=304 need=...
+1 failed, 132 passed, 50 skipped in 7.79s
+== the build the scorer uses: python -m py_compile app.py
+== start check: run it as the scorer does, with PORT and DATA_DIR set; it must listen within 10 s
+starts: listening on 127.0.0.1:20766
+== exit 1

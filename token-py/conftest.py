@@ -143,6 +143,8 @@ class JwksState:
         self.body: Optional[bytes] = None
         self.count: int = 0
         self.port: int = 0
+        self.hang: bool = False   # accept the connection, never answer
+        self.drip: float = 0.0    # seconds per byte sent
 
 
 class _JwksHandler(BaseHTTPRequestHandler):
@@ -156,9 +158,26 @@ class _JwksHandler(BaseHTTPRequestHandler):
         with st.lock:
             st.count += 1
             status, delay, body, keys = st.status, st.delay, st.body, list(st.keys)
+            hang, drip = st.hang, st.drip
+        data = body if body is not None else json.dumps({"keys": keys}).encode("utf-8")
+        if hang:
+            while True:  # answer nothing, ever
+                time.sleep(0.5)
         if delay:
             time.sleep(delay)
-        data = body if body is not None else json.dumps({"keys": keys}).encode("utf-8")
+        if drip > 0.0:
+            raw = (
+                f"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n"
+            ).encode("ascii") + data
+            self.close_connection = True
+            try:
+                for i in range(len(raw)):
+                    self.connection.sendall(raw[i:i + 1])
+                    time.sleep(drip)
+            except OSError:
+                pass
+            return
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -187,10 +206,12 @@ def start_fake_jwks() -> tuple[JwksState, ThreadingHTTPServer]:
 
 def make_app_server(st: JwksState, clock: str, url: Optional[str] = None,
                     refresh: float = 1.0, kid_min: float = 0.2,
-                    stale_after: float = 3.0, http_timeout: float = 0.8) -> ServeInfo:
+                    stale_after: float = 3.0, http_timeout: float = 0.8,
+                    retry: float = 0.2) -> ServeInfo:
     if url is None:
         url = f"http://127.0.0.1:{st.port}/jwks.json"
-    mgr = app.JwksManager(url, refresh=refresh, retry=0.2, kid_min_interval=kid_min,
+    mgr = app.JwksManager(url, refresh=refresh, retry=retry,
+                          kid_min_interval=kid_min,
                           stale_after=stale_after, http_timeout=http_timeout)
     cfg = app.Config(issuer=ISSUER, audience=AUDIENCE, clock_file=clock)
     srv = app.create_server(cfg, mgr, port=0)
