@@ -1,16 +1,15 @@
 """Change feed: one ordered list of changes, replayable from a number.
 
-Storage is one SQLite database inside $DATA_DIR (stdlib sqlite3, WAL mode,
-synchronous=FULL), so a committed change is fsync'd before the 200 is sent
-and numbers never gap across a crash.  Startup creates no file and opens no
-connection; it only unlinks a stale feed.db-shm (pure cache, never durable
-data; the call cannot fail for want of space).  So the port is bound in
-milliseconds on any disk.  The writer connection opens lazily, only behind
-the free-space pre-check.  All reads go through one persistent read-only
-connection opened with URI mode=ro&readonly_shm=1: SQLite >= 3.22 then reads
-the WAL through a private in-memory wal-index and never maps, recovers,
-creates or writes the -shm file, so reading survives a kill -9 on a full
-disk, where the stale sparse -shm would otherwise need writes to rebuild.
+Storage is one SQLite database inside $DATA_DIR (stdlib sqlite3, rollback
+journal -- journal_mode=DELETE, synchronous=FULL): a commit's journal fsync
+completes before the 200 is sent, so an acknowledged change is on the disk,
+and after a commit the data lives in the single db file.  There are no
+-wal/-shm side files: the reader opens the plain db read-only and works on
+a full (even read-only) disk; a hot journal from a mid-commit crash is
+replayed by opening read-write, which writes existing pages in place and
+deletes the journal -- all operations a full disk can do.  Startup creates
+no file and opens no connection (it only unlinks a stale -shm from a legacy
+run; a call a full disk cannot fail), so the port binds in milliseconds.
 """
 from __future__ import annotations
 
@@ -43,17 +42,23 @@ def _fp(op: str, id_: str, data: Optional[str]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+# queued write: op, id, data, fingerprint, key, result slot (filled once)
+_Req = tuple[str, str, Optional[str], str, str, "list[tuple[int, dict[str, Any]]]"]
+
+
 class Feed:
     """Durable append log of changes plus a durable idempotency-key map.
 
-    Reads run on one persistent read-only connection (opened with
-    mode=ro&readonly_shm=1: a private in-memory wal-index, the -shm file is
-    never touched, so reads work on a full/read-only disk after a kill -9);
-    one writer connection, serialised by a process-wide lock, opens lazily
-    the first time a write passes the free-space pre-check, and is dropped
-    after any failure so the next write reopens on a healthy disk.
-    __init__ creates no file and opens no connection -- it only unlinks a
-    stale -shm (cache only), so startup can never fail, not on a full disk.
+    Reads run on one persistent read-only connection on the plain db file
+    (journal_mode=DELETE: after a commit everything lives in the single
+    db file; no -wal/-shm exists for a full disk to choke on; a hot journal
+    left by a mid-commit crash is replayed by the read-write fallback
+    below, which needs only in-place writes and a delete -- both fine on a
+    full disk).  One writer connection, serialised by a process-wide lock,
+    opens lazily the first time a write passes the free-space pre-check,
+    and is dropped after any failure so the next write reopens on a healthy
+    disk.  __init__ creates no file and opens no connection, so startup can
+    never fail, not even on a full disk.
     """
 
     def __init__(self, data_dir: str) -> None:
@@ -63,16 +68,17 @@ class Feed:
         except OSError:
             pass  # the folder is specified to exist; keep serving regardless
         self.dbpath = os.path.join(self.data_dir, "feed.db")
-        # A -shm left by a killed process is pure cache; it may be sparse
-        # and unsynced, and recovering it needs disk writes a full disk
-        # cannot give.  Unlink it (no allocation, succeeds when full); the
-        # writer recreates it once the disk has room.  Never -wal: it is
-        # durable acknowledged data.
+        # A -shm from a legacy WAL-mode run is pure cache, and rebuilding a
+        # killed one needs writes a full disk cannot give.  Unlink it (no
+        # allocation, succeeds when full).  Never -wal: it can hold durable
+        # acknowledged data from such a run; the writer checkpoints it away.
         try:
             os.unlink(self.dbpath + "-shm")
         except OSError:
             pass
         self.cond = threading.Condition(threading.Lock())  # writes + wakeups
+        self.queue: list[_Req] = []  # group-commit queue, guarded by cond
+        self.committing = False  # a leader is draining the queue, under cond
         self.writer: Optional[sqlite3.Connection] = None  # opens lazily, under cond
         self.read_lock = threading.Lock()  # guards the shared reader conn
         self.reader: Optional[sqlite3.Connection] = None  # opens lazily, under read_lock
@@ -82,10 +88,7 @@ class Feed:
     def _open(self, read_only: bool) -> sqlite3.Connection:
         uri = Path(self.dbpath).as_uri()
         if read_only:
-            # readonly_shm (SQLite >= 3.22; unknown params are ignored by
-            # older SQLite): build the wal-index in private memory, never
-            # map/create/recover the -shm file, see every synced commit.
-            uri += "?mode=ro&readonly_shm=1"
+            uri += "?mode=ro"
         conn = sqlite3.connect(
             uri, uri=True, isolation_level=None, timeout=10.0, check_same_thread=False
         )
@@ -93,15 +96,14 @@ class Feed:
         conn.execute("PRAGMA cache_size=-%d" % CACHE_KB)
         conn.execute("PRAGMA temp_store=MEMORY")
         if not read_only:
-            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA journal_mode=DELETE")  # side files only mid-commit
             conn.execute("PRAGMA synchronous=FULL")  # commit == on the disk
-            conn.execute("PRAGMA wal_autocheckpoint=1000")
         return conn
 
     def _get_writer(self) -> sqlite3.Connection:
         """Writer connection, opened on demand.  Caller holds the cond lock,
         which both serialises writers and follows the free-space pre-check,
-        so -shm creation here happens only while the disk has room."""
+        so journal files are only ever created while the disk has room."""
         if self.writer is None:
             self.writer = self._open(read_only=False)
         return self.writer
@@ -120,7 +122,14 @@ class Feed:
             try:
                 self.reader = self._open(read_only=True)
             except sqlite3.Error:
-                return None  # db file does not exist yet: the feed is empty
+                # A hot journal from a mid-commit crash cannot be replayed
+                # read-only.  Open read-write: replay writes existing pages
+                # in place and deletes the journal, which a full disk can
+                # do; the connection is only ever used for reads after.
+                try:
+                    self.reader = self._open(read_only=False)
+                except sqlite3.Error:
+                    return None  # db file missing (disk too full to create)
         return self.reader
 
     def _drop_reader(self) -> None:
@@ -143,10 +152,10 @@ class Feed:
     ) -> tuple[list[tuple[int, str, str, Optional[str]]], int]:
         """Snapshot read: changes above n (in order, <= limit) and the feed end.
 
-        One persistent read-only connection (readonly_shm) serves every
-        reader: the wal-index is built once per process life, queries
-        serialise on a lock (each is microseconds), and a reopen is
-        attempted once if the conn goes stale (e.g. schema created after)."""
+        One persistent read-only connection on the plain db file serves
+        every reader: queries serialise on a lock (each is microseconds),
+        and a reopen is attempted once if the conn goes stale (e.g. schema
+        created after the reader opened a fresh, empty db)."""
         with self.read_lock:
             for attempt in (0, 1):
                 conn = self._get_reader()
@@ -205,39 +214,80 @@ class Feed:
     def apply(self, op: str, id_: str, data: Optional[str], key: str) -> tuple[int, dict[str, Any]]:
         """Durably append one change, honouring the idempotency key.
 
+        Group commit: the first caller of a burst becomes the leader and
+        commits every request queued at snapshot time in one transaction,
+        sharing the cost of the commit fsyncs; n is fixed inside the
+        transaction, so a batch is all-or-nothing and numbers never gap.
+        Followers park on the condition until their result slot is filled.
+        The commit runs without the cond lock held, so followers queue up
+        during it and form the next batch.
+
         Returns (http_status, body).  Statuses: 200, 404 (remove of unknown
         id, key not consumed), 409 (key reused with a different request),
         507 (disk full, nothing appended).
         """
         fp = _fp(op, id_, data)
+        out: list[tuple[int, dict[str, Any]]] = []
         with self.cond:
-            # Disk-full guard: answer 507 without touching the database, so
-            # reads, long-polls and restarts keep working while it lasts.
-            try:
-                free = shutil.disk_usage(self.data_dir).free
-            except OSError:
-                free = 0
-            if free < MIN_FREE_BYTES:
-                return 507, {}
-            # The writer opens only behind the pre-check above; after any
-            # failure it is dropped, so the next write reopens on a disk
-            # that has room again, without a restart.
-            try:
-                conn = self._get_writer()
-                conn.execute("BEGIN IMMEDIATE")
-                self._ensure_schema(conn)
+            self.queue.append((op, id_, data, fp, key, out))
+            if self.committing:
+                while not out:  # a leader is running: it commits ours next
+                    self.cond.wait()
+                return out[0]
+            self.committing = True
+        while True:
+            with self.cond:
+                if not self.queue:
+                    self.committing = False
+                    self.cond.notify_all()  # late arrivals: elect a new leader
+                    break
+                batch = self.queue
+                self.queue = []
+            self._commit_batch(batch)
+            with self.cond:
+                self.cond.notify_all()  # this batch's followers + long-pollers
+        return out[0]
+
+    def _commit_batch(self, batch: list[_Req]) -> None:
+        """Commit queued requests in one durable transaction.  Every
+        request's result slot is filled exactly once, after the commit's
+        fsync has returned (or on a definite failure that added nothing)."""
+        def mark(status: int, body: dict[str, Any]) -> None:
+            for req in batch:
+                if not req[5]:
+                    req[5].append((status, body))
+
+        # Disk-full guard: answer 507 without touching the database, so
+        # reads, long-polls and restarts keep working while it lasts.
+        try:
+            free = shutil.disk_usage(self.data_dir).free
+        except OSError:
+            free = 0
+        if free < MIN_FREE_BYTES:
+            mark(507, {})
+            return
+        # The writer opens only behind the pre-check above; after any
+        # failure it is dropped, so the next write reopens on a disk
+        # that has room again, without a restart.
+        try:
+            conn = self._get_writer()
+            conn.execute("BEGIN IMMEDIATE")
+            self._ensure_schema(conn)
+            n = self.last_n(conn)
+            for op, id_, data, fp, key, out in batch:
                 row = conn.execute("SELECT op, fp, n FROM keys WHERE key = ?", (key,)).fetchone()
                 if row is not None:
-                    conn.execute("COMMIT")
                     if row[0] == op and row[1] == fp:
-                        return 200, {"n": int(row[2])}  # replay of a durable answer
-                    return 409, {}
+                        out.append((200, {"n": int(row[2])}))  # replay of a durable answer
+                    else:
+                        out.append((409, {}))
+                    continue
                 if op == "remove":
                     exists = conn.execute("SELECT 1 FROM ids WHERE id = ?", (id_,)).fetchone()
                     if exists is None:
-                        conn.execute("COMMIT")  # a 404 keeps the key free
-                        return 404, {}
-                n = self.last_n(conn) + 1
+                        out.append((404, {}))  # a 404 keeps the key free
+                        continue
+                n += 1
                 conn.execute(
                     "INSERT INTO changes (n, id, op, data) VALUES (?, ?, ?, ?)",
                     (n, id_, op, data),
@@ -251,24 +301,25 @@ class Feed:
                     )
                 else:
                     conn.execute("DELETE FROM ids WHERE id = ?", (id_,))
+            if n > self.last_n(conn):
                 conn.execute(
                     "INSERT INTO meta (k, v) VALUES ('last', ?) "
                     "ON CONFLICT(k) DO UPDATE SET v = excluded.v",
                     (n,),
                 )
-                conn.execute("COMMIT")  # fsync'd (synchronous=FULL) before returning
-                self.cond.notify_all()
-                return 200, {"n": n}
-            except (sqlite3.OperationalError, sqlite3.DatabaseError, OSError) as exc:
-                if self.writer is not None:
-                    try:
-                        self.writer.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
-                self._drop_writer()  # reopen fresh once space is back
-                if self._is_space_error(exc):
-                    return 507, {}
-                raise
+            conn.execute("COMMIT")  # fsync'd (synchronous=FULL) before returning
+            for req in batch:
+                assert req[5]  # every request in a committed batch is answered
+        except (sqlite3.OperationalError, sqlite3.DatabaseError, OSError) as exc:
+            if self.writer is not None:
+                try:
+                    self.writer.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            self._drop_writer()  # reopen fresh once space is back
+            # A failed batch added nothing (rolled back): every unanswered
+            # request is answered 507 on a disk-full error, 500 otherwise.
+            mark(507 if self._is_space_error(exc) else 500, {})
 
 
 class Handler(BaseHTTPRequestHandler):
