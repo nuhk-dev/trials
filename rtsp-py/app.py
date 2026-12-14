@@ -200,10 +200,12 @@ def sps_size(nal: bytes) -> Optional[tuple[int, int]]:
             crop_l, crop_r, crop_t, crop_b = br.ue(), br.ue(), br.ue(), br.ue()
         if chroma == 0:
             crop_unit_x, crop_unit_y = 1, 2 - mbs_only
+        elif chroma == 1:
+            crop_unit_x, crop_unit_y = 2, 2 * (2 - mbs_only)
+        elif chroma == 2:
+            crop_unit_x, crop_unit_y = 2, 2 - mbs_only
         else:
-            sub_w, sub_h = {1: (1, 1), 2: (1, 0), 3: (0, 0)}[chroma]
-            crop_unit_x = 2 - sub_w
-            crop_unit_y = (2 - sub_h) * (2 - mbs_only)
+            crop_unit_x, crop_unit_y = 1, 2 - mbs_only
         width = width_in_mbs - crop_unit_x * (crop_l + crop_r)
         height = (2 - mbs_only) * height_in_map_units - crop_unit_y * (crop_t + crop_b)
         if width <= 0 or height <= 0:
@@ -285,9 +287,9 @@ def parse_rtcp(data: bytes) -> list[SenderReport]:
         total = (int.from_bytes(data[off + 2 : off + 4], "big") + 1) * 4
         if total < 8 or off + total > len(data):
             break
-        if ptype == 200 and total >= 16:
-            ntp64 = int.from_bytes(data[off + 4 : off + 12], "big")
-            rtp_ts = int.from_bytes(data[off + 12 : off + 16], "big")
+        if ptype == 200 and total >= 20:  # SR: 4 header + 4 ssrc + 8 ntp + 4 rtp ts
+            ntp64 = int.from_bytes(data[off + 8 : off + 16], "big")
+            rtp_ts = int.from_bytes(data[off + 16 : off + 20], "big")
             srs.append(SenderReport(ntp_to_unix_ms(ntp64), rtp_ts))
         off += total
     return srs
@@ -363,9 +365,23 @@ def parse_sdp(text: str) -> Optional[SdpInfo]:
                         except (binascii.Error, ValueError):
                             sps = pps = None
         selected = SdpInfo(
-            pt=pt, control=control, aggregate=aggregate, sps=sps, pps=pps
+            payload_type=pt, control=control, aggregate=aggregate, sps=sps, pps=pps
         )
     return selected
+
+
+def _unsplit(ref: rfc3986.URIReference) -> str:
+    url = ""
+    if ref.scheme:
+        url += ref.scheme + ":"
+    if ref.authority:
+        url += "//" + str(ref.authority)
+    url += ref.path
+    if ref.query is not None:
+        url += "?" + ref.query
+    if ref.fragment is not None:
+        url += "#" + ref.fragment
+    return url
 
 
 def resolve_control(control: str, base: str, fallback: str) -> str:
@@ -374,9 +390,9 @@ def resolve_control(control: str, base: str, fallback: str) -> str:
         return base
     ref = rfc3986.uri_reference(control)
     if ref.scheme:
-        return str(ref)
+        return _unsplit(ref)
     try:
-        return str(rfc3986.uri_reference(base).resolve(ref))
+        return _unsplit(rfc3986.uri_reference(base).resolve(ref))
     except (rfc3986.exceptions.RFC3986Exception, ValueError):
         return fallback
 
@@ -729,7 +745,7 @@ class Sink:
                         dims = None
                         sent_cfg = None
                     try:
-                        if dims is None:
+                        if dims is None:  # new connection: H, then start at a keyframe
                             dims = (msg.width, msg.height)
                             head = json.dumps(
                                 {
@@ -741,8 +757,8 @@ class Sink:
                                 separators=(",", ":"),
                             ).encode("utf-8")
                             await self._send(writer, b"H", head)
-                        if not msg.key:
-                            break  # first frame on a connection must be a keyframe
+                            if not msg.key:
+                                break  # drop frames until a keyframe
                         cfg = (msg.sps, msg.pps)
                         if cfg != sent_cfg:
                             cbody = (

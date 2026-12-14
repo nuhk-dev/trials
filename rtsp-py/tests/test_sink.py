@@ -77,22 +77,25 @@ def test_sink_reopen_sends_h_c_keyframe() -> None:
         return bytes(captured)
 
     msgs = parse_sink_messages(asyncio.run(main()))
-    # H1 F1 | reopen: H2, non-key dropped, C2 F2
-    assert [t for t, _ in msgs] == [b"H", b"F", b"H", b"C", b"F"]
-    assert json.loads(msgs[2][1])["width"] == 64
-    assert parse_f(msgs[4][1])[1] == 2
+    # conn1: H1 C1 F1 | reopen: H2, non-key dropped, then C2 F2
+    assert [t for t, _ in msgs] == [b"H", b"C", b"F", b"H", b"C", b"F"]
+    assert json.loads(msgs[0][1])["width"] == 32
+    assert json.loads(msgs[3][1])["width"] == 64
+    assert parse_f(msgs[5][1])[1] == 2
 
 
 def test_sink_recorder_gone_mid_session_reconnects() -> None:
     async def main() -> tuple[bytearray, bytearray]:
         cap1, cap2 = bytearray(), bytearray()
+        first = {"seen": False}
 
-        async def handler1(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            data = await reader.read(65536)
-            cap1.extend(data)
-            writer.close()  # drop the connection right after the first bytes
-
-        async def handler2(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            if not first["seen"]:
+                first["seen"] = True
+                data = await reader.read(65536)
+                cap1.extend(data)
+                writer.close()  # drop the connection right after the first bytes
+                return
             while True:
                 data = await reader.read(65536)
                 if not data:
@@ -100,17 +103,14 @@ def test_sink_recorder_gone_mid_session_reconnects() -> None:
                 cap2.extend(data)
             writer.close()
 
-        srv1 = await asyncio.start_server(handler1, "127.0.0.1", 0)
-        port = srv1.sockets[0].getsockname()[1]
-        srv2 = await asyncio.start_server(handler2, "127.0.0.1", port)
-        srv1.close()  # same port now served by handler2
-        await srv2.start_serving()
+        srv = await asyncio.start_server(handler, "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
         sink = Sink("127.0.0.1", port, "camx")
         sink.enqueue(frame_msg(0, True, (b"\x65",), b"\x67A", b"\x68A", 32, 32, 1))
         sink.enqueue(frame_msg(1, True, (b"\x65",), b"\x67A", b"\x68A", 32, 32, 1))
         await sink.close(3.0)
         await asyncio.sleep(0.2)
-        srv2.close()
+        srv.close()
         return cap1, cap2
 
     cap1, cap2 = asyncio.run(main())

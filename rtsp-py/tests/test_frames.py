@@ -1,5 +1,13 @@
 from app import Camera, CameraSession, MAX_PENDING_BYTES, SenderReport
-from helpers import build_pps, build_sps, fu_a_fragments, nalu, rtp_packet, stap_a
+from helpers import (
+    build_pps,
+    build_sps,
+    fu_a_fragments,
+    nalu,
+    rtcp_sr,
+    rtp_packet,
+    stap_a,
+)
 
 CAM = Camera(name="cam1", url="rtsp://h:554/live", host="h", port=554, username="", password="")
 
@@ -84,9 +92,9 @@ def test_timestamp_wraps() -> None:
     feed(
         s,
         rtp(key_payload(), seq=0, ts=0xFFFFFFFF - 100, marker=True),
-        rtp(nalu(1), seq=1, ts=50, marker=True),  # wrapped: pts 150
+        rtp(nalu(1), seq=1, ts=50, marker=True),  # wrapped: pts 50 + 101
     )
-    assert [m.pts for m in sink.msgs] == [0, 150]
+    assert [m.pts for m in sink.msgs] == [0, 151]
 
 
 def test_gap_loses_in_progress_and_next_frame_and_chain_until_keyframe() -> None:
@@ -145,7 +153,7 @@ def test_unknown_payload_type_loses_its_frame() -> None:
 def test_fu_a_reassembly() -> None:
     s, sink = make_session()
     nal = nalu(1) + b"\xaa" * 10
-    frags = fu_a_fragments(nal, [3, 4, 3])
+    frags = fu_a_fragments(nal, [5, 4, 4])
     feed(
         s,
         rtp(stap_a([build_sps(2, 2), build_pps(), nalu(5)]), seq=0, ts=1000, marker=True),
@@ -162,11 +170,12 @@ def test_other_payload_type_and_ssrc_ignored() -> None:
     feed(
         s,
         rtp(key_payload(), seq=0, ts=1000, marker=True),
-        rtp(nalu(1), seq=1, ts=1900, marker=True, pt=97),       # other PT: ignored
-        rtp(nalu(1), seq=2, ts=2800, marker=True, ssrc=8),      # other SSRC: ignored
-        rtp(nalu(1), seq=3, ts=3700, marker=True),              # continues normally
+        rtp(nalu(1), seq=1, ts=1900, marker=True, pt=97),        # other PT: ignored
+        rtp(nalu(1), seq=1, ts=2800, marker=True, ssrc=8),       # other SSRC: ignored
+        rtp(nalu(1), seq=2, ts=3700, marker=True),               # gap in our SSRC: lost
+        rtp(stap_a([nalu(5)]), seq=3, ts=4600, marker=True),     # keyframe: recovered
     )
-    assert [m.pts for m in sink.msgs] == [0, 2700]
+    assert [(m.pts, m.key) for m in sink.msgs] == [(0, True), (3600, True)]
 
 
 def test_config_replaced_and_dims_change_reopens_sink() -> None:

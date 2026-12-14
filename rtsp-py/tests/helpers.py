@@ -157,7 +157,8 @@ def rtp_packet(
         head += b"\x00\x01" + (len(extension) // 4).to_bytes(2, "big") + extension
     data = head + payload
     if padding:
-        data += bytes([padding])
+        # the count byte is included in the padding (RFC 3550)
+        data += bytes([0] * (padding - 1)) + bytes([padding])
     return data
 
 
