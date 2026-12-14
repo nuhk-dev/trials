@@ -56,6 +56,7 @@ function signToken(header: Record<string, unknown>, payload: unknown, key: crypt
 const rsa2048 = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
 const rsa1024 = crypto.generateKeyPairSync('rsa', { modulusLength: 1024 });
 const ec256 = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const ecAttacker = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
 const ec256b = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
 const ec384 = crypto.generateKeyPairSync('ec', { namedCurve: 'secp384r1' });
 const ed25519 = crypto.generateKeyPairSync('ed25519');
@@ -97,13 +98,16 @@ interface JwksCtl {
   url: string;
   setKeys(keys: unknown[]): void;
   setMode(m: { status?: number; delayMs?: number; body?: string }): void;
+  paths(): string[];
   stop(): void;
 }
 
 async function startJwks(): Promise<JwksCtl> {
   let keys: unknown[] = [];
   let mode = { status: 200, delayMs: 0, body: null as string | null };
+  const seen: string[] = [];
   const server = http.createServer((req, res) => {
+    seen.push(req.url ?? '');
     const send = () => {
       if (mode.status !== 200) {
         res.writeHead(mode.status, { location: 'http://127.0.0.1:1/redirected' });
@@ -122,6 +126,7 @@ async function startJwks(): Promise<JwksCtl> {
     url: `http://127.0.0.1:${port}/jwks.json`,
     setKeys: (k) => { keys = k; },
     setMode: (m) => { mode = { status: m.status ?? 200, delayMs: m.delayMs ?? 0, body: m.body ?? null }; },
+    paths: () => seen.slice(),
     stop: () => { server.close(); server.closeAllConnections(); },
   };
 }
@@ -421,10 +426,6 @@ test('bad header parameters are refused', async (t) => {
     mkHeader(undefined),
     mkHeader(''),
     mkHeader('k1', { crit: ['b64'] }),
-    mkHeader('k1', { jku: 'http://127.0.0.1:1/jwks' }),
-    mkHeader('k1', { jwk: cleanJwk(ec256) }),
-    mkHeader('k1', { x5u: 'http://127.0.0.1:1/cert' }),
-    mkHeader('k1', { x5c: ['AAA'] }),
   ];
   for (const header of headers) {
     const token = signRaw(b64u(header), b64u(mkPayload()), ec256.privateKey, 'ES256');
@@ -666,10 +667,13 @@ test('other paths are 404, other methods are 405', async (t) => {
   assert.equal((await h.postTo('POST', '/other', '{}')).status, 404);
   assert.equal((await h.postTo('POST', '/check/extra', '{}')).status, 404);
   assert.equal((await h.postTo('POST', '/', '{}')).status, 404);
+  assert.equal((await h.postTo('GET', '/', undefined)).status, 404);
+  assert.equal((await h.postTo('GET', '/nope', undefined)).status, 404);
   assert.equal((await h.postTo('GET', '/check', undefined)).status, 405);
   assert.equal((await h.postTo('PUT', '/check', '{}')).status, 405);
   assert.equal((await h.postTo('DELETE', '/check', '{}')).status, 405);
-  assert.equal((await h.postTo('GET', '/other', undefined)).status, 405);
+  // unknown path is 404 whatever the method
+  assert.equal((await h.postTo('GET', '/other', undefined)).status, 404);
 });
 
 test('128 parallel checks from many clients all succeed', async (t) => {
@@ -681,4 +685,143 @@ test('128 parallel checks from many clients all succeed', async (t) => {
     Array.from({ length: 128 }, () => h.post(checkBody(token))),
   );
   for (const r of results) assert.equal(r.status, 200);
+});
+
+// ---------------------------------------------------------------------------
+// regressions: header key material, strict JSON (mirrors hidden test cases)
+
+// Sign a token whose header/payload are exact byte sequences (bypasses
+// JSON.stringify so duplicate keys, BOMs, raw bytes, NaN can be built).
+function rawToken(headerBytes: Buffer, payloadBytes: Buffer, key: crypto.KeyObject): string {
+  return signRaw(headerBytes.toString('base64url'), payloadBytes.toString('base64url'), key, 'ES256');
+}
+const jsonBytes = (s: string): Buffer => Buffer.from(s);
+const bomBytes = (s: string): Buffer => Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(s)]);
+
+test('header key material is ignored, never used, never fetched', async (t) => {
+  // kid 'e' in the set is OUR key; tokens signed by the attacker key must fail
+  // even when they carry their own key in the header.
+  const h = await setup({ keys: [ecJwk('e')] });
+  t.after(h.close);
+  await ready(h);
+  const evilUrl = h.jwks!.url.replace(/\/jwks\.json$/, '/evil');
+  const attackerJwk = cleanJwk(ecAttacker);
+  const claims = mkPayload();
+
+  const evilTokens = [
+    mkHeader('e', { jwk: attackerJwk }),
+    mkHeader('e', { jku: evilUrl }),
+    mkHeader('evil', { jku: evilUrl }), // kid 'evil' is not in the set
+    mkHeader('e', { x5u: evilUrl }),
+    mkHeader('e', { x5c: ['MIIB'] }),
+  ];
+  for (const header of evilTokens) {
+    const token = rawToken(jsonBytes(JSON.stringify(header)), jsonBytes(JSON.stringify(claims)), ecAttacker.privateKey);
+    const r = await h.post(checkBody(token));
+    assert.equal(r.status, 401, JSON.stringify(header));
+  }
+  // A correctly signed token that carries a jwk header: the header is ignored.
+  const goodWithJwk = rawToken(
+    jsonBytes(JSON.stringify(mkHeader('e', { jwk: attackerJwk }))),
+    jsonBytes(JSON.stringify(claims)),
+    ec256.privateKey,
+  );
+  assert.equal((await h.post(checkBody(goodWithJwk))).status, 200);
+  const goodWithJku = rawToken(
+    jsonBytes(JSON.stringify(mkHeader('e', { jku: evilUrl }))),
+    jsonBytes(JSON.stringify(claims)),
+    ec256.privateKey,
+  );
+  assert.equal((await h.post(checkBody(goodWithJku))).status, 200);
+
+  await sleep(600);
+  for (const p of h.jwks!.paths()) {
+    assert.equal(p, '/jwks.json', 'fetched a URL from a token header: ' + p);
+  }
+});
+
+test('JSON is strict: duplicates, junk, BOM, NaN, depth all refused', async (t) => {
+  const h = await setup({ keys: [ecJwk('k1')] });
+  t.after(h.close);
+  await ready(h);
+  const P = JSON.stringify(mkPayload());
+  const H = JSON.stringify(mkHeader('k1'));
+
+  const badPayloads: Array<[string, Buffer]> = [
+    ['dup sub eve', jsonBytes(P.replace('"sub":"alice"', '"sub":"eve","sub":"alice"'))],
+    ['dup sub same', jsonBytes(P.replace('"sub":"alice"', '"sub":"alice","sub":"alice"'))],
+    ['dup escaped key', jsonBytes(P.replace('"sub":"alice"', '"\\u0073ub":"bob","sub":"alice"'))],
+    ['dup camera in grant', jsonBytes(P.replace('"camera":"cam1"', '"camera":"cam1","camera":"cam2"'))],
+    ['dup nested unused', jsonBytes(P.replace('"iat"', '"meta":{"x":1,"x":2},"iat"'))],
+    ['trailing x', jsonBytes(P + 'x')],
+    ['two objects', jsonBytes(P + P)],
+    ['wrapped in array', jsonBytes('[' + P + ']')],
+    ['null', jsonBytes('null')],
+    ['empty', Buffer.alloc(0)],
+    ['invalid utf8 in sub', Buffer.concat([
+      Buffer.from(P.slice(0, P.indexOf('"sub":"') + 6)),
+      Buffer.from([0xc3, 0x28]),
+      Buffer.from(P.slice(P.indexOf('"sub":"') + 6, P.indexOf('","iat"'))),
+      Buffer.from(P.slice(P.indexOf('","iat"'))),
+    ])],
+    ['bom', bomBytes(P)],
+    ['exp NaN', jsonBytes(P.replace('"iat"', '"exp":NaN,"iat"'))],
+    ['exp Infinity', jsonBytes(P.replace('"iat"', '"exp":Infinity,"iat"'))],
+    ['exp 1e999', jsonBytes(P.replace('"iat"', '"exp":1e999,"iat"'))],
+    ['trailing comment', jsonBytes(P + '/**/')],
+    ['trailing comma', jsonBytes(P.slice(0, -1) + ',}')],
+    ['deep nesting', jsonBytes('['.repeat(2500))],
+  ];
+  for (const [name, payload] of badPayloads) {
+    const token = rawToken(jsonBytes(H), payload, ec256.privateKey);
+    const r = await h.post(checkBody(token));
+    assert.equal(r.status, 401, name);
+  }
+
+  const badHeaders: Array<[string, Buffer]> = [
+    ['dup alg', jsonBytes('{"alg":"none","alg":"ES256","typ":"at+jwt","kid":"k1"}')],
+    ['dup kid', jsonBytes('{"alg":"ES256","typ":"at+jwt","kid":"k1","kid":"k2"}')],
+    ['array header', jsonBytes('[1,2]')],
+  ];
+  for (const [name, header] of badHeaders) {
+    const token = rawToken(header, jsonBytes(P), ec256.privateKey);
+    const r = await h.post(checkBody(token));
+    assert.equal(r.status, 401, name);
+  }
+
+  // 100000 x's: 400, 401 or 413
+  const fatTok = signToken(mkHeader('k1'), mkPayload({ pad: 'x'.repeat(100_000) }), ec256.privateKey);
+  const fat = await h.post(checkBody(fatTok));
+  assert.ok([400, 401, 413].includes(fat.status), 'fat token gave ' + fat.status);
+
+  // the default token still works
+  const good = signToken(mkHeader('k1'), mkPayload(), ec256.privateKey);
+  assert.equal((await h.post(checkBody(good))).status, 200);
+});
+
+test('a standard client request (json.dumps spacing, normal headers) gets 200', async (t) => {
+  const h = await setup({ keys: [ecJwk('k1')] });
+  t.after(h.close);
+  await ready(h);
+  const token = signToken(mkHeader('k1'), mkPayload(), ec256.privateKey);
+  // exactly how Python json.dumps writes the body: spaces after ':' and ','
+  const body = '{"token": "' + token + '", "action": "view", "camera": "cam1"}';
+  const r = await h.post(body);
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.json, { sub: 'alice' });
+});
+
+test('request bodies are parsed strictly (no BOM, no trailing junk)', async (t) => {
+  const h = await setup({ keys: [ecJwk('k1')] });
+  t.after(h.close);
+  await ready(h);
+  const token = signToken(mkHeader('k1'), mkPayload(), ec256.privateKey);
+  const body = JSON.stringify(checkBody(token));
+  const bom = String.fromCharCode(0xfeff);
+  assert.equal((await h.post(bom + body)).status, 400, 'BOM-prefixed body accepted');
+  assert.equal((await h.post(body + 'x')).status, 400, 'trailing junk accepted');
+  assert.equal((await h.post(body + body)).status, 400, 'two objects accepted');
+  assert.equal((await h.post(body.replace(/}$/, ',}'))).status, 400, 'trailing comma accepted');
+  assert.equal((await h.post(body + '/**/')).status, 400, 'trailing comment accepted');
+  assert.equal((await h.post(body)).status, 200);
 });

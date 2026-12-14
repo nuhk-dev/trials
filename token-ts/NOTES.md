@@ -1,19 +1,17 @@
 # How it stays correct
 
-- Deny by default: every check funnels through one verifyToken; any failure of any rule yields 401.
-- Compact JWS is checked literally: ≤8192 chars, 3 parts, each canonical base64url
-  (alphabet, length%4≠1, unused bits zero); header/payload decoded as fatal UTF-8.
-- A hand-written strict JSON parser rejects trailing junk, bad numbers and any name
-  repeated at any depth (JSON.parse cannot). Objects are built with null prototype.
-- Signature goes to WebCrypto via jose's importJWK; alg selects the scheme (RSASSA-PKCS1-v1_5,
-  ECDSA P-256/SHA-256, Ed25519). Key kind/size/alg/use enforced before import; broken keys and
-  duplicate kids mark that kid unusable without touching the others.
-- Time rules use only the value read from $CLOCK_FILE on every check; 30s leeway applied as
-  specified (exp+30, nbf−30, iat+30, exp−iat≤3600).
-- Keys: fetched at start, refreshed every 5s, retried every 1s on failure; fetch has a 2s
-  deadline, 256KB stream cap, no redirects, strict JSON. Last good set is kept; >20s without
-  a good fetch (or ever) => 503. A 5s refresh is well inside the 6s refusal for removed keys.
-- Unknown kid triggers one shared fetch and the check awaits it, rate-limited to 1/s overall;
-  known-kid checks never await the network, so a hanging key server never blocks them.
-- Grant match: exact action and (exact camera or "*"). HTTP layer: POST /check only,
-  strict body typing (400), fixed 404/405 routing, no per-request disk writes.
+- Deny by default: one verifyToken funnel; any rule failure yields 401.
+- Compact JWS checked literally: ≤8192 chars, 3 canonical base64url parts (alphabet,
+  length%4≠1, unused bits zero); UTF-8 decode is fatal and keeps a BOM (ignoreBOM) to reject it.
+- Hand-written strict JSON parser (header, payload, body) rejects BOM, trailing junk,
+  comments, NaN/Infinity/1e999, over-nesting and any name repeated at any depth (escapes
+  decoded before comparing); JSON.parse can't. Objects get null prototypes.
+- Signature via WebCrypto (jose importJWK); key kind/size/alg/use enforced before import;
+  broken keys and duplicate kids mark only that kid unusable.
+- jku/jwk/x5u/x5c headers are never used: no token URL is fetched, header key material is
+  never trusted; verification uses only the kid's key from the fetched set.
+- Time from $CLOCK_FILE, reread per check; 30s leeway (exp+30, nbf−30, iat+30, ≤3600 life).
+- Keys: 5s refresh, 1s retry, 2s deadline, 256KB cap, no redirects; last good set kept;
+  >20s without a good fetch => 503. Unknown kid: awaited shared fetch, 1/s; a known kid never
+  waits on the network. Grant: exact action + (exact camera or "*").
+- HTTP: unknown path => 404 for any method; /check with non-POST => 405; strict body => 400.

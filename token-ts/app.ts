@@ -160,7 +160,10 @@ function isCanonicalBase64url(s: string): boolean {
 }
 
 function decodeUtf8Strict(bytes: Uint8Array): string {
-  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  // ignoreBOM keeps a leading U+FEFF in the string (the default strips it).
+  // RFC 8259: a JSON text must not begin with a BOM, so leave it in place
+  // for the strict parser to reject.
+  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
 }
 
 function isObject(v: unknown): v is Record<string, unknown> {
@@ -469,7 +472,9 @@ async function handleCheck(app: Required<AppOptions>, store: ReturnType<typeof c
     if (bodyText === null) return sendJson(res, 400, {});
     let body: unknown;
     try {
-      body = JSON.parse(bodyText);
+      // Strict parse of the request body too: no BOM, no trailing junk,
+      // no duplicate names, no over-nesting. Anything else is 400.
+      body = parseJsonStrict(bodyText);
     } catch {
       return sendJson(res, 400, {});
     }
@@ -528,7 +533,9 @@ async function verifyToken(
   const kid = header['kid'];
   if (typeof kid !== 'string' || kid.length === 0) return { status: 401 };
   if ('crit' in header) return { status: 401 };
-  if ('jku' in header || 'jwk' in header || 'x5u' in header || 'x5c' in header) return { status: 401 };
+  // jku, jwk, x5u and x5c are never used: no URL from a token is ever
+  // fetched and key material in the header is never trusted. A token that
+  // merely carries them is judged on its signature under the kid alone.
 
   const claims = checkClaims(payload, now, issuer, audience);
   if (claims === null) return { status: 401 };
@@ -568,12 +575,14 @@ export async function startApp(o: AppOptions): Promise<AppHandle> {
   const server = http.createServer((req, res) => {
     const method = req.method ?? 'GET';
     const path = (req.url ?? '/').split('?')[0];
-    if (method !== 'POST') {
-      sendJson(res, 405, {});
-      return;
-    }
+    // Path first: every unknown path (including "/") is 404 whatever the
+    // method; only /check on a method other than POST is 405.
     if (path !== '/check') {
       sendJson(res, 404, {});
+      return;
+    }
+    if (method !== 'POST') {
+      sendJson(res, 405, {});
       return;
     }
     void handleCheck(app, store, req, res).catch(() => sendJson(res, 401, {}));
