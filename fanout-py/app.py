@@ -41,7 +41,7 @@ PING_INTERVAL = 2.0               # server pings at least every 3 s
 IDLE_TIMEOUT = 10.0               # nothing received (not even pong)
 IDLE_GRACE = 2.0                  # close within 3 s of hitting 10 s
 STALL_TIMEOUT = 10.0              # unfinished HTTP request / upgrade
-SLOW_CLOSE_GRACE = 2.0
+SLOW_CLOSE_GRACE = 1.5            # close frame, then break by 1.5 s (< 2 s)
 SHUTDOWN_GRACE = 1.2
 
 # ------------------------------------------------------------------- globals
@@ -193,7 +193,10 @@ async def handle_conn(
             _http_respond(writer, 200, "OK",
                           {"clients": len(CLIENTS), "dropped": DROPPED})
     elif path == "/ws":
-        if _valid_upgrade(method, headers):
+        if method != "GET":
+            _http_respond(writer, 405, "Method Not Allowed",
+                          {"error": "GET required"}, {"Allow": "GET"})
+        elif _valid_upgrade(method, headers):
             await _run_ws(reader, writer, head)
         else:
             _http_respond(writer, 400, "Bad Request",
@@ -255,6 +258,7 @@ class Client:
         self.pending_b = 0
         self.last_inbound = _now()
         self.shedding = False
+        self.we_closing = False
         self.stopping = False
         self.sender: asyncio.Task[None] | None = None
         self.keeper: asyncio.Task[None] | None = None
@@ -283,6 +287,7 @@ class Client:
     def send_close(self, code: int, reason: str, grace: float = SLOW_CLOSE_GRACE) -> None:
         """Tell the client it is being closed, or break the connection."""
         if self.proto.state is State.OPEN:
+            self.we_closing = True
             self.proto.send_close(code, reason)
             self._write(self._drain_proto())
             self.wake.set()
@@ -295,7 +300,11 @@ class Client:
     # ---- queueing ----
 
     def enqueue(self, msg_json: str, data_len: int) -> None:
-        if self.proto.state is not State.OPEN:
+        # Queue while OPEN, and also while CLOSING (e.g. an idle-keepalive
+        # close is in flight): these messages are waiting for this client,
+        # so they count toward the slow-client limits and must be counted
+        # and shed, never silently discarded (rule 3).
+        if self.proto.state is State.CLOSED:
             return
         self.outbox.append((msg_json, data_len))
         self.pending_n += 1
@@ -320,12 +329,13 @@ class Client:
     async def sender_loop(self) -> None:
         while True:
             while self.outbox:
+                if self.proto.state is not State.OPEN:
+                    return  # close in flight: freeze the queue, keep its depth
                 s, dlen = self.outbox.popleft()
                 self.pending_n -= 1
                 self.pending_b -= dlen
-                if self.proto.state is State.OPEN:
-                    self.proto.send_text(s.encode("utf-8"))
-                    self._write(self._drain_proto())
+                self.proto.send_text(s.encode("utf-8"))
+                self._write(self._drain_proto())
                 try:
                     await self.writer.drain()
                 except (ConnectionError, OSError, RuntimeError):
@@ -361,8 +371,13 @@ class Client:
             for ev in self.proto.events_received():
                 await self._handle_event(ev)
             self._write(self._drain_proto())
-            if self.proto.state is not State.OPEN:
+            if self.proto.state is State.CLOSED:
                 break
+            if self.proto.state is State.CLOSING and not self.we_closing:
+                break  # client-initiated close: echo sent, end
+            # server-initiated close (idle/slow): keep reading so publishes
+            # keep queueing (and can be shed as slow); a silent peer dies
+            # via the hard-close timer below.
         try:
             self.proto.receive_eof()
         except Exception:
@@ -412,6 +427,9 @@ class Client:
             self.send_close(1008, "malformed message")
             return
         if key == "sub":
+            if not TOPIC_RE.match(val):
+                self.send_close(1008, "bad topic")
+                return
             async with PUB_LOCK:
                 last = TOPICS.get(val, 0)
                 if val not in self.subs:

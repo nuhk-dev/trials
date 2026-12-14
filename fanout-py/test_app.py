@@ -237,6 +237,31 @@ def test_http_errors(app: App) -> None:
     assert http(app, "GET", "/publish")[0] == 405
     assert http(app, "POST", "/stats", b"{}")[0] == 405
     assert http(app, "DELETE", "/stats")[0] == 405
+    assert http(app, "POST", "/ws", b"{}")[0] == 405
+
+
+def test_standard_client_json_format(app: App) -> None:
+    """A body exactly as Python json.dumps writes it (spaces after ':' and
+    ','), sent with plain urllib's ordinary headers; the WebSocket side is
+    driven by the standard `websockets` client library."""
+    body = json.dumps({"topic": "std", "data": "a, b: c"})
+    assert body == '{"topic": "std", "data": "a, b: c"}'  # default separators
+    st, obj = http(app, "POST", "/publish", body.encode())
+    assert st == 200 and obj == {"n": 1}
+
+    async def go() -> None:
+        ws = await websockets.connect(f"ws://127.0.0.1:{app.port}/ws")
+        async with ws:
+            hello = json.loads(await asyncio.wait_for(ws.recv(), 5))
+            assert "hello" in hello
+            await ws.send(json.dumps({"sub": "std"}))
+            ack = json.loads(await asyncio.wait_for(ws.recv(), 5))
+            assert ack == {"sub": "std", "last": 1}
+            # L = 1, so exactly the messages above 1 follow: none.
+            publish(app, "std", "second")
+            m = json.loads(await asyncio.wait_for(ws.recv(), 5))
+            assert m == {"topic": "std", "n": 2, "data": "second"}
+    asyncio.run(go())
 
 
 def test_ws_upgrade_required(app: App) -> None:
@@ -410,6 +435,13 @@ def test_malformed_closes_1008(app: App) -> None:
         b'{"sub": 5}',
         b'{"sub": "a", "unsub": "b"}',
         b'"just a string"',
+        # topic must match [a-z0-9.-]{1,60}
+        b'{"sub": "A"}',            # uppercase
+        b'{"sub": ""}',             # empty
+        b'{"sub": "' + b"a" * 61 + b'"}',  # 61 chars, limit is 60
+        b'{"sub": "a\n"}',          # trailing newline (a $-anchored regex trap)
+        b'{"sub": "a b"}',          # space
+        b'{"sub": "a_b"}',          # underscore
     ]
     async def go() -> None:
         for payload in cases:
@@ -605,6 +637,132 @@ def test_slow_client_shed_1013(app: App) -> None:
     assert code == 1013
     status, obj = http(app, "GET", "/stats")
     assert obj["dropped"] >= 1
+    s.close()
+
+
+def sock_txq(local_port: int, remote_port: int) -> int | None:
+    """tx_queue (bytes queued in the kernel send buffer) of the server
+    socket facing remote_port."""
+    for f in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(f) as fh:
+                for line in fh.readlines()[1:]:
+                    p = line.split()
+                    lp = int(p[1].split(":")[1], 16)
+                    rp = int(p[2].split(":")[1], 16)
+                    if lp == local_port and rp == remote_port:
+                        return int(p[4].split(":")[0], 16)
+        except FileNotFoundError:
+            pass
+    return None
+
+
+
+
+def non_reading_client(app: App) -> socket.socket:
+    """Raw WS client with a 4 KB receive buffer, subscribed to 't',
+    having read hello + sub ack; reads nothing afterwards."""
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    s.connect(("127.0.0.1", app.port))
+    key = base64.b64encode(os.urandom(16)).decode()
+    s.sendall(
+        (
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode()
+    )
+    head = b""
+    while b"\r\n\r\n" not in head:
+        chunk = s.recv(4096)
+        assert chunk, "server closed during handshake"
+        head += chunk
+    assert b"101" in head.split(b"\r\n", 1)[0]
+    send_json(s, {"sub": "t"})
+    s.settimeout(3)
+    with contextlib.suppress(OSError):
+        s.recv(65536)  # hello + sub ack
+    s.settimeout(None)
+    return s
+
+
+def scan_ns(buf: bytes) -> list[int]:
+    """Server text frames in buf -> the message n values, in order."""
+    ns: list[int] = []
+    i = 0
+    while i + 2 <= len(buf):
+        b0, b1 = buf[i], buf[i + 1]
+        ln = b1 & 0x7F
+        j = i + 2
+        if ln == 126:
+            ln = struct.unpack(">H", buf[j:j + 2])[0]
+            j += 2
+        elif ln == 127:
+            ln = struct.unpack(">Q", buf[j:j + 8])[0]
+            j += 8
+        if j + ln > len(buf):
+            break
+        if (b0 & 0x0F) == 0x1:
+            try:
+                obj = json.loads(buf[j:j + ln])
+            except Exception:
+                obj = {}
+            if isinstance(obj, dict) and "n" in obj:
+                ns.append(obj["n"])
+        i = j + ln
+    return ns
+
+
+def test_slow_by_count_is_closed(app: App) -> None:
+    """200-byte messages pile up behind a client that does not read.
+    Prefill in batches of 25 until the kernel send queue stops growing:
+    dropped must still be 0. Then 1500 more (300 KB, under the byte
+    limit): within 3 s dropped must be 1, and what the client read is a
+    gap-free prefix."""
+    s = non_reading_client(app)
+    cli_port = s.getsockname()[1]
+
+    prev = -1
+    batches = 0
+    msg = "x" * 200
+    t0 = time.time()
+    while True:
+        for _ in range(25):
+            publish(app, "t", msg)
+        batches += 1
+        q = sock_txq(app.port, cli_port)
+        if q is not None and q == prev:
+            break
+        prev = q
+        assert time.time() - t0 < 90, f"prefill never saturates (txq={q})"
+    status, obj = http(app, "GET", "/stats")
+    assert obj["dropped"] == 0, f"dropped not 0 after prefill: {obj}"
+
+    t1 = time.time()
+    for _ in range(1500):
+        publish(app, "t", msg)
+    dropped = 0
+    while time.time() - t1 < 3:
+        status, obj = http(app, "GET", "/stats")
+        dropped = obj["dropped"]
+        if dropped == 1:
+            break
+        time.sleep(0.05)
+    assert dropped == 1, "never closed"
+
+    s.settimeout(5)
+    data = b""
+    try:
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    except (ConnectionResetError, TimeoutError, socket.timeout, OSError):
+        pass
+    ns = scan_ns(data)
+    assert ns == list(range(1, len(ns) + 1)), f"not a gap-free prefix: {ns[:10]}"
     s.close()
 
 
