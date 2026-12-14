@@ -370,29 +370,77 @@ def parse_sdp(text: str) -> Optional[SdpInfo]:
     return selected
 
 
-def _unsplit(ref: rfc3986.URIReference) -> str:
-    url = ""
-    if ref.scheme:
-        url += ref.scheme + ":"
-    if ref.authority:
-        url += "//" + str(ref.authority)
-    url += ref.path
-    if ref.query is not None:
-        url += "?" + ref.query
-    if ref.fragment is not None:
-        url += "#" + ref.fragment
+def _unsplit(scheme: str, authority: str, path: str, query: Optional[str]) -> str:
+    url = (scheme + ":") if scheme else ""
+    if authority:
+        url += "//" + str(authority)
+    url += path
+    if query:
+        url += "?" + query
     return url
 
 
+def _merge_paths(base: rfc3986.URIReference, relative: str) -> str:
+    """RFC 3986 5.2.3 merge."""
+    if base.authority and not base.path:
+        return "/" + relative
+    if base.path.endswith("/"):
+        return base.path + relative
+    idx = base.path.rfind("/")
+    return base.path[: idx + 1] + relative if idx >= 0 else relative
+
+
+def _remove_dot_segments(path: str) -> str:
+    """RFC 3986 5.2.4."""
+    out: list[str] = []
+    while path:
+        if path.startswith("../"):
+            path = path[3:]
+        elif path.startswith("./"):
+            path = path[2:]
+        elif path.startswith("/./"):
+            path = "/" + path[3:]
+        elif path == "/.":
+            path = "/"
+        elif path.startswith("/../"):
+            path = "/" + path[4:]
+            out.pop() if out else None
+        elif path == "/..":
+            path = "/"
+            out.pop() if out else None
+        elif path in (".", ".."):
+            path = ""
+        else:
+            seg_end = path.find("/", 1)
+            if seg_end == -1:
+                seg_end = len(path)
+            out.append(path[:seg_end])
+            path = path[seg_end:]
+    return "".join(out)
+
+
 def resolve_control(control: str, base: str, fallback: str) -> str:
-    """Resolve an SDP a=control against the base per RFC 3986."""
+    """Resolve an SDP a=control against the base per RFC 3986 (5.2.2)."""
     if control == "*":
         return base
-    ref = rfc3986.uri_reference(control)
-    if ref.scheme:
-        return _unsplit(ref)
     try:
-        return _unsplit(rfc3986.uri_reference(base).resolve(ref))
+        ref = rfc3986.uri_reference(control)
+        if ref.scheme:
+            return _unsplit(
+                ref.scheme, str(ref.authority), _remove_dot_segments(ref.path), ref.query
+            )
+        b = rfc3986.uri_reference(base)
+        if ref.authority:
+            return _unsplit(
+                b.scheme, str(ref.authority), _remove_dot_segments(ref.path), ref.query
+            )
+        if not ref.path:
+            path = b.path
+            query = ref.query if ref.query is not None else b.query
+        else:
+            path = _remove_dot_segments(_merge_paths(b, ref.path))
+            query = ref.query
+        return _unsplit(b.scheme, str(b.authority), path, query)
     except (rfc3986.exceptions.RFC3986Exception, ValueError):
         return fallback
 

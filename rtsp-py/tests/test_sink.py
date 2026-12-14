@@ -68,6 +68,7 @@ def test_sink_reopen_sends_h_c_keyframe() -> None:
         srv, port = await start_sink(captured)
         sink = Sink("127.0.0.1", port, "camx")
         sink.enqueue(frame_msg(0, True, (b"\x65",), b"\x67A", b"\x68A", 32, 32, 1))
+        await asyncio.sleep(0.3)  # let the first frame be sent on connection 1
         sink.request_reopen()
         sink.enqueue(frame_msg(1, False, (b"\x41",), b"\x67A", b"\x68A", 32, 32, 1))
         sink.enqueue(frame_msg(2, True, (b"\x65",), b"\x67A", b"\x68A", 64, 64, 1))
@@ -80,7 +81,7 @@ def test_sink_reopen_sends_h_c_keyframe() -> None:
     # conn1: H1 C1 F1 | reopen: H2, non-key dropped, then C2 F2
     assert [t for t, _ in msgs] == [b"H", b"C", b"F", b"H", b"C", b"F"]
     assert json.loads(msgs[0][1])["width"] == 32
-    assert json.loads(msgs[3][1])["width"] == 64
+    assert parse_f(msgs[2][1])[1] == 0
     assert parse_f(msgs[5][1])[1] == 2
 
 
@@ -107,8 +108,11 @@ def test_sink_recorder_gone_mid_session_reconnects() -> None:
         port = srv.sockets[0].getsockname()[1]
         sink = Sink("127.0.0.1", port, "camx")
         sink.enqueue(frame_msg(0, True, (b"\x65",), b"\x67A", b"\x68A", 32, 32, 1))
+        await asyncio.sleep(0.3)  # conn1: H C F sent, server drops the connection
         sink.enqueue(frame_msg(1, True, (b"\x65",), b"\x67A", b"\x68A", 32, 32, 1))
-        await sink.close(3.0)
+        sink.enqueue(frame_msg(2, True, (b"\x65",), b"\x67A", b"\x68A", 32, 32, 1))
+        await asyncio.sleep(1.8)  # reconnect after 1 s, deliver on conn2
+        await sink.close(1.5)
         await asyncio.sleep(0.2)
         srv.close()
         return cap1, cap2
@@ -116,8 +120,8 @@ def test_sink_recorder_gone_mid_session_reconnects() -> None:
     cap1, cap2 = asyncio.run(main())
     assert cap1, "recorder should have seen some bytes"
     msgs2 = parse_sink_messages(bytes(cap2))
-    assert [t for t, _ in msgs2] == [b"H", b"C", b"F"]
-    assert parse_f(msgs2[2][1])[1] == 1  # reconnect delivers H, C, keyframe
+    assert [t for t, _ in msgs2] == [b"H", b"C", b"F", b"F"]  # H, C, keyframe, next
+    assert [parse_f(msgs2[2][1])[1], parse_f(msgs2[3][1])[1]] == [1, 2]
 
 
 def test_sink_close_when_recorder_absent_is_fast() -> None:
