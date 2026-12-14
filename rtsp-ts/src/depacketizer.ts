@@ -96,13 +96,16 @@ export class Depacketizer {
       this.h.onUnreadable('unreadable RTP');
       return;
     }
-    if (r.pt !== this.pt) return;
+    // The session's SSRC is the first RTP packet's; packets of another payload
+    // type are ignored, packets of another SSRC are ignored.
     if (this.ssrc === null) this.ssrc = r.ssrc;
     else if (r.ssrc !== this.ssrc) return;
+    if (r.pt !== this.pt) return;
     this.lastRtpAt = Date.now();
 
+    let f = this.cur;
     if (this.expectedSeq === null) {
-      this.startFrame(r.timestamp);
+      f = this.startFrame(r.timestamp);
     } else {
       const d = (r.seq - this.expectedSeq) & 0xffff;
       if (d !== 0) {
@@ -113,29 +116,32 @@ export class Depacketizer {
           this.dropping = true;
           this.cur = null;
         }
-        this.startFrame(r.timestamp);
-        this.cur.lost = true;
+        f = this.startFrame(r.timestamp);
+        f.lost = true;
       } else if (this.cur === null) {
-        this.startFrame(r.timestamp);
+        f = this.startFrame(r.timestamp);
       } else if (r.timestamp !== this.cur.ts) {
         // Frame boundary: the previous frame is complete when a packet with a
         // different timestamp arrives.
         this.finalize(this.cur);
-        this.startFrame(r.timestamp);
+        f = this.startFrame(r.timestamp);
+      } else {
+        f = this.cur;
       }
     }
     this.expectedSeq = (r.seq + 1) & 0xffff;
-    this.appendPayload(this.cur, r.payload);
+    this.appendPayload(f, r.payload);
     if (r.marker) {
-      this.cur.complete = true;
-      this.finalize(this.cur);
-      this.cur = null;
+      f.complete = true;
+      this.finalize(f);
     }
   }
 
-  private startFrame(ts: number): void {
-    this.cur = { ts, tsUw: this.unwrapped(ts), nals: [], key: false, complete: false, lost: false };
+  private startFrame(ts: number): CurFrame {
+    const f: CurFrame = { ts, tsUw: this.unwrapped(ts), nals: [], key: false, complete: false, lost: false };
+    this.cur = f;
     this.fua = null;
+    return f;
   }
 
   // 32-bit timestamps wrap; keep a rollover count so unwrapped values compare.

@@ -71,6 +71,8 @@ export function encodeSps(o: SpsOptions): Buffer {
   bw.ue(0); // pic_order_cnt_type
   bw.ue(o.log2MaxFrameNumMinus4);
   bw.ue(o.ppsId);
+  bw.ue(o.picWidthInMbs); // pic_width_in_mbs_minus1
+  bw.ue(o.picHeightInMapUnits); // pic_height_in_map_units_minus1
   bw.u1(o.frameMbsOnly ? 1 : 0);
   if (!o.frameMbsOnly) bw.u1(0); // mb_adaptive_frame_field_flag
   if (high) bw.u1(1); // direct_8x8_inference_flag (present for High-family)

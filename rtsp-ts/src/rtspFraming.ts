@@ -26,12 +26,19 @@ const MAX_BODY_BYTES = 16 * 1024 * 1024;
 export class RtspStreamParser {
   private buf: Buffer = Buffer.alloc(0);
   private dead = false;
+  private onMessage: (m: RtspMessage) => void;
+  private onInterleaved: (channel: number, payload: Buffer) => void;
+  private onUnreadable: (why: string) => void;
 
   constructor(
-    private onMessage: (m: RtspMessage) => void,
-    private onInterleaved: (channel: number, payload: Buffer) => void,
-    private onUnreadable: (why: string) => void,
-  ) {}
+    onMessage: (m: RtspMessage) => void,
+    onInterleaved: (channel: number, payload: Buffer) => void,
+    onUnreadable: (why: string) => void,
+  ) {
+    this.onMessage = onMessage;
+    this.onInterleaved = onInterleaved;
+    this.onUnreadable = onUnreadable;
+  }
 
   isDead(): boolean {
     return this.dead;

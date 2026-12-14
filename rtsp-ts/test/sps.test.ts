@@ -48,7 +48,7 @@ test('interlaced height and no crop', () => {
     ppsId: 0,
     frameMbsOnly: false,
     picWidthInMbs: 21, // 352
-    picHeightInMapUnits: 17, // 2 * 18 * 16 = 288
+    picHeightInMapUnits: 8, // 2 * 9 * 16 = 288
   };
   const nal = encodeSps(o);
   assert.deepEqual(spsFrameSize(nal), { width: 352, height: 288 });

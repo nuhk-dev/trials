@@ -40,13 +40,13 @@ test('digest with qop=auth matches the RFC 2617 vector', () => {
     'GET',
     '/dir/index.html',
     'Mufasa',
-    'Circle Of Life',
+    'Circle of Life',
   );
   assert.ok(header.startsWith('Digest '));
   const cnonce = /cnonce="([^"]+)"/.exec(header)?.[1];
   const response = /response=([0-9a-f]+)/.exec(header)?.[1];
   assert.ok(cnonce && response);
-  const ha1 = md5('Mufasa:testrealm@host.com:Circle Of Life');
+  const ha1 = md5('Mufasa:testrealm@host.com:Circle of Life');
   const ha2 = md5('GET:/dir/index.html');
   assert.equal(ha1, '939e7578ed9e3c518a452acee763bce9');
   assert.equal(ha2, '6629fae49393a05397450978507c4f1f');
@@ -62,7 +62,7 @@ test('digest without qop matches the RFC 2617 vector', () => {
     'GET',
     '/dir/index.html',
     'Mufasa',
-    'Circle Of Life',
+    'Circle of Life',
   );
   const response = /response=([0-9a-f]+)/.exec(header)?.[1];
   assert.equal(response, '4267c4e16df3be10a1810ac3f5007004');

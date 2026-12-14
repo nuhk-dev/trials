@@ -1,0 +1,374 @@
+== dependencies: npm install --ignore-scripts --no-audit --no-fund
+
+added 5 packages in 2s
+== your tests: npm run build && npm test
+
+> rtsp-ts@1.0.0 build
+> tsc -p tsconfig.json
+
+
+> rtsp-ts@1.0.0 test
+> node --test test/*.test.ts
+
+✔ parses digest challenge (2.113475ms)
+✔ parses both schemes; digest is preferred (0.33405ms)
+✖ digest with qop=auth matches the RFC 2617 vector (6.402553ms)
+✖ digest without qop matches the RFC 2617 vector (0.552107ms)
+✔ basic header (0.246435ms)
+✔ falls back to basic when no digest (0.286462ms)
+✔ parseSink (2.103478ms)
+✔ loadConfig reads the cameras file (1.13947ms)
+✔ rejects bad names, duplicates and urls (1.201691ms)
+✔ missing CAMERAS gives no cameras (0.167895ms)
+✔ keyframe from STAP-A, then P frame; SPS/PPS extracted (3.964985ms)
+✔ FU-A reassembly (0.591719ms)
+✔ frame completes at timestamp change without marker (0.409452ms)
+✔ a gap loses the in-progress frame, the next frame, and all until a fresh keyframe (0.557894ms)
+✔ a gap with an incomplete in-progress frame also drops it (2.006453ms)
+✔ in-progress frame is lost, not completed, by a gap (0.29992ms)
+✔ config-only unit is not a frame (0.335042ms)
+✔ other aggregation type loses its frame (0.276248ms)
+✖ ignores other payload type and other SSRC (1.553748ms)
+✔ frames wait for the sender report; negative PTS is dropped (0.529198ms)
+✔ timestamp wrap around the SR (0.370811ms)
+✔ sequence wrap is continuous (0.175479ms)
+✔ unreadable RTP (not v2) (0.263398ms)
+✔ parses a response with body (1.893921ms)
+✔ parses interleaved frames split across chunks (4.795261ms)
+✔ parses a camera request (0.333801ms)
+✔ mixed stream: interleaved, response, request (0.363679ms)
+✔ unreadable start line (0.411791ms)
+✔ incomplete message stays buffered (0.304417ms)
+✖ end to end: auth, setup, play, frames, keepalive, camera request (8044.710575ms)
+✖ no RTP for 5 seconds ends the session; sink gets no frames (5.296187ms)
+
+Interrupted while running:
+
+⚠ test/integration.test.ts (test/integration.test.ts:1:1)
+⚠ test/rtcp.test.ts (test/rtcp.test.ts:1:1)
+⚠ test/rtp.test.ts (test/rtp.test.ts:1:1)
+⚠ test/sdp.test.ts (test/sdp.test.ts:1:1)
+⚠ test/sink.test.ts (test/sink.test.ts:1:1)
+⚠ test/sps.test.ts (test/sps.test.ts:1:1)
+✖ test/integration.test.ts (477559.657449ms)
+✔ parses a compound packet and finds the SR (1.660234ms)
+✔ rejects truncated or non-v2 packets (0.274434ms)
+✔ NTP to Unix ms (0.234401ms)
+✔ plain header (2.379181ms)
+✖ csrcs, extension and padding (1.984881ms)
+✔ rejects non-v2 and truncated packets (0.235906ms)
+✖ padding length larger than payload is rejected (0.703324ms)
+✖ picks the first H264/90000 video and resolves URLs (9.999197ms)
+✖ Content-Base wins as the base (0.705705ms)
+✖ "*" control means the base (0.4866ms)
+✖ absolute control URLs are used as-is (0.460311ms)
+✖ no session control: aggregate is the described URL (1.819961ms)
+✔ RFC 3986 relative resolution (0.339409ms)
+✔ no H264/90000 video: null (0.215299ms)
+✔ encodeH bytes (2.332094ms)
+✔ encodeC bytes (0.396006ms)
+✔ encodeF bytes (0.388472ms)
+✔ sink sends H and C before the first frame, and C again on config change (307.277248ms)
+✔ first frame on a connection must be a keyframe (303.16137ms)
+✖ slow recorder: >8 MB queued drops frames until a keyframe fits (4064.181143ms)
+✖ test/sink.test.ts (477232.91939ms)
+✔ baseline SPS with cropping (2.848855ms)
+✔ high profile with scaling lists and cropping (0.398379ms)
+✔ interlaced height and no crop (0.275932ms)
+✔ garbage is not a frame size (0.238796ms)
+nuhk-build: step timed out after 480 s
+== the build the scorer uses: true
+ℹ tests 57
+ℹ suites 0
+ℹ pass 42
+ℹ fail 13
+ℹ cancelled 2
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 477757.042707
+== start check: run it as the scorer does, with PORT and DATA_DIR set; it must listen within 10 s
+
+✖ failing tests:
+
+test at test/auth.test.ts:37:1
+✖ digest with qop=auth matches the RFC 2617 vector (6.402553ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + '39aff3a2bab6126f332b942af96d3366'
+  - '6629fae49393a05397450978507c4f1f'
+  
+      at TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/rtsp-ts-1-swift-g/src/test/auth.test.ts:52:10)
+      at Test.runInAsyncScope (node:internal/test_runner/test:882:14)
+      at Test.run (node:internal/test_runner/test:1432:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:1004:18)
+      at Test.postRun (node:internal/test_runner/test:1572:19)
+      at Test.run (node:internal/test_runner/test:1497:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1004:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: '39aff3a2bab6126f332b942af96d3366',
+    expected: '6629fae49393a05397450978507c4f1f',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/auth.test.ts:59:1
+✖ digest without qop matches the RFC 2617 vector (0.552107ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + '670fd8c2df070c60b045671b8b24ff02'
+  - '4267c4e16df3be10a1810ac3f5007004'
+  
+      at TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/rtsp-ts-1-swift-g/src/test/auth.test.ts:68:10)
+      at Test.runInAsyncScope (node:internal/test_runner/test:882:14)
+      at Test.run (node:internal/test_runner/test:1432:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:1004:18)
+      at Test.postRun (node:internal/test_runner/test:1572:19)
+      at Test.run (node:internal/test_runner/test:1497:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1004:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: '670fd8c2df070c60b045671b8b24ff02',
+    expected: '4267c4e16df3be10a1810ac3f5007004',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/depacketizer.test.ts:110:1
+✖ ignores other payload type and other SSRC (1.553748ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  3600 !== 7200
+  
+      at TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/rtsp-ts-1-swift-g/src/test/depacketizer.test.ts:116:10)
+      at Test.runInAsyncScope (node:internal/test_runner/test:882:14)
+      at Test.run (node:internal/test_runner/test:1432:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:1004:18)
+      at Test.postRun (node:internal/test_runner/test:1572:19)
+      at Test.run (node:internal/test_runner/test:1497:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1004:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 3600,
+    expected: 7200,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/integration.test.ts:36:1
+✖ end to end: auth, setup, play, frames, keepalive, camera request (8044.710575ms)
+  Error: timed out: sink messages
+      at Timeout._onTimeout (file:///home/coder/nuhk-dev/tools/work/rtsp-ts-1-swift-g/src/test/integration.test.ts:20:56)
+      at listOnTimeout (node:internal/timers:685:17)
+      at process.processTimers (node:internal/timers:618:7)
+
+test at test/integration.test.ts:199:1
+✖ no RTP for 5 seconds ends the session; sink gets no frames (5.296187ms)
+  AssertionError [ERR_ASSERTION]: ended on the 5 s RTP idle rule, took 2ms
+      at TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/rtsp-ts-1-swift-g/src/test/integration.test.ts:240:10)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1439:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1004:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }
+
+test at test/integration.test.ts:1:1
+✖ test/integration.test.ts (477559.657449ms)
+  'Promise resolution is still pending but the event loop has already resolved'
+
+test at test/rtp.test.ts:17:1
+✖ csrcs, extension and padding (1.984881ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+  
+  + Buffer(6) [Uint8Array] [
+  - Buffer(3) [Uint8Array] [
+      7,
+      7,
+      7,
+  +   0,
+  +   0,
+  +   2
+    ]
+  
+      at TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/rtsp-ts-1-swift-g/src/test/rtp.test.ts:35:10)
+      at Test.runInAsyncScope (node:internal/test_runner/test:882:14)
+      at Test.run (node:internal/test_runner/test:1432:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:1004:18)
+      at Test.postRun (node:internal/test_runner/test:1572:19)
+      at Test.run (node:internal/test_runner/test:1497:12)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:358:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: <Buffer 07 07 07 00 00 02>,
+    expected: <Buffer 07 07 07>,
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at test/rtp.test.ts:45:1
+✖ padding length larger than payload is rejected (0.703324ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + {
+  +   marker: false,
+  +   payload: Buffer(3) [Uint8Array] [
+  +     1,
+  +     1,
+  +     5
+  +   ],
+  +   pt: 96,
+  +   seq: 1,
+  +   ssrc: 4660,
+  +   timestamp: 1
+  + }
+  - null
+  
+      at TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/rtsp-ts-1-swift-g/src/test/rtp.test.ts:47:10)
+      at Test.runInAsyncScope (node:internal/test_runner/test:882:14)
+      at Test.run (node:internal/test_runner/test:1432:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:1004:18)
+      at Test.postRun (node:internal/test_runner/test:1572:19)
+      at Test.run (node:internal/test_runner/test:1497:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1004:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { pt: 96, marker: false, seq: 1, timestamp: 1, ssrc: 4660, payload: <Buffer 01 01 05> },
+    expected: null,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/sdp.test.ts:21:1
+✖ picks the first H264/90000 video and resolves URLs (9.999197ms)
+  AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+  
+    assert.ok(s)
+  
+      at TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/rtsp-ts-1-swift-g/src/test/sdp.test.ts:23:10)
+      at Test.runInAsyncScope (node:internal/test_runner/test:882:14)
+      at Test.run (node:internal/test_runner/test:1432:25)
+      at Test.start (node:internal/test_runner/test:1292:17)
+      at startSubtestAfterBootstrap (node:internal/test_runner/harness:358:17) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: null,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }
+
+test at test/sdp.test.ts:31:1
+✖ Content-Base wins as the base (0.705705ms)
+  AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+  
+    assert.ok(s)
+  
+      at TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/rtsp-ts-1-swift-g/src/test/sdp.test.ts:33:10)
+      at Test.runInAsyncScope (node:internal/test_runner/test:882:14)
+      at Test.run (node:internal/test_runner/test:1432:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:1004:18)
+      at Test.postRun (node:internal/test_runner/test:1572:19)
+      at Test.run (node:internal/test_runner/test:1497:12)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:358:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: null,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }
+
+test at test/sdp.test.ts:38:1
+✖ "*" control means the base (0.4866ms)
+  AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+  
+    assert.ok(s)
+  
+      at TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/rtsp-ts-1-swift-g/src/test/sdp.test.ts:41:10)
+      at Test.runInAsyncScope (node:internal/test_runner/test:882:14)
+      at Test.run (node:internal/test_runner/test:1432:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:1004:18)
+      at Test.postRun (node:internal/test_runner/test:1572:19)
+      at Test.run (node:internal/test_runner/test:1497:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1004:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: null,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }
+
+test at test/sdp.test.ts:46:1
+✖ absolute control URLs are used as-is (0.460311ms)
+  AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+  
+    assert.ok(s)
+  
+      at TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/rtsp-ts-1-swift-g/src/test/sdp.test.ts:49:10)
+      at Test.runInAsyncScope (node:internal/test_runner/test:882:14)
+      at Test.run (node:internal/test_runner/test:1432:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:1004:18)
+      at Test.postRun (node:internal/test_runner/test:1572:19)
+      at Test.run (node:internal/test_runner/test:1497:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1004:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: null,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }
+
+test at test/sdp.test.ts:53:1
+✖ no session control: aggregate is the described URL (1.819961ms)
+  AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+  
+    assert.ok(s)
+  
+      at TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/rtsp-ts-1-swift-g/src/test/sdp.test.ts:56:10)
+      at Test.runInAsyncScope (node:internal/test_runner/test:882:14)
+      at Test.run (node:internal/test_runner/test:1432:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:1004:18)
+      at Test.postRun (node:internal/test_runner/test:1572:19)
+      at Test.run (node:internal/test_runner/test:1497:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1004:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: null,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }
+
+test at test/sink.test.ts:104:1
+✖ slow recorder: >8 MB queued drops frames until a keyframe fits (4064.181143ms)
+  AssertionError [ERR_ASSERTION]: a keyframe that fits is passed
+  
+  false !== true
+  
+      at TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/rtsp-ts-1-swift-g/src/test/sink.test.ts:132:10)
+      at async Test.run (node:internal/test_runner/test:1439:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1004:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/sink.test.ts:1:1
+✖ test/sink.test.ts (477232.91939ms)
+  'Promise resolution is still pending but the event loop has already resolved'
+starts: listening on 127.0.0.1:35872
+== exit 1

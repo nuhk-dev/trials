@@ -102,8 +102,12 @@ test('first frame on a connection must be a keyframe', async () => {
 });
 
 test('slow recorder: >8 MB queued drops frames until a keyframe fits', async () => {
-  // Server accepts but never reads: kernel buffer fills, the queue grows.
-  const server = net.createServer(() => {});
+  // Server accepts but keeps the socket paused: the queue grows.
+  const peer: { s: net.Socket | null } = { s: null };
+  const server = net.createServer((s) => {
+    peer.s = s;
+    s.pause();
+  });
   await listen(server);
   const sink = new RecorderSink('cam-1', { host: '127.0.0.1', port: (server.address() as { port: number }).port });
   sink.setEpoch(1);
@@ -112,15 +116,23 @@ test('slow recorder: >8 MB queued drops frames until a keyframe fits', async () 
   const big = Buffer.alloc(300 * 1024, 7);
   assert.equal(sink.sendFrame(true, 0, [big]), true);
   let i = 1;
-  for (; sink.waitingBytes() <= 8 * 1024 * 1024 && i < 200; i++) {
+  for (; sink.waitingBytes() <= 8 * 1024 * 1024 && i < 300; i++) {
     sink.sendFrame(i % 50 === 0, i * 3600, [big]);
   }
-  assert.ok(i < 200, 'the queue grew past 8 MB');
-  // Over the limit: frames are dropped until a keyframe that fits.
+  assert.ok(i < 300, 'the queue grew past 8 MB');
+  // Over the limit: frames are dropped (queued and incoming).
   assert.equal(sink.sendFrame(false, 1000, [big]), false);
-  assert.equal(sink.sendFrame(false, 1001, [big]), false);
+  // The recorder starts consuming: now a keyframe fits.
+  peer.s?.on('data', () => {});
+  peer.s?.resume();
+  for (let w = 0; w < 200 && sink.waitingBytes() > 8 * 1024 * 1024; w++) {
+    await new Promise((res) => setTimeout(res, 20));
+  }
+  assert.ok(sink.waitingBytes() <= 8 * 1024 * 1024, 'the recorder drained below the limit');
+  assert.equal(sink.sendFrame(false, 1001, [big]), false, 'non-key frames wait for a keyframe');
   assert.equal(sink.sendFrame(true, 1002, [big]), true, 'a keyframe that fits is passed');
   assert.equal(sink.sendFrame(false, 1003, [big]), true, 'after a passing keyframe, frames pass again');
   sink.close();
+  peer.s?.destroy();
   server.close();
 });

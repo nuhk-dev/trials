@@ -52,6 +52,7 @@ export class CameraSession {
   private ended = false;
   private dims: { width: number; height: number } | null = null;
   passedFrames = false;
+  endReason = '';
   private settle: (v: boolean) => void = () => {};
   private done: Promise<boolean>;
 
@@ -86,6 +87,7 @@ export class CameraSession {
   private end(why: string): void {
     if (this.ended) return;
     this.ended = true;
+    this.endReason = why;
     for (const p of this.pending.values()) {
       clearTimeout(p.timer);
       p.reject(new SessionEnd(why));

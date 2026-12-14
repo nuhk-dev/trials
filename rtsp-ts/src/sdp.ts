@@ -1,5 +1,28 @@
 // SDP stream selection (sdp-transform) and RFC 3986 control-URL resolution.
-import { parse } from 'sdp-transform';
+import sdpTransform from 'sdp-transform';
+
+interface RtpMapEntry {
+  payload: number;
+  codec: string;
+  clockrate: number;
+}
+
+interface FmtpEntry {
+  payload: number;
+  config: string;
+}
+
+interface MediaLike {
+  type?: string;
+  control?: string;
+  rtpmap?: RtpMapEntry | RtpMapEntry[];
+  fmtp?: FmtpEntry | FmtpEntry[];
+}
+
+interface SdpLike {
+  control?: string;
+  media?: MediaLike[];
+}
 
 export interface StreamInfo {
   pt: number;
@@ -19,9 +42,9 @@ export function pickStream(
   contentBase?: string,
   contentLocation?: string,
 ): StreamInfo | null {
-  let parsed: ReturnType<typeof parse>;
+  let parsed: SdpLike;
   try {
-    parsed = parse(sdpText);
+    parsed = sdpTransform.parse(sdpText) as unknown as SdpLike;
   } catch {
     return null;
   }
@@ -42,7 +65,7 @@ export function pickStream(
           : /^rtsp:\/\//i.test(rawControl)
             ? rawControl
             : resolveUrl(base, rawControl);
-    const sessionControl = (parsed as { control?: string }).control;
+    const sessionControl = parsed.control;
     const aggregate =
       sessionControl === undefined
         ? describedUrl

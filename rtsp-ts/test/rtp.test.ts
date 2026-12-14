@@ -17,7 +17,7 @@ test('plain header', () => {
 test('csrcs, extension and padding', () => {
   const parts: Buffer[] = [];
   const head = Buffer.alloc(12 + 8 + 12);
-  head[0] = 0x80 | 0x10 | 0x02; // X=1, CC=2
+  head[0] = 0x80 | 0x20 | 0x10 | 0x02; // P=1, X=1, CC=2
   head[1] = 96;
   head.writeUInt16BE(1, 2);
   head.writeUInt32BE(5, 4);
@@ -44,5 +44,6 @@ test('rejects non-v2 and truncated packets', () => {
 
 test('padding length larger than payload is rejected', () => {
   const b = Buffer.concat([mkRtp(1, 1, false, Buffer.from([0x05])).subarray(0, 12), Buffer.from([1, 1, 5])]);
+  b[0] = 0xa0; // padding flag
   assert.equal(parseRtp(b), null);
 });

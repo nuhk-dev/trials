@@ -6,8 +6,8 @@
   one socket; responses matched by CSeq; camera requests get 501; anything
   unparseable ends the session.
 - sdp-transform (MIT) parses SDP; control/aggregate resolved per RFC 3986;
-  h264-interp-utils (MIT) gives SPS frame size after cropping; RFC 2617
-  digest(Basic fallback) with stale=one resend; keepalive at timeout/3.
+  SPS frame size (7.3.2.1.1 walk with crop, after checking libraries: none fit);
+  RFC 2617 digest(Basic fallback) with stale=one resend; keepalive at timeout/3.
 - depacketizer builds units per RTP timestamp, closes at marker or timestamp
   change, extracts SPS/PPS, and applies loss: a gap kills the in-progress and
   next frame and drops frames until a not-lost keyframe; keyframes are type 5.
