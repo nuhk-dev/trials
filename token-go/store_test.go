@@ -49,7 +49,7 @@ func TestFetchFailuresKeepLastGood(t *testing.T) {
 		{"500", http.StatusInternalServerError, nil},
 		{"non-JSON", http.StatusOK, []byte(`not json`)},
 		{"no keys array", http.StatusOK, []byte(`{"nokeys":[]}`)},
-		{"non-object keys", http.StatusOK, []byte(`{"keys":[1,2]}`)},
+		{"keys not array", http.StatusOK, []byte(`{"keys":"x"}`)},
 		{"oversized", http.StatusOK, []byte(`{"keys":[]}` + strings.Repeat("x", maxJWKSSet))},
 	}
 	for _, c := range cases {
@@ -61,6 +61,18 @@ func TestFetchFailuresKeepLastGood(t *testing.T) {
 	// The last good set is still in use.
 	if got := f.checkValid(f.ecKey); got != http.StatusOK {
 		t.Fatalf("after failures: got %d, want 200", got)
+	}
+	// Non-object entries are skipped individually, not the whole set; the
+	// resulting (here empty) set is the new good set.
+	f.ks.publishRaw(http.StatusOK, []byte(`{"keys":["junk",null,17,[1],{"kty":"bogus"}]}`))
+	if !f.store.fetch() {
+		t.Fatal("fetch with skippable entries reported failure")
+	}
+	if f.store.stale() {
+		t.Fatal("store stale after a good fetch of a set with only skippable entries")
+	}
+	if got := f.checkValid(f.ecKey); got != http.StatusUnauthorized {
+		t.Fatalf("after skipping all entries: got %d, want 401", got)
 	}
 }
 

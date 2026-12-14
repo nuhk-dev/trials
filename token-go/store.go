@@ -31,13 +31,23 @@ const (
 	keyUnknown
 )
 
+// storedKey is one parsed JWK plus the raw JSON object it came from. Key
+// rules are checked against the raw fields so that non-string values
+// (a numeric "use", say) are caught exactly.
+type storedKey struct {
+	k   jwk.Key
+	raw map[string]any
+	kid string
+	alg string // stated "alg", "" when the key states none
+}
+
 type store struct {
 	url     string
 	client  *http.Client
 	fetchMu sync.Mutex
 
 	mu       sync.RWMutex
-	set      jwk.Set
+	keys     []storedKey
 	lastGood time.Time
 
 	kidMu        sync.Mutex
@@ -101,21 +111,23 @@ func (s *store) fetch() bool {
 	if err != nil || len(data) > maxJWKSSet {
 		return false
 	}
-	set, ok := parseJWKSet(data)
+	keys, ok := parseJWKSet(data)
 	if !ok {
 		return false
 	}
 	s.mu.Lock()
-	s.set = set
+	s.keys = keys
 	s.lastGood = time.Now()
 	s.mu.Unlock()
 	return true
 }
 
-// parseJWKSet strictly parses a JSON Web Key Set: one JSON object with no
-// repeated names and a "keys" array. A key that cannot be parsed is skipped;
-// it does not stop the others being used.
-func parseJWKSet(data []byte) (jwk.Set, bool) {
+// parseJWKSet parses a JSON Web Key Set: one JSON object with no repeated
+// names and a "keys" array. Each entry is screened on its own; an entry that
+// is not an object, breaks the basic key rules, or cannot be parsed is
+// skipped — it never stops the others from being used. Duplicate kids are
+// kept (the kid becomes unusable).
+func parseJWKSet(data []byte) ([]storedKey, bool) {
 	v, err := parseJSONStrict(data)
 	if err != nil {
 		return nil, false
@@ -128,25 +140,51 @@ func parseJWKSet(data []byte) (jwk.Set, bool) {
 	if !ok {
 		return nil, false
 	}
-	set := jwk.NewSet()
+	keys := make([]storedKey, 0, len(raw))
 	for _, item := range raw {
 		kobj, ok := item.(map[string]any)
 		if !ok {
-			return nil, false
+			continue // not a JSON object
+		}
+		if !screenJWK(kobj) {
+			continue
 		}
 		kb, err := json.Marshal(kobj)
 		if err != nil {
-			return nil, false
+			continue
 		}
 		k, err := jwk.ParseKey(kb)
 		if err != nil {
 			continue
 		}
-		if err := set.AddKey(k); err != nil {
-			return nil, false
+		kid, _ := kobj["kid"].(string)
+		alg, _ := kobj["alg"].(string)
+		keys = append(keys, storedKey{k: k, raw: kobj, kid: kid, alg: alg})
+	}
+	return keys, true
+}
+
+// screenJWK rejects entries the key rules never allow as usable: a missing
+// kty, non-string common fields, a stated use that is not "sig". Skipping
+// such an entry is the same as refusing every token under its kid.
+func screenJWK(obj map[string]any) bool {
+	kt, ok := obj["kty"].(string)
+	if !ok || (kt != "RSA" && kt != "EC" && kt != "OKP" && kt != "oct") {
+		return false
+	}
+	for _, name := range []string{"kid", "alg", "crv"} {
+		if v, has := obj[name]; has {
+			if _, ok := v.(string); !ok {
+				return false
+			}
 		}
 	}
-	return set, true
+	if v, has := obj["use"]; has {
+		if u, ok := v.(string); !ok || u != "sig" {
+			return false
+		}
+	}
+	return true
 }
 
 // stale reports whether there has been no good fetch within stalenessLimit
@@ -154,7 +192,7 @@ func parseJWKSet(data []byte) (jwk.Set, bool) {
 func (s *store) stale() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.set == nil || time.Since(s.lastGood) > stalenessLimit
+	return s.keys == nil || time.Since(s.lastGood) > stalenessLimit
 }
 
 // lookup finds the usable key for kid under alg. A kid with two keys is
@@ -162,18 +200,18 @@ func (s *store) stale() bool {
 func (s *store) lookup(kid, alg string) (any, int) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.set == nil {
+	if s.keys == nil {
 		return nil, keyUnknown
 	}
 	n := 0
 	var pub any
-	for i := 0; i < s.set.Len(); i++ {
-		k, ok := s.set.Key(i)
-		if !ok || k.KeyID() != kid {
+	for i := range s.keys {
+		sk := s.keys[i]
+		if sk.kid != kid {
 			continue
 		}
 		n++
-		if p, ok := usableKeyFor(k, alg); ok {
+		if p, ok := usableKeyFor(sk, alg); ok {
 			pub = p
 		}
 	}
@@ -189,26 +227,23 @@ func (s *store) lookup(kid, alg string) (any, int) {
 }
 
 // usableKeyFor checks a key against the rules for alg: the key must be of
-// the kind alg needs, state use "sig" if it states one, and state alg itself
-// only if it is the same.
-func usableKeyFor(k jwk.Key, alg string) (any, bool) {
-	if k.KeyID() == "" {
+// the kind alg needs (RSA of at least 2048 bits; EC on P-256; OKP Ed25519),
+// and a stated alg must be the same. use was already screened to "sig".
+func usableKeyFor(sk storedKey, alg string) (any, bool) {
+	if sk.kid == "" {
 		return nil, false
 	}
-	if a := k.Algorithm(); a != nil && a.String() != "" && a.String() != alg {
+	if sk.alg != "" && sk.alg != alg {
 		return nil, false
 	}
-	if u := k.KeyUsage(); u != "" && u != "sig" {
-		return nil, false
-	}
-	kt := k.KeyType().String()
+	kt, _ := sk.raw["kty"].(string)
 	switch alg {
 	case "RS256":
 		if kt != "RSA" {
 			return nil, false
 		}
 		var pk rsa.PublicKey
-		if err := k.Raw(&pk); err != nil {
+		if err := sk.k.Raw(&pk); err != nil {
 			return nil, false
 		}
 		if pk.Size()*8 < 2048 {
@@ -219,11 +254,17 @@ func usableKeyFor(k jwk.Key, alg string) (any, bool) {
 		if kt != "EC" {
 			return nil, false
 		}
+		if crv, _ := sk.raw["crv"].(string); crv != "P-256" {
+			return nil, false
+		}
 		var pk ecdsa.PublicKey
-		if err := k.Raw(&pk); err != nil {
+		if err := sk.k.Raw(&pk); err != nil {
 			return nil, false
 		}
 		if pk.Curve != elliptic.P256() {
+			return nil, false
+		}
+		if pk.X == nil || pk.Y == nil || !pk.Curve.IsOnCurve(pk.X, pk.Y) {
 			return nil, false
 		}
 		return &pk, true
@@ -231,8 +272,11 @@ func usableKeyFor(k jwk.Key, alg string) (any, bool) {
 		if kt != "OKP" {
 			return nil, false
 		}
+		if crv, _ := sk.raw["crv"].(string); crv != "Ed25519" {
+			return nil, false
+		}
 		var pk ed25519.PublicKey
-		if err := k.Raw(&pk); err != nil || len(pk) != ed25519.PublicKeySize {
+		if err := sk.k.Raw(&pk); err != nil || len(pk) != ed25519.PublicKeySize {
 			return nil, false
 		}
 		return pk, true
