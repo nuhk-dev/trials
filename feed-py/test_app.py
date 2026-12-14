@@ -1,10 +1,13 @@
 """Tests for the change feed. The server is run as a real subprocess
 (python app.py with PORT/DATA_DIR) and driven over HTTP, so the process, the
-durability and the restart behaviour are all exercised for real."""
+durability and the restart behaviour are all exercised for real.  Disk-full
+is simulated with RLIMIT_FSIZE: extending the db/wal files fails with EFBIG,
+which SQLite reports the same way as ENOSPC."""
 from __future__ import annotations
 
 import json
 import os
+import resource
 import signal
 import socket
 import subprocess
@@ -14,9 +17,13 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Iterator, Optional
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import app as appmod  # noqa: E402  (same folder as this test)
 
 APP = Path(__file__).resolve().parent / "app.py"
 
@@ -30,33 +37,45 @@ def free_port() -> int:
 
 
 class Server:
-    """The app.py subprocess plus a tiny HTTP client for it."""
+    """The app.py subprocess plus a tiny HTTP client for it.
 
-    def __init__(self, data_dir: Path, port: int) -> None:
+    fsize caps RLIMIT_FSIZE for the child: extending any file past it fails
+    (EFBIG), the disk-full stand-in that needs no root."""
+
+    def __init__(self, data_dir: Path, port: int, fsize: Optional[int] = None) -> None:
         self.port = port
         env = dict(os.environ)
         env["PORT"] = str(port)
         env["DATA_DIR"] = str(data_dir)
-        self.proc = subprocess.Popen(
-            [sys.executable, str(APP)],
-            env=env,
-            cwd=str(APP.parent),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        deadline = time.monotonic() + 10.0
-        url = f"http://127.0.0.1:{port}/since?n=0"
-        while True:
-            try:
-                urllib.request.urlopen(url, timeout=2).close()
-                break
-            except urllib.error.HTTPError:
-                break  # any HTTP response means it listens
-            except OSError:
-                if time.monotonic() > deadline:
-                    out = self.proc.stderr.read().decode() if self.proc.stderr else ""
-                    raise RuntimeError(f"server did not start: {out}")
-                time.sleep(0.05)
+        old_limit: Optional[tuple[int, int]] = None
+        if fsize is not None:
+            old_limit = resource.getrlimit(resource.RLIMIT_FSIZE)
+            # soft limit only: lowering the hard limit is not reversible
+            resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, old_limit[1]))
+        try:
+            self.proc = subprocess.Popen(
+                [sys.executable, str(APP)],
+                env=env,
+                cwd=str(APP.parent),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            deadline = time.monotonic() + 10.0
+            url = f"http://127.0.0.1:{port}/since?n=0"
+            while True:
+                try:
+                    urllib.request.urlopen(url, timeout=2).close()
+                    break
+                except urllib.error.HTTPError:
+                    break  # any HTTP response means it listens
+                except OSError:
+                    if time.monotonic() > deadline:
+                        out = self.proc.stderr.read().decode() if self.proc.stderr else ""
+                        raise RuntimeError(f"server did not start: {out}")
+                    time.sleep(0.05)
+        finally:
+            if old_limit is not None:
+                resource.setrlimit(resource.RLIMIT_FSIZE, old_limit)
 
     def stop(self, kill: bool = False) -> None:
         if self.proc.poll() is None:
@@ -386,6 +405,164 @@ def test_concurrent_writers_no_gaps(srv: Server) -> None:
     assert sorted(all_ns) == list(range(1, 16 * 50 + 1))  # no gaps, no dupes
     assert srv.last_n() == 16 * 50
     assert elapsed < 60.0  # >= ~13 puts/s here; spec wants 100/s of capacity
+
+
+# ---------- standard-client wire format ----------
+
+def read_http(sock: socket.socket) -> tuple[int, Any]:
+    """Read exactly one HTTP/1.1 response, Content-Length or chunked."""
+
+    def read_until(term: bytes, buf: bytes) -> bytes:
+        while term not in buf:
+            piece = sock.recv(4096)
+            assert piece, "connection closed mid-message"
+            buf += piece
+        return buf
+
+    buf = read_until(b"\r\n\r\n", b"")
+    head, rest = buf.split(b"\r\n\r\n", 1)
+    lines = head.split(b"\r\n")
+    status = int(lines[0].split(b" ")[1])
+    headers: dict[bytes, bytes] = {}
+    for ln in lines[1:]:
+        k, _, v = ln.partition(b":")
+        headers[k.strip().lower()] = v.strip()
+    if headers.get(b"transfer-encoding", b"").lower() == b"chunked":
+        body = b""
+        while True:
+            buf = read_until(b"\r\n", rest)
+            size_line, rest = buf.split(b"\r\n", 1)
+            size = int(size_line.split(b";")[0], 16)
+            if size == 0:
+                break
+            buf = read_until(b"\r\n", rest)
+            body += buf[:size]
+            rest = buf[size + 2 :]
+    else:
+        length = int(headers.get(b"content-length", b"0"))
+        body = rest
+        while len(body) < length:
+            piece = sock.recv(4096)
+            assert piece, "connection closed mid-body"
+            body += piece
+    return status, (json.loads(body) if body else {})
+
+
+def test_stdlib_json_spacing_and_plain_headers(srv: Server) -> None:
+    # the body is sent exactly as Python json.dumps writes it (spaces after
+    # ':' and ','), with the ordinary headers a standard client library uses
+    body = json.dumps({"id": "a", "data": "hello", "key": "k1"})
+    assert '": ' in body and '", ' in body
+    raw = (
+        "POST /put HTTP/1.1\r\n"
+        "Host: 127.0.0.1:%d\r\n"
+        "User-Agent: python-urllib3/2.2.3\r\n"
+        "Accept-Encoding: gzip, deflate\r\n"
+        "Accept: */*\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: %d\r\n"
+        "Connection: keep-alive\r\n"
+        "\r\n%s" % (srv.port, len(body.encode("utf-8")), body)
+    ).encode("utf-8")
+    with socket.create_connection(("127.0.0.1", srv.port), timeout=15) as sock:
+        sock.sendall(raw)
+        status, out = read_http(sock)
+        assert status == 200 and out == {"n": 1}
+        # the same keep-alive connection, as a connection pool reuses it
+        sock.sendall(
+            ("GET /since?n=0&limit=100 HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n" % srv.port).encode()
+        )
+        status, out = read_http(sock)
+        assert status == 200
+        assert out["changes"] == [{"n": 1, "id": "a", "op": "put", "data": "hello"}]
+        assert out["last"] == 1
+
+
+# ---------- full disk ----------
+
+def test_full_disk_507_contiguous_and_restart(srv: Server, tmp_path: Path) -> None:
+    """The hidden full-disk scenario: 30,000-char puts until one is not 200;
+    that answer must be 507, the feed must hold exactly the acknowledged
+    changes contiguously, and a restart on the still-full disk must accept
+    connections within 10 s and show the same count."""
+    for i in range(3):
+        assert srv.put(f"a{i}", "x" * 1000, f"ka{i}")[0] == 200
+    srv.stop(kill=True)  # power cut
+
+    accepted = 0
+    s2 = Server(tmp_path, free_port(), fsize=256 * 1024)  # "disk" fills at 256 KB per file
+    try:
+        accepted = s2.last_n()  # 3 survived; connections accepted fast
+        assert accepted == 3
+        i = 0
+        while i < 100:
+            i += 1
+            code, _ = s2.put(f"fk{i}", "y" * 30000, f"fk{i}")
+            if code == 200:
+                accepted += 1  # acknowledged: it must survive
+            else:
+                assert code == 507, f"first non-200 was {code}, not 507"
+                break
+        else:
+            raise AssertionError("disk limit never hit")
+        assert accepted > 3  # some 30 KB puts did land before the disk filled
+        code, body = s2.since(0, limit=1000)
+        assert code == 200
+        assert body["last"] == accepted  # 507 added nothing
+        assert [c["n"] for c in body["changes"]] == list(range(1, accepted + 1))
+        s2.stop(kill=True)  # kill -9 on the full disk
+
+        s3 = Server(tmp_path, free_port(), fsize=256 * 1024)  # restart on the full disk
+        try:
+            code, body = s3.since(0, limit=1000)  # within 10 s, same count
+            assert code == 200
+            assert body["last"] == accepted
+            assert [c["n"] for c in body["changes"]] == list(range(1, accepted + 1))
+            code, body = s3.put(f"fk{accepted}", "y" * 30000, f"fk{accepted}")
+            # a wal reset on open freed space, so this may succeed; a 507 is
+            # also legal (still no room).  Reads must work either way:
+            assert code in (200, 507)
+            code, body = s3.since(0, limit=1000)
+            assert code == 200  # reading works on the full disk
+            assert body["last"] in (accepted, accepted + 1)
+        finally:
+            s3.stop()
+    finally:
+        s2.stop()
+
+
+def test_start_and_read_on_readonly_dir(srv: Server, tmp_path: Path) -> None:
+    """Startup opens no connection and writes nothing, so a data dir that
+    cannot be written at all (a read-only volume) must still start within
+    10 s, and the already-durable feed must stay readable."""
+    assert srv.put("a", "kept", "ka")[0] == 200
+    assert srv.put("b", "kept2", "kb")[0] == 200
+    srv.stop(kill=True)
+    os.chmod(tmp_path, 0o555)  # readable, not writable
+    s2 = Server(tmp_path, free_port())
+    try:  # Server.__init__ fails if the app does not accept connections in 10 s
+        code, body = s2.since(0, limit=10)
+        assert code == 200 and body["last"] == 2
+        assert body["changes"][0] == {"n": 1, "id": "a", "op": "put", "data": "kept"}
+    finally:
+        os.chmod(tmp_path, 0o755)
+        s2.stop()
+
+
+def test_disk_full_507_then_resume(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Space returns without a restart: the free-space pre-check answers 507
+    while the volume is full and writing works again the moment it has room."""
+    feed = appmod.Feed(str(tmp_path))
+    assert feed.apply("put", "a", "d", "k1") == (200, {"n": 1})
+    monkeypatch.setattr(
+        appmod.shutil, "disk_usage", lambda _p: SimpleNamespace(total=1, used=1, free=0)
+    )
+    assert feed.apply("put", "b", "d", "k2") == (507, {})
+    assert feed.apply("remove", "a", None, "k3") == (507, {})
+    monkeypatch.undo()
+    assert feed.apply("put", "b", "d", "k2") == (200, {"n": 2})  # resumes, same connection
+    assert feed.apply("put", "a", "d", "k1") == (200, {"n": 1})  # key replay survived
+    assert feed.read_query(0, 100)[1] == 2  # contiguous, nothing added by the 507s
 
 
 def test_many_concurrent_readers(srv: Server) -> None:

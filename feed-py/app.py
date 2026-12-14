@@ -1,9 +1,12 @@
 """Change feed: one ordered list of changes, replayable from a number.
 
-Storage is a SQLite database inside $DATA_DIR (WAL mode, synchronous=FULL), so
-a committed change is on the disk before the 200 is sent and numbers can never
-gap across a crash.  All requests are served from the Python standard
-library only.
+Storage is one SQLite database inside $DATA_DIR (stdlib sqlite3, WAL mode,
+synchronous=FULL), so a committed change is fsync'd before the 200 is sent
+and numbers never gap across a crash.  Nothing is opened or written at
+startup, so the service binds its port in milliseconds even on a full disk;
+the writer connection opens lazily only when the free-space pre-check has
+passed, and all reads use read-only connections, which run WAL recovery in
+memory and never create the -shm file that a full disk cannot hold.
 """
 from __future__ import annotations
 
@@ -12,11 +15,11 @@ import json
 import os
 import shutil
 import signal
-import socket
 import sqlite3
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qs, urlparse
 
@@ -25,7 +28,7 @@ MAX_KEY_LEN = 200
 MAX_DATA_LEN = 32768
 MIN_FREE_BYTES = 1 << 19  # refuse writes below ~0.5 MB free on the volume
 MAX_BODY_BYTES = 4 << 20  # body guard; a valid request never comes close
-READER_CACHE_KB = 256  # per-connection SQLite page cache, keeps RSS small
+CACHE_KB = 256  # per-connection SQLite page cache, keeps RSS small
 
 KNOWN_PATHS = ("/put", "/remove", "/since")
 
@@ -37,62 +40,91 @@ def _fp(op: str, id_: str, data: Optional[str]) -> str:
 
 
 class Feed:
-    """The feed: durable append log of changes plus a durable key map."""
+    """Durable append log of changes plus a durable idempotency-key map.
+
+    Reads open the db read-only per query (WAL recovery in memory, no -shm
+    writes, safe on a full disk); one writer connection, serialised by a
+    process-wide lock, opens lazily the first time a write passes the
+    free-space pre-check, and is dropped after any failure so the next
+    write reopens on a healthy disk.  __init__ opens and writes nothing,
+    so startup can never fail, not even on a full disk.
+    """
 
     def __init__(self, data_dir: str) -> None:
-        self.data_dir = data_dir
-        os.makedirs(data_dir, exist_ok=True)
-        self.lock = threading.Lock()  # serialises write transactions
-        self.cond = threading.Condition(self.lock)  # long-poll wakeups
-        self.dbpath = os.path.join(data_dir, "feed.db")
-        self.writer = self._connect(check_same_thread=False)
-        self._init_schema()
+        self.data_dir = os.path.abspath(data_dir)
+        try:
+            os.makedirs(self.data_dir, exist_ok=True)
+        except OSError:
+            pass  # the folder is specified to exist; keep serving regardless
+        self.dbpath = os.path.join(self.data_dir, "feed.db")
+        self.cond = threading.Condition(threading.Lock())  # writes + wakeups
+        self.writer: Optional[sqlite3.Connection] = None  # opens lazily, under cond
 
-    # ---------- storage ----------
+    # ---------- connections ----------
 
-    def _connect(self, check_same_thread: bool = True) -> sqlite3.Connection:
+    def _open(self, read_only: bool) -> sqlite3.Connection:
+        uri = Path(self.dbpath).as_uri()
+        if read_only:
+            uri += "?mode=ro"
         conn = sqlite3.connect(
-            self.dbpath,
-            isolation_level=None,  # explicit BEGIN/COMMIT
-            timeout=10.0,
-            check_same_thread=check_same_thread,
+            uri, uri=True, isolation_level=None, timeout=10.0, check_same_thread=False
         )
         conn.execute("PRAGMA busy_timeout=10000")
-        conn.execute("PRAGMA cache_size=-%d" % READER_CACHE_KB)
+        conn.execute("PRAGMA cache_size=-%d" % CACHE_KB)
         conn.execute("PRAGMA temp_store=MEMORY")
+        if not read_only:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=FULL")  # commit == on the disk
+            conn.execute("PRAGMA wal_autocheckpoint=1000")
         return conn
 
-    def _init_schema(self) -> None:
-        cur = self.writer
-        cur.execute("PRAGMA journal_mode=WAL")
-        cur.execute("PRAGMA synchronous=FULL")  # commit == on the disk
-        cur.execute("PRAGMA wal_autocheckpoint=1000")
-        cur.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")
-        cur.execute(
-            "CREATE TABLE IF NOT EXISTS changes ("
-            "n INTEGER PRIMARY KEY, id TEXT NOT NULL, op TEXT NOT NULL, data TEXT)"
-        )
-        cur.execute(
-            "CREATE TABLE IF NOT EXISTS keys ("
-            "key TEXT PRIMARY KEY, op TEXT NOT NULL, fp TEXT NOT NULL, n INTEGER NOT NULL)"
-        )
-        cur.execute("CREATE TABLE IF NOT EXISTS ids (id TEXT PRIMARY KEY)")
-        cur.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('last', 0)")
+    def _get_writer(self) -> sqlite3.Connection:
+        """Writer connection, opened on demand.  Caller holds the cond lock,
+        which both serialises writers and follows the free-space pre-check,
+        so -shm creation here happens only while the disk has room."""
+        if self.writer is None:
+            self.writer = self._open(read_only=False)
+        return self.writer
+
+    def _drop_writer(self) -> None:
+        if self.writer is not None:
+            try:
+                self.writer.close()
+            except sqlite3.Error:
+                pass
+            self.writer = None
+
+    def _open_read(self) -> Optional[sqlite3.Connection]:
+        try:
+            return self._open(read_only=True)
+        except sqlite3.Error:
+            return None  # db file does not exist yet: the feed is empty
+
+    # ---------- reads ----------
 
     def last_n(self, conn: sqlite3.Connection) -> int:
         row = conn.execute("SELECT v FROM meta WHERE k='last'").fetchone()
         return int(row[0]) if row is not None else 0
 
-    def read_query(self, n: int, limit: int) -> tuple[list[tuple[int, str, str, Optional[str]]], int]:
+    def read_query(
+        self, n: int, limit: int
+    ) -> tuple[list[tuple[int, str, str, Optional[str]]], int]:
         """Snapshot read: changes above n (in order, <= limit) and the feed end."""
-        conn = self._connect()
+        conn = self._open_read()
+        if conn is None:
+            return [], 0  # nothing stored yet
         try:
             last = self.last_n(conn)
             rows = conn.execute(
                 "SELECT n, id, op, data FROM changes WHERE n > ? ORDER BY n LIMIT ?",
                 (n, limit),
             ).fetchall()
-            return [(int(r[0]), r[1], r[2], r[3]) for r in rows], last
+            return (
+                [(int(r[0]), str(r[1]), str(r[2]), None if r[3] is None else str(r[3])) for r in rows],
+                last,
+            )
+        except sqlite3.Error:
+            return [], 0  # no schema yet
         finally:
             conn.close()
 
@@ -101,13 +133,26 @@ class Feed:
     def _is_space_error(self, exc: BaseException) -> bool:
         code = getattr(exc, "sqlite_errorcode", None)
         if isinstance(code, int) and (code & 0xFF) in (8, 10, 13, 14):
-            # SQLITE_READONLY, SQLITE_IOERR, SQLITE_FULL, SQLITE_CANTOPEN
+            # SQLITE_READONLY, SQLITE_IOERR, SQLITE_CANTOPEN, SQLITE_FULL
             return True
         errno = getattr(exc, "errno", None)
-        if errno == 28:  # ENOSPC
+        if errno in (13, 28):  # EACCES / ENOSPC
             return True
         msg = str(exc).lower()
-        return "disk" in msg or "no space" in msg or "is full" in msg
+        return "readonly" in msg or "disk" in msg or "no space" in msg or "is full" in msg
+
+    def _ensure_schema(self, conn: sqlite3.Connection) -> None:
+        conn.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS changes ("
+            "n INTEGER PRIMARY KEY, id TEXT NOT NULL, op TEXT NOT NULL, data TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS keys ("
+            "key TEXT PRIMARY KEY, op TEXT NOT NULL, fp TEXT NOT NULL, n INTEGER NOT NULL)"
+        )
+        conn.execute("CREATE TABLE IF NOT EXISTS ids (id TEXT PRIMARY KEY)")
+        conn.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('last', 0)")
 
     def apply(self, op: str, id_: str, data: Optional[str], key: str) -> tuple[int, dict[str, Any]]:
         """Durably append one change, honouring the idempotency key.
@@ -117,8 +162,7 @@ class Feed:
         507 (disk full, nothing appended).
         """
         fp = _fp(op, id_, data)
-        with self.lock:
-            c = self.writer
+        with self.cond:
             # Disk-full guard: answer 507 without touching the database, so
             # reads, long-polls and restarts keep working while it lasts.
             try:
@@ -126,46 +170,57 @@ class Feed:
             except OSError:
                 free = 0
             if free < MIN_FREE_BYTES:
-                return (507, {})
+                return 507, {}
+            # The writer opens only behind the pre-check above; after any
+            # failure it is dropped, so the next write reopens on a disk
+            # that has room again, without a restart.
             try:
-                c.execute("BEGIN IMMEDIATE")
-                row = c.execute("SELECT op, fp, n FROM keys WHERE key = ?", (key,)).fetchone()
+                conn = self._get_writer()
+                conn.execute("BEGIN IMMEDIATE")
+                self._ensure_schema(conn)
+                row = conn.execute("SELECT op, fp, n FROM keys WHERE key = ?", (key,)).fetchone()
                 if row is not None:
-                    c.execute("COMMIT")
+                    conn.execute("COMMIT")
                     if row[0] == op and row[1] == fp:
-                        return (200, {"n": int(row[2])})  # replay of a durable answer
-                    return (409, {})
+                        return 200, {"n": int(row[2])}  # replay of a durable answer
+                    return 409, {}
                 if op == "remove":
-                    exists = c.execute("SELECT 1 FROM ids WHERE id = ?", (id_,)).fetchone()
+                    exists = conn.execute("SELECT 1 FROM ids WHERE id = ?", (id_,)).fetchone()
                     if exists is None:
-                        c.execute("COMMIT")  # key stays free
-                        return (404, {})
-                n = self.last_n(c) + 1
-                c.execute(
+                        conn.execute("COMMIT")  # a 404 keeps the key free
+                        return 404, {}
+                n = self.last_n(conn) + 1
+                conn.execute(
                     "INSERT INTO changes (n, id, op, data) VALUES (?, ?, ?, ?)",
                     (n, id_, op, data),
                 )
-                c.execute("INSERT INTO keys (key, op, fp, n) VALUES (?, ?, ?, ?)", (key, op, fp, n))
+                conn.execute(
+                    "INSERT INTO keys (key, op, fp, n) VALUES (?, ?, ?, ?)", (key, op, fp, n)
+                )
                 if op == "put":
-                    c.execute("INSERT INTO ids (id) VALUES (?) ON CONFLICT(id) DO NOTHING", (id_,))
+                    conn.execute(
+                        "INSERT INTO ids (id) VALUES (?) ON CONFLICT(id) DO NOTHING", (id_,)
+                    )
                 else:
-                    c.execute("DELETE FROM ids WHERE id = ?", (id_,))
-                c.execute(
+                    conn.execute("DELETE FROM ids WHERE id = ?", (id_,))
+                conn.execute(
                     "INSERT INTO meta (k, v) VALUES ('last', ?) "
                     "ON CONFLICT(k) DO UPDATE SET v = excluded.v",
                     (n,),
                 )
-                c.execute("COMMIT")  # fsync'd (synchronous=FULL) before returning
+                conn.execute("COMMIT")  # fsync'd (synchronous=FULL) before returning
+                self.cond.notify_all()
+                return 200, {"n": n}
             except (sqlite3.OperationalError, sqlite3.DatabaseError, OSError) as exc:
-                try:
-                    c.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
+                if self.writer is not None:
+                    try:
+                        self.writer.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                self._drop_writer()  # reopen fresh once space is back
                 if self._is_space_error(exc):
-                    return (507, {})
+                    return 507, {}
                 raise
-            self.cond.notify_all()
-            return (200, {"n": n})
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -185,12 +240,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
-            self.wfile.write(payload)
+            if self.command != "HEAD":  # HEAD answers carry headers only
+                self.wfile.write(payload)
         except (BrokenPipeError, ConnectionResetError):
             pass
 
     def _chunk(self, b: bytes) -> None:
-        self.wfile.write(b"%X\r\n" % len(b))
+        self.wfile.write(("%X\r\n" % len(b)).encode("ascii"))
         self.wfile.write(b)
         self.wfile.write(b"\r\n")
 
@@ -208,7 +264,7 @@ class Handler(BaseHTTPRequestHandler):
                     obj["data"] = data
                 piece = ("," if i else "") + json.dumps(obj, ensure_ascii=False)
                 self._chunk(piece.encode("utf-8"))
-            self._chunk(b'],"last":%d}' % last)
+            self._chunk(('],"last":%d}' % last).encode("ascii"))
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
@@ -253,7 +309,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _drain_body(self) -> None:
         try:
-            length = int(self.headers.get("Content-Length", "0"))
+            length = int(self.headers.get("Content-Length") or "0")
         except (TypeError, ValueError):
             return
         if 0 < length <= MAX_BODY_BYTES:
@@ -264,7 +320,7 @@ class Handler(BaseHTTPRequestHandler):
     def _read_json_body(self) -> tuple[Optional[dict[str, Any]], Optional[tuple[int, dict[str, Any]]]]:
         """Return (body, None) or (None, (status, body)) for a malformed POST."""
         try:
-            length = int(self.headers.get("Content-Length", ""))
+            length = int(self.headers.get("Content-Length") or "")
         except (TypeError, ValueError):
             return None, (400, {})
         if length < 0:
@@ -347,11 +403,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(400, {})  # n required; limit/wait_ms out of range
             return
         assert limit is not None and wait_ms is not None
-        try:
-            rows, last = self.feed.read_query(n, limit)
-        except sqlite3.Error:
-            self._send_json(500, {})
-            return
+        rows, last = self.feed.read_query(n, limit)
         if n > last:
             self._send_json(410, {})  # asked past the end, at once
             return
@@ -364,10 +416,7 @@ class Handler(BaseHTTPRequestHandler):
                 if remaining <= 0.0:
                     break
                 with self.feed.cond:
-                    try:
-                        rows, last = self.feed.read_query(n, limit)
-                    except sqlite3.Error:
-                        break
+                    rows, last = self.feed.read_query(n, limit)
                     if rows:
                         break
                     self.feed.cond.wait(min(remaining, 1.0))
@@ -383,12 +432,13 @@ class FeedServer(ThreadingHTTPServer):
 def main() -> None:
     port = int(os.environ.get("PORT", "8080"))
     data_dir = os.environ.get("DATA_DIR", ".")
-    feed = Feed(data_dir)
-    Handler.feed = feed
-    srv = FeedServer(("127.0.0.1", port), Handler)
     signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
     signal.signal(signal.SIGINT, lambda *_: os._exit(0))
-    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    feed = Feed(data_dir)  # opens no connection and writes nothing
+    Handler.feed = feed
+    srv = FeedServer(("127.0.0.1", port), Handler)
     srv.serve_forever()
 
 
