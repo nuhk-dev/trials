@@ -1,6 +1,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, chmod, rm, symlink, truncate } from 'node:fs/promises';
+import {
+  mkdtemp,
+  mkdir,
+  writeFile,
+  readFile,
+  chmod,
+  rm,
+  symlink,
+  truncate,
+  writeFileSync,
+  readdirSync,
+  readFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { startApp } from './app.ts';
@@ -8,6 +20,7 @@ import type { App, Config } from './app.ts';
 import type { TestContext } from 'node:test';
 
 const NOW = 1_700_000_000_000; // fixed "now" in ms; clock comes from the file, never the system
+const OLD = NOW - 100 * 3600 * 1000; // 100 h ago
 
 type Api = {
   get: (p: string) => Promise<{ code: number; body: any }>;
@@ -16,7 +29,12 @@ type Api = {
   del: (p: string) => Promise<{ code: number; body: any }>;
 };
 
-type Harness = { app: App; cfg: Config; api: Api; seg: (cam: string, start: number, length: number, size?: number) => Promise<string> };
+type Harness = {
+  app: App;
+  cfg: Config;
+  api: Api;
+  seg: (cam: string, start: number, length: number, size?: number) => Promise<string>;
+};
 
 async function mkApp(t: TestContext, overrides: Partial<Config> = {}): Promise<Harness> {
   const base = await mkdtemp(path.join(tmpdir(), 'retention-'));
@@ -105,6 +123,19 @@ test('api: 404 unknown path, 405 wrong method, 400 malformed', async (t) => {
   assert.equal((await api.putRaw('/policy', '')).code, 400);
 });
 
+test('bodies written the way a standard client sends them are accepted', async (t) => {
+  // exactly what Python json.dumps produces: spaces after ':' and ','
+  const { api } = await mkApp(t);
+  const pol = '{ "reserve": 1024, "cameras": { "*": { "min": 0, "max": 60 }, "cam1": { "min": 0, "max": 60 } } }';
+  assert.equal((await api.putRaw('/policy', pol)).code, 200);
+  const body = '{"id": "h1", "camera": "cam1", "from": 100, "to": 200}';
+  assert.equal((await api.putRaw('/hold', body)).code, 200);
+  const r = await api.get('/holds');
+  assert.deepEqual(r.body.holds, [{ id: 'h1', camera: 'cam1', from: 100, to: 200 }]);
+  // trailing newline, as file/pipe bodies often carry
+  assert.equal((await api.putRaw('/hold', '{"id": "h2", "camera": "cam1", "from": 0, "to": 1}\n')).code, 200);
+});
+
 test('policy validation', async (t) => {
   const { api } = await mkApp(t);
   assert.equal((await api.put('/policy', { reserve: -1, cameras: { '*': { min: 0, max: 0 } } })).code, 400);
@@ -112,7 +143,7 @@ test('policy validation', async (t) => {
   assert.equal((await api.put('/policy', { reserve: 0, cameras: {} })).code, 400); // no "*"
   assert.equal((await api.put('/policy', { reserve: 0, cameras: { '*': { min: 5, max: 1 } } })).code, 400);
   assert.equal((await api.put('/policy', { reserve: 0, cameras: { '*': { min: -1, max: 1 } } })).code, 400);
-  assert.equal((await api.put('/policy', { reserve: 0, cameras: { 'BAD': { min: 0, max: 1 }, '*': { min: 0, max: 1 } } })).code, 400);
+  assert.equal((await api.put('/policy', { reserve: 0, cameras: { BAD: { min: 0, max: 1 }, '*': { min: 0, max: 1 } } })).code, 400);
   assert.equal((await api.put('/policy', { reserve: 0, cameras: { '*': { min: 0, max: 1 } } })).code, 200);
 });
 
@@ -168,6 +199,87 @@ test('rule 1: held segment never deleted by age or space; held counted', async (
   assert.ok(!(await exists(gone))); // huge reserve, non-held deleted (phase 2, inside min)
 });
 
+test('a hold is for its own camera, not a prefix and not other cameras', async (t) => {
+  const h = await mkApp(t);
+  assert.equal((await h.api.put('/policy', { reserve: 0, cameras: { '*': { min: 0, max: 60 } } })).code, 200);
+  const a = await h.seg('a', OLD, 4000);
+  const ab = await h.seg('a-b', OLD, 4000);
+  const abc = await h.seg('a-b-c', OLD, 4000);
+  const z = await h.seg('z', NOW - 5000, 1000); // recent
+  assert.equal((await h.api.put('/hold', { id: 'h', camera: 'a-b', from: OLD, to: NOW })).code, 200);
+  const st = await h.api.get('/status');
+  assert.equal(st.body.held, 1); // only the a-b segment counts
+  await h.app.sweep();
+  assert.ok(!(await exists(a))); // 'a' is not prefix-matched away from deletion
+  assert.ok(!(await exists(abc)));
+  assert.ok(await exists(ab)); // exact camera match is held
+  assert.ok(await exists(z));
+});
+
+test('held segments survive a for-space sweep on other cameras', async (t) => {
+  const h = await mkApp(t);
+  const segs: string[] = [];
+  for (let i = 0; i < 40; i++) {
+    // 1 MiB segments, 4000 ms each, alternating a and b, all old
+    segs.push(await h.seg(i % 2 === 0 ? 'a' : 'b', OLD + i * 4000, 4000, 1024 * 1024));
+  }
+  assert.equal((await h.api.put('/hold', { id: 'h', camera: 'a', from: OLD, to: OLD + 160_000 })).code, 200);
+  const free = (await h.api.get('/status')).body.free as number;
+  assert.equal((await h.api.put('/policy', { reserve: free + 50 * 1024 * 1024, cameras: { '*': { min: 0, max: 10_000_000 } } })).code, 200);
+  await h.app.sweep();
+  for (let i = 0; i < 40; i++) {
+    if (i % 2 === 0) assert.ok(await exists(segs[i]), `held a segment ${i} deleted`);
+    else assert.ok(!(await exists(segs[i])), `unheld b segment ${i} kept`);
+  }
+});
+
+test('after the last hold is removed, its segments go too', async (t) => {
+  const h = await mkApp(t);
+  const aSegs: string[] = [];
+  const bSegs: string[] = [];
+  for (let i = 0; i < 15; i++) {
+    aSegs.push(await h.seg('a', OLD + i * 4000, 4000));
+    bSegs.push(await h.seg('b', OLD + i * 4000, 4000));
+  }
+  assert.equal((await h.api.put('/hold', { id: 'h', camera: 'a', from: 0, to: NOW })).code, 200);
+  assert.equal((await h.api.put('/policy', { reserve: 1e12, cameras: { '*': { min: 0, max: 10_000_000 } } })).code, 200);
+  await h.app.sweep();
+  for (const p of bSegs) assert.ok(!(await exists(p)), 'b should be deleted');
+  for (const p of aSegs) assert.ok(await exists(p), 'a should be held');
+  assert.equal((await h.api.get('/status')).body.state, 'short');
+  assert.equal((await h.api.del('/hold/h')).code, 200);
+  await h.app.sweep();
+  for (const p of aSegs) assert.ok(!(await exists(p)), 'a should be deleted after unhold');
+});
+
+test('status: segments, bytes, held counts (held = segments covered by any hold)', async (t) => {
+  const h = await mkApp(t);
+  assert.equal((await h.api.put('/policy', policyBody('cam1', 0, 3600))).code, 200);
+  assert.equal((await h.api.put('/hold', { id: 'h1', camera: 'cam1', from: NOW - 100_000, to: NOW - 50_000 })).code, 200);
+  await h.seg('cam1', NOW - 90_000, 1000, 500); // inside hold
+  await h.seg('cam1', NOW - 40_000, 1000, 300); // not inside
+  const r = await h.api.get('/status');
+  assert.equal(r.body.segments, 2);
+  assert.equal(r.body.bytes, 800);
+  assert.equal(r.body.held, 1);
+});
+
+test('status: a b-camera segment in a hold window of camera a is not held', async (t) => {
+  const h = await mkApp(t);
+  assert.equal((await h.api.put('/policy', { reserve: 0, cameras: { '*': { min: 0, max: 10_000_000 } } })).code, 200);
+  assert.equal((await h.api.put('/hold', { id: 'h', camera: 'a', from: OLD, to: NOW })).code, 200);
+  assert.equal((await h.api.put('/hold', { id: 'i', camera: 'a', from: NOW - 1, to: NOW })).code, 200);
+  for (let i = 0; i < 5; i++) await h.seg('a', OLD + i * 1000, 1000, 1024 * 1024);
+  for (let i = 0; i < 5; i++) await h.seg('b', OLD + i * 1000, 1000, 1024 * 1024);
+  const dir = path.join(h.cfg.videoDir, 'a');
+  await writeFile(path.join(dir, 'notes'), 'x'.repeat(999)); // non-segment in a camera dir
+  const r = await h.api.get('/status');
+  assert.equal(r.body.state, 'ok');
+  assert.equal(r.body.segments, 10);
+  assert.equal(r.body.bytes, 10 * 1024 * 1024);
+  assert.equal(r.body.held, 5); // only a's 5 segments are covered
+});
+
 test('non-segments, links, held files survive everything', async (t) => {
   const h = await mkApp(t);
   assert.equal((await h.api.put('/policy', policyBody('cam1', 0, 60, Number.MAX_SAFE_INTEGER))).code, 200);
@@ -208,7 +320,7 @@ test('rule 4: clock far in the future is capped at newest end + 10 min', async (
   const h = await mkApp(t);
   await h.api.put('/policy', {
     reserve: 0,
-    cameras: { '*': { min: 0, max: 1200 }, 'capped': { min: 0, max: 1200 }, 'strict': { min: 0, max: 60 } },
+    cameras: { '*': { min: 0, max: 1200 }, capped: { min: 0, max: 1200 }, strict: { min: 0, max: 60 } },
   });
   const capped = await h.seg('capped', NOW - 300_000, 1000); // ended 5 min ago, max 20 min
   const strict = await h.seg('strict', NOW - 300_000, 1000); // ended 5 min ago, max 60 s
@@ -279,6 +391,82 @@ test('durability: policy and holds survive a restart', async (t) => {
   assert.equal((s as { state: string }).state, 'ok');
 });
 
+test('same id at once is one hold: 12 concurrent PUTs, one 200, eleven 409', async (t) => {
+  const { api } = await mkApp(t);
+  const codes = await Promise.all(
+    Array.from({ length: 12 }, (_, i) => api.put('/hold', { id: 'same', camera: 'cam1', from: 0, to: 100 + i }).then((r) => r.code))
+  );
+  assert.equal(codes.filter((c) => c === 200).length, 1);
+  assert.equal(codes.filter((c) => c === 409).length, 11);
+  const r = await api.get('/holds');
+  assert.equal(r.body.holds.length, 1);
+});
+
+test('many concurrent distinct holds are all kept and survive a restart', async (t) => {
+  const h = await mkApp(t);
+  const codes: number[] = [];
+  await Promise.all(
+    Array.from({ length: 8 }, (_, thread) =>
+      Promise.all(
+        Array.from({ length: 25 }, (_, k) =>
+          h.api.put('/hold', { id: `t${thread}-h${k}`, camera: 'cam1', from: 0, to: 1000 + thread * 25 + k }).then((r) => codes.push(r.code))
+        )
+      )
+    )
+  );
+  assert.equal(codes.length, 200);
+  assert.ok(codes.every((c) => c === 200), `got: ${codes.filter((c) => c !== 200).join(',')}`);
+  assert.equal((await h.api.get('/holds')).body.holds.length, 200);
+  // simulate a restart ("power cut" after durable writes): state on disk must list all 200
+  await h.app.close();
+  const app2 = await startApp(h.cfg);
+  t.after(() => app2.close());
+  const j = (await (await fetch(`http://127.0.0.1:${app2.port}/holds`)).json()) as { holds: unknown[] };
+  assert.equal(j.holds.length, 200);
+});
+
+test('policy changes cannot be lost to concurrent writes', async (t) => {
+  const { api } = await mkApp(t);
+  const rs = await Promise.all(
+    Array.from({ length: 6 }, (_, i) => api.put('/policy', { reserve: i * 1000, cameras: { '*': { min: 0, max: i + 1 } } }))
+  );
+  assert.ok(rs.every((r) => r.code === 200));
+  const st = (await api.get('/status')).body as { state: string };
+  assert.equal(st.state, 'ok'); // the last committed policy is a valid whole policy
+});
+
+test('hold answered during deletion is kept', async (t) => {
+  // 1500 old segments appear at once; a sweep starts deleting; the hold lands as soon as the
+  // first file is gone. Every segment of the held range that still exists when the hold is
+  // answered must never be deleted afterwards.
+  const h = await mkApp(t, { sweepMs: 100 });
+  assert.equal((await h.api.put('/policy', { reserve: 0, cameras: { '*': { min: 0, max: 60 } } })).code, 200);
+  const cam = 'burst';
+  const dir = path.join(h.cfg.videoDir, cam);
+  await mkdir(dir, { recursive: true });
+  const name = (i: number) => path.join(dir, `${String(OLD + i * 1000).padStart(13, '0')}-1000.mp4`);
+  for (let i = 0; i < 1500; i++) writeFileSync(name(i), '');
+  // let the timer sweep start; answer the hold as soon as possible (it queues behind the sweep)
+  const swept = h.app.sweep();
+  const r = await h.api.put('/hold', { id: 'mid', camera: cam, from: OLD + 1000 * 1000, to: OLD + 1500 * 1000 });
+  assert.equal(r.code, 200);
+  await swept;
+  // snapshot: held-range files that exist now (the hold has been answered)
+  const present = new Set(readdirSync(dir));
+  for (let i = 0; i < 4; i++) await h.app.sweep();
+  const final = new Set(readdirSync(dir));
+  const heldNames = new Set<string>();
+  for (let i = 1000; i < 1500; i++) heldNames.add(path.basename(name(i)));
+  const lost: string[] = [];
+  for (const f of present) {
+    // every held-range file present when the hold was answered must still exist
+    if (heldNames.has(f) && !final.has(f)) lost.push(f);
+  }
+  assert.equal(lost.length, 0, `held during deletion lost: ${lost.length}`);
+  // every unheld old segment (range 0..999) must be gone
+  for (let i = 0; i < 1000; i++) assert.ok(!final.has(path.basename(name(i))), `segment ${i} not deleted`);
+});
+
 test('rule 7: state disk full -> 507, changes nothing, recovers', async (t) => {
   const h = await mkApp(t);
   assert.equal((await h.api.put('/policy', policyBody('cam1', 0, 60))).code, 200);
@@ -291,21 +479,61 @@ test('rule 7: state disk full -> 507, changes nothing, recovers', async (t) => {
   assert.deepEqual((await h.api.get('/holds')).body.holds.map((x: { id: string }) => x.id), ['yes']);
 });
 
-test('status: segments, bytes, held counts', async (t) => {
-  const h = await mkApp(t);
-  assert.equal((await h.api.put('/policy', policyBody('cam1', 0, 3600))).code, 200);
-  assert.equal((await h.api.put('/hold', { id: 'h1', camera: 'cam1', from: NOW - 100_000, to: NOW - 50_000 })).code, 200);
-  await h.seg('cam1', NOW - 90_000, 1000, 500); // inside hold
-  await h.seg('cam1', NOW - 40_000, 1000, 300); // not inside
-  const r = await h.api.get('/status');
-  assert.equal(r.body.segments, 2);
-  assert.equal(r.body.bytes, 800);
-  assert.equal(r.body.held, 1);
-});
-
 test('state disk short: reserve makes state "short"', async (t) => {
   const h = await mkApp(t);
   assert.equal((await h.api.put('/policy', policyBody('cam1', 0, 60, Number.MAX_SAFE_INTEGER))).code, 200);
   const r = await h.api.get('/status');
   assert.equal(r.body.state, 'short');
+});
+
+test('stays small with 60,000 segments (rule 8)', async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), 'retention-big-'));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const cfg: Config = {
+    videoDir: path.join(base, 'video'),
+    stateDir: path.join(base, 'state'),
+    clockFile: path.join(base, 'clock'),
+    port: 0,
+    sweepMs: 250,
+  };
+  await mkdir(cfg.videoDir, { recursive: true });
+  writeFileSync(cfg.clockFile, String(NOW));
+  const cams = ['cam1', 'cam2', 'cam3', 'cam4', 'cam5', 'cam6'];
+  for (const cam of cams) {
+    const dir = path.join(cfg.videoDir, cam);
+    await mkdir(dir, { recursive: true });
+    for (let i = 0; i < 10_000; i++) {
+      writeFileSync(path.join(dir, `${String(OLD + i * 1000).padStart(13, '0')}-1000.mp4`), '');
+    }
+  }
+  const app = await startApp(cfg);
+  t.after(() => app.close());
+  const url = (p: string) => `http://127.0.0.1:${app.port}${p}`;
+  const putRes = await fetch(url('/policy'), {
+    method: 'PUT',
+    body: JSON.stringify({ reserve: 10 * 1024 * 1024, cameras: { '*': { min: 0, max: 10_000_000 } } }),
+  });
+  assert.equal(putRes.status, 200);
+  // status must reach the full count within 15 s
+  let reached = 0;
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    const s = (await (await fetch(url('/status'))).json()) as { segments: number };
+    reached = s.segments;
+    if (reached >= 60_001) break;
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  assert.equal(reached, 60_000);
+  // sample peak rss over 5 s while sweeping
+  const rssBytes = () => {
+    const statm = readFileSync('/proc/self/statm', 'utf8').split(' ');
+    return Number(statm[1]) * 4096;
+  };
+  let peak = 0;
+  for (let i = 0; i < 10; i++) {
+    peak = Math.max(peak, rssBytes());
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  const peakMB = Math.round(peak / (1024 * 1024));
+  assert.ok(peakMB < 160, `memory ${peakMB} MB`);
 });

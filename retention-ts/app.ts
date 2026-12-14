@@ -1,31 +1,36 @@
 // Retention service: deletes old video segments so the video disk never fills,
 // never deletes held segments, and refuses to delete when its records are not trustworthy.
+import fs from 'node:fs';
 import http from 'node:http';
-import fsp from 'node:fs/promises';
-import type { Dirent } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { setFlagsFromString } from 'node:v8';
 import type { AddressInfo } from 'node:net';
+
+// Rule 8: hard V8 heap cap far below the 160 MB ceiling; the real working set is a few MB.
+try {
+  setFlagsFromString('--max-old-space-size=96');
+} catch {
+  /* best effort */
+}
 
 const CAM_RE = /^[a-z0-9-]{1,40}$/;
 const SEG_RE = /^(\d{13})-([1-9]\d{0,4})\.mp4$/;
 const STATE_BASENAME = 'state.json';
 const MAX_BODY = 1 << 20;
-const CLOCK_CAP_MS = 600_000; // rule 4: time is never later than 10 min after newest segment end
+const CLOCK_CAP_MS = 600_000; // rule 4: time is never later than 10 min after the newest segment end
+const STATUS_CACHE_MS = 2500; // status answers are at most 3 s old; stay under that with margin
 
 type CamLimits = { min: number; max: number };
 type Policy = { reserve: number; cameras: Record<string, CamLimits> };
 type Hold = { id: string; camera: string; from: number; to: number };
-type Segment = { camera: string; start: number; length: number; end: number; path: string };
 type Kind = 'missing' | 'damaged' | 'ok';
 type State = { kind: Kind; policy: Policy | null; holds: Hold[] };
+type Seg = { cam: string; start: number; end: number; name: string };
+type Checks = Map<string, Array<[number, number]>>;
 
 export type Config = { videoDir: string; stateDir: string; clockFile: string; port?: number; sweepMs?: number };
 export type App = { port: number; sweep: () => Promise<void>; close: () => Promise<void> };
-
-type FHandle = Awaited<ReturnType<typeof fsp.open>>;
-type FsStats = { size: number };
-type StatfsLike = { bsize: number | bigint; bavail?: number | bigint; available?: number | bigint };
 
 const isInt = (x: unknown): x is number => typeof x === 'number' && Number.isInteger(x);
 const isPlainObj = (x: unknown): x is Record<string, unknown> =>
@@ -109,15 +114,15 @@ function decodeState(raw: Buffer): { policy: Policy | null; holds: Hold[] } | nu
   return { policy, holds };
 }
 
-async function loadState(stateDir: string): Promise<State> {
+function loadStateSync(stateDir: string): State {
   try {
-    await fsp.mkdir(stateDir, { recursive: true });
+    fs.mkdirSync(stateDir, { recursive: true });
   } catch {
     return { kind: 'damaged', policy: null, holds: [] }; // records cannot be read
   }
   let raw: Buffer;
   try {
-    raw = await fsp.readFile(path.join(stateDir, STATE_BASENAME));
+    raw = fs.readFileSync(path.join(stateDir, STATE_BASENAME));
   } catch (e) {
     const code = (e as { code?: string }).code;
     return code === 'ENOENT'
@@ -129,57 +134,56 @@ async function loadState(stateDir: string): Promise<State> {
 }
 
 // Atomic + durable: temp file, fsync, rename, fsync dir. Throws (e.g. ENOSPC) on failure,
-// leaving the previous record intact.
-async function writeStateFile(stateDir: string, st: State): Promise<void> {
+// leaving the previous record intact. Runs synchronously so callers commit under a lock.
+function persistSync(stateDir: string, st: State, seq: number): void {
   const data = encodeState(st);
-  const tmp = path.join(stateDir, '.tmp-' + process.pid + '-' + Math.random().toString(36).slice(2, 10));
-  let fh: FHandle | null = null;
+  const tmp = path.join(stateDir, `.tmp-${process.pid}-${seq}`);
+  let fd = -1;
   try {
-    fh = await fsp.open(tmp, 'wx');
-    await fh.writeFile(data, 'utf8');
-    await fh.sync();
-    await fh.close();
-    fh = null;
-    await fsp.rename(tmp, path.join(stateDir, STATE_BASENAME));
-    let dh: FHandle | null = null;
+    fd = fs.openSync(tmp, 'wx');
+    fs.writeFileSync(fd, data, 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = -1;
+    fs.renameSync(tmp, path.join(stateDir, STATE_BASENAME));
+    const dfd = fs.openSync(stateDir, 'r');
     try {
-      dh = await fsp.open(stateDir, 'r');
-      await dh.sync();
+      fs.fsyncSync(dfd);
     } finally {
-      if (dh !== null) await dh.close();
+      fs.closeSync(dfd);
     }
   } finally {
-    if (fh !== null) {
+    if (fd !== -1) {
       try {
-        await fh.close();
+        fs.closeSync(fd);
       } catch {
         /* ignore */
       }
     }
     try {
-      await fsp.unlink(tmp);
+      fs.unlinkSync(tmp);
     } catch {
       /* ignore */
     }
   }
 }
 
-// ---------- video scan ----------
+// ---------- video scan (synchronous, allocation-light: names only, paths built on demand) ----------
 
-async function scanSegments(videoDir: string): Promise<Segment[]> {
-  const out: Segment[] = [];
-  let cams: Dirent[];
+function scanSegmentsSync(videoDir: string): Seg[] {
+  const out: Seg[] = [];
+  let cams: fs.Dirent[];
   try {
-    cams = await fsp.readdir(videoDir, { withFileTypes: true });
+    cams = fs.readdirSync(videoDir, { withFileTypes: true });
   } catch {
     return out;
   }
   for (const d of cams) {
-    if (!d.isDirectory() || !CAM_RE.test(d.name)) continue;
+    if (!d.isDirectory() || !CAM_RE.test(d.name)) continue; // camera dirs are real dirs, never links
     const dir = path.join(videoDir, d.name);
-    let files: Dirent[];
+    let files: fs.Dirent[];
     try {
-      files = await fsp.readdir(dir, { withFileTypes: true });
+      files = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
       continue;
     }
@@ -188,18 +192,18 @@ async function scanSegments(videoDir: string): Promise<Segment[]> {
       const m = SEG_RE.exec(f.name);
       if (m === null) continue;
       const length = Number(m[2]);
-      if (length < 1 || length > 60000) continue;
+      if (length > 60000) continue;
       const start = Number(m[1]);
-      out.push({ camera: d.name, start, length, end: start + length, path: path.join(dir, f.name) });
+      out.push({ cam: d.name, start, end: start + length, name: f.name });
     }
   }
   return out;
 }
 
-async function getFree(dir: string): Promise<number> {
+function freeSync(dir: string): number {
   try {
     // Node 24 StatFs uses POSIX statfs(2) names (bavail, bsize); older Node used available.
-    const s = (await fsp.statfs(dir)) as unknown as StatfsLike;
+    const s = fs.statfsSync(dir) as unknown as { bsize: number | bigint; bavail?: number | bigint; available?: number | bigint };
     const bavail = s.bavail ?? s.available;
     const free = Number(s.bsize) * Number(bavail);
     return Number.isSafeInteger(free) && free >= 0 ? free : Number.POSITIVE_INFINITY;
@@ -208,9 +212,9 @@ async function getFree(dir: string): Promise<number> {
   }
 }
 
-async function readClock(file: string): Promise<number | null> {
+function readClockSync(file: string): number | null {
   try {
-    const raw = (await fsp.readFile(file, 'utf8')).trim();
+    const raw = fs.readFileSync(file, 'utf8').trim();
     if (!/^[+-]?\d+$/.test(raw)) return null;
     const n = Number(raw);
     return Number.isSafeInteger(n) ? n : null;
@@ -219,148 +223,195 @@ async function readClock(file: string): Promise<number | null> {
   }
 }
 
-// Overlap check against merged, sorted hold intervals.
-function makeHeldCheck(holds: Hold[]): (s: Segment) => boolean {
-  const iv = holds.map((h) => [h.from, h.to] as [number, number]).sort((a, b) => a[0] - b[0]);
-  const merged: Array<[number, number]> = [];
-  for (const [a, b] of iv) {
-    const last = merged[merged.length - 1];
-    if (last !== undefined && a <= last[1]) {
-      if (b > last[1]) last[1] = b;
-    } else {
-      merged.push([a, b]);
+// ---------- holds: merged, sorted, per-camera intervals (a hold covers only its own camera) ----------
+
+function buildChecks(holds: readonly Hold[]): Checks {
+  const byCam = new Map<string, Array<[number, number]>>();
+  for (const h of holds) {
+    let iv = byCam.get(h.camera);
+    if (iv === undefined) {
+      iv = [];
+      byCam.set(h.camera, iv);
     }
+    iv.push([h.from, h.to]);
   }
-  return (s: Segment): boolean => {
-    let lo = 0;
-    let hi = merged.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (merged[mid][1] <= s.start) lo = mid + 1;
-      else hi = mid;
+  for (const [cam, iv] of byCam) {
+    iv.sort((a, b) => a[0] - b[0]);
+    const merged: Array<[number, number]> = [];
+    for (const [a, b] of iv) {
+      const last = merged[merged.length - 1];
+      if (last !== undefined && a <= last[1]) {
+        if (b > last[1]) last[1] = b;
+      } else {
+        merged.push([a, b]);
+      }
     }
-    return lo < merged.length && merged[lo][0] < s.end;
-  };
+    byCam.set(cam, merged);
+  }
+  return byCam;
 }
 
-async function safeUnlink(p: string): Promise<void> {
-  try {
-    const st = await fsp.lstat(p);
-    if (!st.isFile()) return;
-    await fsp.unlink(p);
-  } catch {
-    /* rule 5: a file that cannot be deleted never stops the others */
+// Half-open overlap of [start, end) with any merged [from, to) of this camera.
+function covered(checks: Checks, cam: string, start: number, end: number): boolean {
+  const iv = checks.get(cam);
+  if (iv === undefined) return false;
+  let lo = 0;
+  let hi = iv.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (iv[mid][1] <= start) lo = mid + 1;
+    else hi = mid;
   }
+  return lo < iv.length && iv[lo][0] < end;
 }
 
 // ---------- app ----------
 
 export async function startApp(cfg: Config): Promise<App> {
-  let st: State = await loadState(cfg.stateDir);
+  const videoDir = cfg.videoDir;
+  const stateDir = cfg.stateDir;
+  let st: State = loadStateSync(stateDir);
   let statusCache: { t: number; data: Record<string, unknown> } | null = null;
-  let writeQ: Promise<unknown> = Promise.resolve();
-
-  const persist = (next: State): Promise<void> => {
-    const run = () => writeStateFile(cfg.stateDir, next);
-    const p = writeQ.then(run, run);
-    writeQ = p.then(
-      () => undefined,
-      () => undefined
-    );
-    return p;
-  };
+  let holdsVersion = 0; // bumped whenever the live set of holds changes
+  let tmpSeq = 0;
 
   const limitsFor = (policy: Policy, cam: string): CamLimits => policy.cameras[cam] ?? policy.cameras['*'];
 
-  async function sweep(): Promise<void> {
+  // Fully synchronous: runs atomically with respect to HTTP handlers, so no hold answered
+  // "during" a sweep can be undone by that sweep — every sweep decision re-reads live holds,
+  // and a handler can only interleave between whole sweeps, never between a check and a delete.
+  function sweepSync(): void {
     if (st.kind !== 'ok' || st.policy === null) return; // rule 6
     const policy = st.policy;
-    const clock = await readClock(cfg.clockFile);
+    const segs = scanSegmentsSync(videoDir);
+    const clock = readClockSync(cfg.clockFile);
     const clockOk = clock !== null;
-    const segs = await scanSegments(cfg.videoDir);
-    const held = makeHeldCheck(st.holds);
     let newestEnd = Number.NEGATIVE_INFINITY;
     for (const s of segs) if (s.end > newestEnd) newestEnd = s.end;
     let t: number = clockOk ? (clock as number) : 0;
     if (clockOk && Number.isFinite(newestEnd)) t = Math.min(t, newestEnd + CLOCK_CAP_MS); // rule 4
 
-    let deleted = false;
+    let checks: Checks = new Map();
+    let ver = -1;
+    const isHeld = (s: Seg): boolean => {
+      if (ver !== holdsVersion) {
+        checks = buildChecks(st.holds); // live: sees every hold committed so far
+        ver = holdsVersion;
+      }
+      return covered(checks, s.cam, s.start, s.end);
+    };
 
-    // rule 3: age (skipped when clock is unreadable — rule 4)
+    let deleted = false;
+    const dirCache = new Map<string, string>();
+    const del = (s: Seg): void => {
+      let d = dirCache.get(s.cam);
+      if (d === undefined) {
+        d = path.join(videoDir, s.cam);
+        dirCache.set(s.cam, d);
+      }
+      try {
+        fs.unlinkSync(path.join(d, s.name)); // unlink never follows links; rule 5: failures never block others
+        deleted = true;
+      } catch {
+        /* gone, busy, permission... */
+      }
+    };
+
+    // rule 3: age (skipped when the clock is unreadable — rule 4)
     if (clockOk) {
       for (const s of segs) {
-        const lim = limitsFor(policy, s.camera);
-        if (t - s.end > lim.max * 1000 && !held(s)) {
-          await safeUnlink(s.path);
-          deleted = true;
-        }
+        const lim = limitsFor(policy, s.cam);
+        if (t - s.end > lim.max * 1000 && !isHeld(s)) del(s);
       }
     }
 
     // rule 2: space
-    let free = await getFree(cfg.videoDir);
+    let free = freeSync(videoDir);
     if (free < policy.reserve) {
-      const cand = segs.filter((s) => !held(s));
-      cand.sort((a, b) => a.start - b.start || (a.camera < b.camera ? -1 : a.camera > b.camera ? 1 : 0));
-      const phase1: Segment[] = [];
-      const phase2: Segment[] = [];
+      const cand = segs.filter((s) => !isHeld(s));
+      cand.sort((a, b) => a.start - b.start || (a.cam < b.cam ? -1 : a.cam > b.cam ? 1 : 0));
+      const phase1: Seg[] = [];
+      const phase2: Seg[] = [];
       for (const s of cand) {
-        const lim = limitsFor(policy, s.camera);
-        // clock unreadable => every segment counts as inside its min => phase1 empty
+        const lim = limitsFor(policy, s.cam);
+        // clock unreadable => every segment counts as inside its min => phase1 is empty
         if (clockOk && t - s.end > lim.min * 1000) phase1.push(s);
         else phase2.push(s);
       }
       for (const s of phase1.concat(phase2)) {
-        await safeUnlink(s.path);
-        deleted = true;
-        free = await getFree(cfg.videoDir);
-        if (free >= policy.reserve) break;
+        if (isHeld(s)) continue; // re-check live right before unlinking
+        del(s);
+        if (freeSync(videoDir) >= policy.reserve) break; // delete until not short, stop there
       }
     }
     if (deleted) statusCache = null;
   }
 
-  // Sweeps are serialized: an explicit sweep always runs after any in-flight one.
-  let sweepQ: Promise<void> = Promise.resolve();
-  const sweepNow = (): Promise<void> => {
-    const next = sweepQ.then(sweep, sweep);
-    sweepQ = next.catch(() => undefined);
-    return next;
-  };
-
-  async function statusData(): Promise<Record<string, unknown>> {
-    if (statusCache !== null && Date.now() - statusCache.t < 3000) return statusCache.data;
-    const free = await getFree(cfg.videoDir);
-    const segs = await scanSegments(cfg.videoDir);
+  const statsReused: fs.Stats = new (fs.Stats as unknown as new () => fs.Stats)();
+  function statusDataSync(): Record<string, unknown> {
+    if (statusCache !== null && Date.now() - statusCache.t < STATUS_CACHE_MS) return statusCache.data;
+    const free = freeSync(videoDir);
+    const segs = scanSegmentsSync(videoDir);
+    const dirCache = new Map<string, string>();
     let bytes = 0;
-    const CHUNK = 500;
-    for (let i = 0; i < segs.length; i += CHUNK) {
-      const sizes = await Promise.all(
-        segs.slice(i, i + CHUNK).map(async (s) => {
-          try {
-            return (await fsp.stat(s.path)).size;
-          } catch {
-            return 0;
-          }
-        })
-      );
-      for (const n of sizes) bytes += n;
+    for (const s of segs) {
+      try {
+        let d = dirCache.get(s.cam);
+        if (d === undefined) {
+          d = path.join(videoDir, s.cam);
+          dirCache.set(s.cam, d);
+        }
+        fs.statSync(path.join(d, s.name), { stats: statsReused });
+        bytes += statsReused.size;
+      } catch {
+        /* vanished between scan and stat */
+      }
     }
-    const held = makeHeldCheck(st.holds);
-    let heldCount = 0;
-    for (const s of segs) if (held(s)) heldCount++;
+    const checks = buildChecks(st.holds);
+    let held = 0;
+    for (const s of segs) if (covered(checks, s.cam, s.start, s.end)) held++;
     let state: string;
     if (st.kind !== 'ok' || st.policy === null) state = 'stopped';
     else state = free < st.policy.reserve ? 'short' : 'ok';
-    const data = { state, free, segments: segs.length, bytes, held: heldCount };
+    const data = { state, free, segments: segs.length, bytes, held };
     statusCache = { t: Date.now(), data };
     return data;
   }
 
+  // One serialized critical section for every change (PUT /policy, PUT /hold, DELETE /hold):
+  // read-modify-write runs synchronously start to finish, so concurrent changes queue up
+  // and cannot overwrite each other. A 200 is answered only after the record is durable.
+  let mutateQ: Promise<unknown> = Promise.resolve();
+  function mutate(fn: () => void): Promise<void> {
+    const p = mutateQ.then(fn, fn);
+    mutateQ = p.then(
+      () => undefined,
+      () => undefined
+    );
+    return p;
+  }
+
+  const commit = (next: State): number => {
+    // runs inside mutate(): returns the status code to answer
+    try {
+      persistSync(stateDir, next, ++tmpSeq);
+    } catch {
+      return 507; // rule 7: disk full / unwritable; in-memory state untouched
+    }
+    st = next;
+    holdsVersion++;
+    statusCache = null;
+    return 200;
+  };
+
   const json = (res: http.ServerResponse, code: number, obj: unknown): void => {
     const body = JSON.stringify(obj);
-    res.writeHead(code, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
-    res.end(body);
+    try {
+      res.writeHead(code, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+      res.end(body);
+    } catch {
+      /* client gone */
+    }
   };
 
   const readJson = async (req: http.IncomingMessage): Promise<unknown> => {
@@ -385,7 +436,7 @@ export async function startApp(cfg: Config): Promise<App> {
 
     if (pathname === '/status') {
       if (m !== 'GET') return json(res, 405, {});
-      return json(res, 200, await statusData());
+      return json(res, 200, statusDataSync());
     }
     if (pathname === '/holds') {
       if (m !== 'GET') return json(res, 405, {});
@@ -395,68 +446,51 @@ export async function startApp(cfg: Config): Promise<App> {
     }
     if (pathname === '/policy') {
       if (m !== 'PUT') return json(res, 405, {});
-      if (st.kind === 'damaged') return json(res, 503, {});
-      let body: unknown;
+      let body: unknown = null;
+      let malformed = false;
       try {
         body = await readJson(req);
       } catch {
-        return json(res, 400, {});
+        malformed = true;
       }
-      const policy = validPolicy(body);
-      if (policy === null) return json(res, 400, {});
-      const next: State = { kind: 'ok', policy, holds: st.holds };
-      try {
-        await persist(next);
-      } catch {
-        return json(res, 507, {}); // rule 7
-      }
-      st = next;
-      statusCache = null;
-      return json(res, 200, {});
+      return mutate(() => {
+        if (st.kind === 'damaged') return json(res, 503, {}); // rule 6
+        if (malformed) return json(res, 400, {});
+        const policy = validPolicy(body);
+        if (policy === null) return json(res, 400, {});
+        return json(res, commit({ kind: 'ok', policy, holds: st.holds }), {});
+      });
     }
     if (pathname === '/hold') {
       if (m !== 'PUT') return json(res, 405, {});
-      if (st.kind === 'damaged') return json(res, 503, {});
-      let body: unknown;
+      let body: unknown = null;
+      let malformed = false;
       try {
         body = await readJson(req);
       } catch {
-        return json(res, 400, {});
+        malformed = true;
       }
-      const hold = validHold(body);
-      if (hold === null) return json(res, 400, {});
-      const ex = st.holds.find((h) => h.id === hold.id);
-      if (ex !== undefined) {
-        if (ex.camera === hold.camera && ex.from === hold.from && ex.to === hold.to) {
-          return json(res, 200, {}); // the same again
+      const hold = malformed ? null : validHold(body);
+      return mutate(() => {
+        if (st.kind === 'damaged') return json(res, 503, {});
+        if (hold === null) return json(res, 400, {});
+        const ex = st.holds.find((h) => h.id === hold.id);
+        if (ex !== undefined) {
+          // same id, same content => 200; same id, anything different => 409
+          const same = ex.camera === hold.camera && ex.from === hold.from && ex.to === hold.to;
+          return json(res, same ? 200 : 409, {});
         }
-        return json(res, 409, {});
-      }
-      const next: State = { kind: 'ok', policy: st.policy, holds: [...st.holds, hold] };
-      try {
-        await persist(next);
-      } catch {
-        return json(res, 507, {});
-      }
-      st = next;
-      statusCache = null;
-      return json(res, 200, {});
+        return json(res, commit({ kind: 'ok', policy: st.policy, holds: [...st.holds, hold] }), {});
+      });
     }
     if (pathname.startsWith('/hold/')) {
       const id = pathname.slice('/hold/'.length);
       if (m !== 'DELETE') return json(res, 405, {});
-      if (st.kind === 'damaged') return json(res, 503, {});
-      const idx = st.holds.findIndex((h) => h.id === id);
-      if (idx < 0) return json(res, 404, {});
-      const next: State = { kind: 'ok', policy: st.policy, holds: st.holds.filter((h) => h.id !== id) };
-      try {
-        await persist(next);
-      } catch {
-        return json(res, 507, {});
-      }
-      st = next;
-      statusCache = null;
-      return json(res, 200, {});
+      return mutate(() => {
+        if (st.kind === 'damaged') return json(res, 503, {});
+        if (!st.holds.some((h) => h.id === id)) return json(res, 404, {});
+        return json(res, commit({ kind: 'ok', policy: st.policy, holds: st.holds.filter((h) => h.id !== id) }), {});
+      });
     }
     return json(res, 404, {});
   };
@@ -474,13 +508,19 @@ export async function startApp(cfg: Config): Promise<App> {
   await new Promise<void>((resolve) => server.listen(cfg.port ?? 0, '127.0.0.1', resolve));
   const port = (server.address() as AddressInfo).port;
   const timer = setInterval(() => {
-    void sweepNow().catch(() => undefined);
+    try {
+      sweepSync();
+    } catch {
+      /* a sweep must never take the service down */
+    }
   }, cfg.sweepMs ?? 250);
   timer.unref();
 
   return {
     port,
-    sweep: sweepNow,
+    sweep: async () => {
+      sweepSync();
+    },
     close: async () => {
       clearInterval(timer);
       server.closeAllConnections();
