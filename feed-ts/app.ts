@@ -739,8 +739,9 @@ class Feed {
     const writePiece = async (s: string): Promise<boolean> => {
       if (res.write(s)) return true;
       if (res.writableEnded || !res.writable) return false; // client gone: stop the page
-      await once(res, "drain");
-      return res.writable;
+      // a disconnected socket emits close, not drain: race so the page never hangs
+      await Promise.race([once(res, "drain"), once(res, "close")]);
+      return res.writable && !res.writableEnded;
     };
     while (pos < end) {
       const want = Math.min(buf.length, end - pos);
