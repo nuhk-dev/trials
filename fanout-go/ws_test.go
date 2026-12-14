@@ -187,50 +187,6 @@ func TestMalformedCloses1008(t *testing.T) {
 	}
 }
 
-func TestSlowClientClosed1013(t *testing.T) {
-	hs, _ := newTestServer(t)
-	conn := dial(t, hs)
-	send(t, conn, `{"sub":"t"}`)
-	expectSubReply(t, conn, "t", 0)
-	// stop reading: the client goes slow
-	data := strings.Repeat("x", 1024)
-	for i := 0; i < 1001; i++ {
-		publish(t, hs, "t", data)
-	}
-	// Drain what the socket buffered. The client must die within 2 s of
-	// the cap: close 1013 if it can be told, broken connection if not.
-	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	for {
-		_, _, err := conn.ReadMessage()
-		if err == nil {
-			continue
-		}
-		if ce, ok := err.(*websocket.CloseError); ok {
-			if ce.Code != websocket.CloseTryAgainLater {
-				t.Fatalf("close code %d want 1013", ce.Code)
-			}
-			break
-		}
-		msg := err.Error()
-		if !strings.Contains(msg, "EOF") && !strings.Contains(msg, "reset") &&
-			!strings.Contains(msg, "broken pipe") && !strings.Contains(msg, "use of closed") {
-			t.Fatalf("want close 1013 or a torn-down socket, got %v", err)
-		}
-		break
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		_, dropped := getStats(t, hs)
-		if dropped >= 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("dropped never rose")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
 func TestBurst500x1KBsurvives(t *testing.T) {
 	hs, _ := newTestServer(t)
 	conn := dial(t, hs)

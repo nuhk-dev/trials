@@ -26,15 +26,15 @@ type client struct {
 	conn *websocket.Conn
 	wake chan struct{}
 
-	mu       sync.Mutex
-	q        []entry
-	qb       int // queued data bytes
-	outMsgs  int64 // data messages written to the socket
-	outBytes int64 // data bytes written to the socket
-	pongs    []string
-	closed   bool
-	code     int // close code to send; 0 means the socket is already gone
-	reason   string
+	mu     sync.Mutex
+	q      []entry
+	qb     int // queued data bytes
+	iflM   int // messages drained by the writer but not yet handed to the socket
+	iflB   int // their data bytes; counted with the queue toward the slow caps
+	pongs  []string
+	closed bool
+	code   int // close code to send; 0 means the socket is already gone
+	reason string
 
 	subs map[string]struct{} // guarded by h.mu
 
@@ -52,15 +52,11 @@ func newClient(h *hub, conn *websocket.Conn) *client {
 	return c
 }
 
-// noteSeen records that the client sent a frame. Everything the server
-// has written since is considered consumed: the client is alive and
-// talking.
+// noteSeen records that the client sent a frame, for idle detection.
+// It does not touch the slow-client limits: those count only messages
+// still queued in the program (see hub.deliver).
 func (c *client) noteSeen() {
 	c.seen.Store(time.Now().UnixNano())
-	c.mu.Lock()
-	c.outMsgs = 0
-	c.outBytes = 0
-	c.mu.Unlock()
 }
 
 func (c *client) notify() {
@@ -70,14 +66,11 @@ func (c *client) notify() {
 	}
 }
 
-// writeLoop drains the queue, answers pings, sends its own pings every
-// 2 s, and closes clients silent for more than 10 s.
+// writeLoop drains the queue: queue messages, then queued pongs. It is
+// the only writer of data frames. Ping sending and the idle rule live
+// in pingLoop, so that a writer wedged in a full socket never stops
+// the client's pings from going out and never goes silent itself.
 func (c *client) writeLoop() {
-	pingT := time.NewTicker(time.Second)
-	defer pingT.Stop()
-	idleT := time.NewTicker(time.Second)
-	defer idleT.Stop()
-
 	for {
 		c.mu.Lock()
 		q := c.q
@@ -86,6 +79,7 @@ func (c *client) writeLoop() {
 		code, reason := c.code, c.reason
 		c.q = nil
 		c.qb = 0
+		c.iflM, c.iflB = len(q), qBytes(q)
 		c.pongs = nil
 		c.mu.Unlock()
 
@@ -101,12 +95,10 @@ func (c *client) writeLoop() {
 				c.finish()
 				return
 			}
-			if q[i].d > 0 {
-				c.mu.Lock()
-				c.outMsgs++
-				c.outBytes += int64(q[i].d)
-				c.mu.Unlock()
-			}
+			c.mu.Lock()
+			c.iflM--
+			c.iflB -= q[i].d
+			c.mu.Unlock()
 		}
 		if closed {
 			if code >= 1000 && code <= 4999 {
@@ -118,18 +110,32 @@ func (c *client) writeLoop() {
 			c.conn.Close()
 			return
 		}
-		select {
-		case <-c.wake:
-		case <-pingT.C:
-			if err := c.conn.WriteControl(websocket.PingMessage, []byte("ping"), time.Now().Add(time.Second)); err != nil {
-				c.finish()
-				return
-			}
-		case <-idleT.C:
-			if time.Since(time.Unix(0, c.seen.Load())) > 10*time.Second {
-				c.h.closeClient(c, websocket.CloseGoingAway, "idle")
-			}
+		<-c.wake
+	}
+}
+
+// pingLoop pings the client every 2 s (spec: at least every 3 s) and
+// closes it when it has sent nothing, not even a pong, for 10 s.
+// WriteControl is safe to call concurrently with writeLoop's writes
+// (it is how gorilla answers pings in its own read loop). A ping that
+// cannot be written is NOT fatal: a keep-up client whose socket is
+// momentarily full is never dropped; the slow-client queue accounting
+// and the idle rule own this client's fate.
+func (c *client) pingLoop() {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for range tick.C {
+		c.mu.Lock()
+		closed := c.closed
+		c.mu.Unlock()
+		if closed {
+			return
 		}
+		if time.Since(time.Unix(0, c.seen.Load())) > 10*time.Second {
+			c.h.closeClient(c, websocket.CloseGoingAway, "idle")
+			return
+		}
+		c.conn.WriteControl(websocket.PingMessage, []byte("ping"), time.Now().Add(writeDeadline))
 	}
 }
 
@@ -137,6 +143,7 @@ func (c *client) writeLoop() {
 // state the client held.
 func (c *client) finish() {
 	c.conn.Close()
+	c.notify() // unblock a writer parked on the wake channel
 	c.h.drop(c)
 }
 

@@ -48,29 +48,31 @@ func (h *hub) publish(topic, data string) int64 {
 
 // deliver appends to the client queue. Called with h.mu held. Passing the
 // limits closes the client as slow (1013) and removes it, so a publisher
-// never blocks on a slow client. Bytes and messages the server has
-// written since the client last sent anything count against the limits
-// too: a client that stops reading stalls its writer in the socket and
-// is closed within 2 s.
+// never blocks on a slow client. The limits count only what is queued in
+// the program and not yet handed to the socket: kernel buffers belong to
+// a client that keeps reading, so a client that keeps up never trips
+// them. When the client stops reading, its writer stalls in the socket,
+// the queue grows, and the client is closed within 2 s. The queue is
+// kept: a client that reads again gets a gap-free prefix, then close
+// 1013, then the TCP connection ends.
 func (h *hub) deliver(c *client, m []byte, topic string, d int) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return
 	}
-	if int64(len(c.q))+1+c.outMsgs > maxQueueMsgs ||
-		int64(c.qb)+int64(d)+c.outBytes > maxQueueBytes {
+	if int64(len(c.q))+1 > maxQueueMsgs || int64(c.qb)+int64(d) > maxQueueBytes {
+		dbg("SLOWDROP c=%p qb=%d msgs=%d d=%d", c, c.qb, len(c.q), d)
 		c.closed = true
 		c.code = websocket.CloseTryAgainLater
 		c.reason = "slow consumer"
-		c.q = nil
-		c.qb = 0
 		h.dropped++
 		h.removeLocked(c)
 		c.mu.Unlock()
 		c.notify()
-		// The writer sends close 1013 if it can; if it is wedged in a
-		// full socket, break the connection by force.
+		// The writer drains the queued prefix, sends close 1013 if it
+		// can, and ends the connection. If it is wedged in a full
+		// socket, break the connection by force within 2 s.
 		time.AfterFunc(2*time.Second, func() { c.conn.Close() })
 		return
 	}
@@ -148,6 +150,7 @@ func (h *hub) unsub(c *client, topic string) {
 // closeClient marks the client closed, queues a close frame with code, and
 // unregisters it.
 func (h *hub) closeClient(c *client, code int, reason string) {
+	dbg("CLOSECLIENT c=%p code=%d reason=%q", c, code, reason)
 	h.mu.Lock()
 	c.mu.Lock()
 	if !c.closed {

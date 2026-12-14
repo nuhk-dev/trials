@@ -103,6 +103,7 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	go c.writeLoop()
 	go c.readLoop()
+	go c.pingLoop()
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
