@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import http.client
 import json
 import os
 import signal
@@ -237,6 +238,7 @@ def test_http_errors(app: App) -> None:
     assert http(app, "GET", "/publish")[0] == 405
     assert http(app, "POST", "/stats", b"{}")[0] == 405
     assert http(app, "DELETE", "/stats")[0] == 405
+    assert http(app, "POST", "/ws", b"{}")[0] == 405
 
 
 def test_ws_upgrade_required(app: App) -> None:
@@ -410,6 +412,12 @@ def test_malformed_closes_1008(app: App) -> None:
         b'{"sub": 5}',
         b'{"sub": "a", "unsub": "b"}',
         b'"just a string"',
+        b'{"sub": "A"}',            # uppercase topic
+        b'{"sub": ""}',             # empty topic
+        b'{"sub": "' + b"a" * 61 + b'"}',  # 61 chars, limit 60
+        b'{"sub": "a\\n"}',         # topic with a newline
+        b'{"unsub": "A"}',          # bad topic in unsub
+        b'{"sub": "a b"}',          # space not allowed
     ]
     async def go() -> None:
         for payload in cases:
@@ -606,6 +614,131 @@ def test_slow_client_shed_1013(app: App) -> None:
     status, obj = http(app, "GET", "/stats")
     assert obj["dropped"] >= 1
     s.close()
+
+
+def scan_sendq(port: int) -> int:
+    """Sum of tx_queue (kernel send-queue bytes) for sockets on `port`."""
+    total = 0
+    with open("/proc/net/tcp") as f:
+        next(f)
+        for line in f:
+            parts = line.split()
+            if int(parts[1].split(":")[1], 16) == port:
+                total += int(parts[3].split(":")[0], 16)
+    return total
+
+
+def test_slow_by_count_is_closed(app: App) -> None:
+    """Non-reading client (SO_RCVBUF 4096): fill the kernel send queue in
+    batches of 25 (dropped must stay 0), then pile 1500 msgs behind it:
+    within 3 s dropped==1 (the 1000-message limit alone), and the bytes
+    the client reads are a gap-free prefix."""
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    s.connect(("127.0.0.1", app.port))
+    key = base64.b64encode(os.urandom(16)).decode()
+    s.sendall(
+        (
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode()
+    )
+    s.settimeout(10)
+    head = b""
+    while b"\r\n\r\n" not in head:
+        chunk = s.recv(4096)
+        assert chunk, "closed during handshake"
+        head += chunk
+    assert b"101" in head.split(b"\r\n", 1)[0]
+    send_json(s, {"sub": "t"})
+
+    conn = http.client.HTTPConnection("127.0.0.1", app.port, timeout=10)
+
+    def pub200() -> None:
+        body = json.dumps({"topic": "t", "data": "x" * 200})
+        conn.request("POST", "/publish", body=body,
+                     headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        assert resp.status == 200, resp.status
+        resp.read()
+
+    def dropped() -> int:
+        conn.request("GET", "/stats")
+        resp = conn.getresponse()
+        obj = json.loads(resp.read())
+        assert resp.status == 200
+        return int(obj["dropped"])
+
+    # phase 1: batches of 25 until the kernel send queue stops growing
+    prev = -1
+    plateau = 0
+    published = 0
+    while published < 40000:
+        for _ in range(25):
+            pub200()
+            published += 1
+        q = scan_sendq(app.port)
+        if q <= prev:
+            plateau += 1
+            if plateau >= 2:
+                break
+        else:
+            plateau = 0
+        prev = q
+    assert dropped() == 0, "closed while kernel queue was still growing"
+
+    # phase 2: 1500 more; closed by the message-count limit within 3 s
+    t0 = time.time()
+    closed = False
+    for i in range(1500):
+        pub200()
+        if (i + 1) % 25 == 0 and dropped():
+            closed = True
+            break
+    while not closed and time.time() - t0 < 3:
+        closed = dropped() > 0
+        if not closed:
+            time.sleep(0.05)
+    assert closed, "never closed"
+    assert time.time() - t0 <= 3.5, "not closed within 3 s"
+
+    # everything the client reads is a gap-free prefix 1, 2, 3, ...
+    s.settimeout(3)
+    buf = head.split(b"\r\n\r\n", 1)[1]
+    while True:
+        try:
+            chunk = s.recv(65536)
+        except (socket.timeout, TimeoutError, OSError):
+            break
+        if not chunk:
+            break
+        buf += chunk
+    ns: list[int] = []
+    i = 0
+    while i + 2 <= len(buf):
+        b0, b1 = buf[i], buf[i + 1]
+        ln = b1 & 0x7F
+        j = i + 2
+        if ln == 126:
+            ln = struct.unpack(">H", buf[j:j + 2])[0]
+            j += 2
+        elif ln == 127:
+            ln = struct.unpack(">Q", buf[j:j + 8])[0]
+            j += 8
+        if j + ln > len(buf):
+            break
+        if (b0 & 0x0F) == 0x1:  # text
+            try:
+                obj = json.loads(buf[j:j + ln])
+            except Exception:
+                obj = None
+            if isinstance(obj, dict) and "topic" in obj and "n" in obj:
+                ns.append(int(obj["n"]))
+        i = j + ln
+    assert ns == list(range(1, len(ns) + 1)), (len(ns), ns[:5], ns[-5:])
+    s.close()
+    conn.close()
 
 
 def test_burst_500x1k_survives(app: App) -> None:
