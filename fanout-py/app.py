@@ -38,7 +38,9 @@ MAX_TOPICS_PER_CLIENT = 200
 SLOW_MAX_MSGS = 1000              # queue depth -> close 1013
 SLOW_MAX_BYTES = 1 << 20          # 1 MiB of data bytes
 PING_INTERVAL = 2.0               # server pings at least every 3 s
-IDLE_TIMEOUT = 10.0               # nothing received (not even pong)
+IDLE_TIMEOUT = 10.5               # nothing received (not even pong); the
+                                  # check runs on the 2 s keeper tick, so an
+                                  # idle client dies by ~12.5 s (< 10 + 3 s)
 IDLE_GRACE = 2.0                  # close within 3 s of hitting 10 s
 STALL_TIMEOUT = 10.0              # unfinished HTTP request / upgrade
 SLOW_CLOSE_GRACE = 1.5            # close frame, then break by 1.5 s (< 2 s)
