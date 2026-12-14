@@ -1,15 +1,16 @@
 # How it stays correct
-- keys.bin in $DATA_DIR is the only file: the commit log, the commit point, and the feed.
-  Each record holds the whole change plus the idempotency key and request fingerprint.
-  Readers get pages by reading record bytes from keys.bin; writes are append-only.
-- One async fsync of keys.bin closes a group of appends; a 200 is answered only after that
-  round, so a 200 is durable, and 100+ puts/s stay cheap.
-- Startup: committed number = n of the last complete keys.bin record; a torn tail record is
-  truncated. Numbers start at 1, rise by exactly 1, never gap; readers only see durable data.
-- Disk full: write/fsync failure truncates keys.bin to the last fsync'd size, answers 507;
-  nothing partial survives; reads and restart work; writes resume when space returns.
-- RAM: heap capped (v8 flag) so Node GCs Buffer churn promptly; record buffer and scan
-  chunks are reused; pages are streamed. Keys verified by reading the record from disk
-  (64-bit hash collisions cannot merge keys); 190 MB data stays well under 170 MB.
-- Mutations run one at a time through a queue: a retried key returns the first n, racing
-  retries add nothing, remove-404 never records the key; long polls (150+) are async.
+- keys.bin in $DATA_DIR is the only file: commit log, commit point, and feed. Each record
+  holds the whole change plus the idempotency key and request fingerprint (append-only).
+- Invariant: memory (key table, live set, lastN) reflects ONLY records covered by a
+  completed fsync. Appends sit in a pending list; a 200 is answered only after the
+  group-fsync round covering the record's bytes succeeds, which publishes it (key table,
+  live set, readers) — readers never see undurable data.
+- One async fsync closes a group (boundary captured at issue); appends during it open the
+  next round. Fsync failure: roll back to the last durable prefix, rebuild memory from
+  that prefix alone, answer 507 (adds nothing); writes resume when space returns.
+  Startup: last complete record wins, torn tail truncated — numbers start at 1, rise by
+  1, never gap, never reused.
+- Key: durable hits answer the first n forever; concurrent same-key requests dedup onto
+  the in-flight record and share its fsync gate. Mutations run one at a time (queue).
+- RAM: heap capped; buffers reused; pages streamed with backpressure and a 4 MB byte cap
+  ("at most limit"); keys confirmed by reading records from disk: 190 MB stays <170 MB.

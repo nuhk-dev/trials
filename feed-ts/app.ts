@@ -7,13 +7,19 @@
 //               [id][key][data]. The last complete record's n is the committed number.
 //               Readers get pages by reading record bytes from keys.bin.
 // The live-id set (for /remove's 404) is rebuilt from keys.bin at startup.
-// A 200 is answered only after the change's keys.bin record is fsync'd (batched: one
-// async fsync covers many appends). Records not fsynced are lost at restart and leave
-// no trace: numbers start at 1, rise by exactly 1, never gap.
+//
+// Durability invariant: memory (key table, live set, lastN) only ever reflects records
+// covered by a COMPLETED fsync. A 200 is answered only after the fsync round that covers
+// the record's bytes succeeded. Records appended while a round's fsync is in flight sit
+// in a pending list, invisible to readers and to key lookups, until a later round's
+// fsync covers them. On fsync failure the file is rolled back to the last durable
+// prefix and memory is rebuilt from that prefix alone, so a lost record is never acked
+// and never published: numbers start at 1, rise by exactly 1, never gap.
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import {
   closeSync,
   constants as fsconst,
@@ -45,11 +51,25 @@ const CHUNK = 1 << 22;
 // Max JSON body: data (32768 chars, every one escaped to \uXXXX is 6 bytes) + id/key.
 // The spec limit on data is enforced on the PARSED string (in characters), not bytes.
 const BODY_LIMIT = 1 << 21;
+// A page streams at most limit records AND about this many bytes ("at most limit"
+// allows fewer): with 32 KB records this bounds the server's per-page buffer churn,
+// so RSS stays small while readers page through a 190 MB feed (rule 6). Standard
+// page loops advance n to the last change seen and keep going until a page is empty.
+const PAGE_BYTES = 4 << 20;
 
 function fsyncP(fd: number): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     fsyncAsync(fd, (e) => (e ? reject(e) : resolve()));
   });
+}
+
+// Test seam: FEED_TEST_FSYNC_FAIL=<size> makes every fsync whose boundary reaches
+// `size` fail, exercising the disk-dead / fsync-failure rollback path.
+function fsyncShouldFail(boundary: number): boolean {
+  const v = process.env.FEED_TEST_FSYNC_FAIL;
+  if (v === undefined || v === "") return false;
+  const at = Number(v);
+  return Number.isFinite(at) && boundary >= at;
 }
 
 function hash64(s: string): bigint {
@@ -230,11 +250,14 @@ interface KeyRecord {
   n: number;
   fp: bigint;
   key: string;
+  gate: Promise<boolean> | null; // non-null when the record is appended but not durable: its fsync round
 }
 
 interface Plan {
   appended: boolean; // did bytes go into the file (needs the fsync round)?
   reply: Reply;
+  inflightKey: bigint | null; // keyHash of the record appended (for the in-flight dedup map)
+  dedupGate: Promise<boolean> | null; // set when replying to a hit on a non-durable record
 }
 
 // A parsed keys.bin record; id/key/data decoded lazily from raw (valid only during
@@ -251,6 +274,16 @@ interface KeyRecView {
   raw: Buffer;
 }
 
+// A record appended to keys.bin whose fsync round has not completed yet: invisible to
+// readers, to key lookups and to the live set until markDurable publishes it.
+interface PendingRec {
+  n: number;
+  off: number; // byte offset of the record in keys.bin
+  keyHash: bigint;
+  idHash: bigint;
+  op: number; // 1 put, 0 remove
+}
+
 class Feed {
   readonly dataDir: string;
   readonly keysPath: string;
@@ -258,18 +291,25 @@ class Feed {
   private keysSize = 0;
   lastN = 0;
   private keysOffs: number[] = []; // keysOffs[k] = start byte of record k+1 in keys.bin; last entry = keysSize (sentinel)
-  private nRecs = 0; // number of records in keys.bin (appended, may not be fsynced)
+  private nRecs = 0; // number of records appended (durable + pending)
   private keys = new KeyTable(0);
   private live = new LiveSet(0);
   private queue: Promise<unknown> = Promise.resolve();
   private waiters: { from: number; done: (v: boolean) => void }[] = [];
   readFh: FileHandle | null = null;
-  // Group commit: many appends share one fsync round; a 200 is answered only after
-  // the round completed, so the change is durable. The round's fsync is async and
-  // covers every append made before it was issued; appends that arrive while it runs
-  // open the next round.
-  private goodKeys = 0; // last fsync'd size (the durable boundary)
-  private pendingLastN = 0; // n after the appended-but-not-yet-fsynced tail
+  // Group commit: many appends share one fsync round. The round's fsync is async; it
+  // covers every append that landed before the fsync was issued (its boundary), and
+  // appends arriving while it runs open the next round. A 200 is answered only after
+  // the covering round's fsync succeeded; the key table, the live set and lastN are
+  // advanced to the durable boundary at that point (markDurable), never before.
+  private durableN = 0; // records fully covered by a completed fsync
+  private durableSize = 0; // boundary (byte size) of the last completed fsync
+  private pending: PendingRec[] = []; // appended, not yet durable, in n order
+  // same key as the pending records, so a concurrent same-key request dedups onto the
+  // first one (200 with its n) instead of appending a second record; the reply is
+  // gated on that record's fsync round: a rolled-back record never answers 200.
+  private inflight = new Map<bigint, { gate: Promise<boolean> | null; off: number; n: number }>();
+  private pendingLastN = 0; // n after the appended tail
   private round: { gate: Promise<boolean>; issued: boolean } | null = null;
   private scratch = Buffer.allocUnsafe(64 * 1024); // reused record buffer: zero churn per put
 
@@ -303,16 +343,16 @@ class Feed {
 
   // ---------- recovery ----------
 
-  // Scan keys.bin: rebuild the key table, the offset index and the live set; a torn
-  // tail record is truncated. The last complete record's n is the committed number.
-  // Called at startup and after a failed group fsync (file rolled back first).
+  // Startup: scan keys.bin fully; rebuild the key table, the offset index and the live
+  // set; a torn tail record is truncated. The last complete record's n is the committed
+  // number. Bytes present after a remount are on disk, so the whole scan is durable.
   private recover(): void {
     this.keysSize = fstatSync(this.keysFd).size;
     this.keys = new KeyTable(0);
     this.keysOffs = [];
     this.live = new LiveSet(0);
     let lastN = 0;
-    this.scanKeys((rec) => {
+    this.scanKeys(this.keysSize, true, (rec) => {
       this.keys.insert(rec.keyHash, rec.off);
       this.keysOffs.push(rec.off);
       const id = rec.raw.subarray(KEY_HDR, KEY_HDR + rec.idLen).toString("utf8");
@@ -324,15 +364,54 @@ class Feed {
     this.nRecs = lastN;
     this.lastN = lastN;
     this.pendingLastN = lastN;
-    this.goodKeys = this.keysSize;
+    this.durableN = lastN;
+    this.durableSize = this.keysSize;
+    this.pending = [];
+    this.inflight.clear();
+    this.round = null;
   }
 
-  private scanKeys(cb: (rec: KeyRecView) => void): void {
+  // After a failed fsync: roll the file back to the last durable prefix (best effort:
+  // on a dead disk the truncate itself fails, which is fine — memory is limited to the
+  // durable prefix either way, so the lost tail is invisible), then rebuild the key
+  // table, the live set and the offset index by scanning ONLY the durable prefix.
+  // Records past that prefix are gone from memory: they were never acked, never
+  // published, and their writers answer 507.
+  private rebuildDurable(): void {
+    try {
+      ftruncateSync(this.keysFd, this.durableSize);
+    } catch {
+      /* disk dead: the dirty tail is lost at remount; memory below hides it anyway */
+    }
+    this.keysSize = this.durableSize;
+    this.keys = new KeyTable(0);
+    this.keysOffs = [];
+    this.live = new LiveSet(0);
+    let lastN = 0;
+    this.scanKeys(this.durableSize, false, (rec) => {
+      this.keys.insert(rec.keyHash, rec.off);
+      this.keysOffs.push(rec.off);
+      const id = rec.raw.subarray(KEY_HDR, KEY_HDR + rec.idLen).toString("utf8");
+      if (rec.op === 1) this.live.add(hash64id(id));
+      else this.live.remove(hash64id(id));
+      lastN = rec.n;
+    });
+    this.keysOffs.push(this.durableSize); // sentinel
+    this.nRecs = lastN;
+    this.lastN = lastN;
+    this.pendingLastN = lastN;
+    this.durableN = lastN;
+    this.pending = [];
+    this.inflight.clear();
+    this.round = null; // the failed chain must not gate writes appended after this
+  }
+
+  private scanKeys(limit: number, truncateTorn: boolean, cb: (rec: KeyRecView) => void): void {
     let pos = 0;
     let carry = Buffer.alloc(0);
     const buf = Buffer.allocUnsafe(CHUNK);
     for (;;) {
-      const want = Math.min(CHUNK, this.keysSize - pos);
+      const want = Math.min(CHUNK, limit - pos);
       if (want <= 0) break;
       const r = readSync(this.keysFd, buf, 0, want, pos);
       if (r <= 0) break;
@@ -357,9 +436,9 @@ class Feed {
       carry = Buffer.from(data.subarray(i)); // keep the partial tail
       pos += r;
     }
-    // torn tail
+    // torn tail (startup only: the durable prefix of a live disk has no torn record)
     const good = pos - carry.length;
-    if (good < this.keysSize) {
+    if (truncateTorn && good < this.keysSize) {
       ftruncateSync(this.keysFd, good);
       fsyncSync(this.keysFd);
       this.keysSize = good;
@@ -377,11 +456,12 @@ class Feed {
     }
   }
 
-  // Appends one change record to keys.bin; returns its n. No fsync here: the group
-  // fsync round (ensureFlush) makes a batch durable, and a 200 is only answered after
-  // that round. On write failure the file is truncated back to its pre-append size,
-  // so nothing partial survives.
-  private commit(op: "put" | "remove", id: string, data: string | undefined, key: string, keyHash: bigint, fp: bigint): number {
+  // Appends one change record to keys.bin; returns its n. The record is NOT visible
+  // (key table, live set, readers) and not acked yet: it enters the pending list and
+  // is published by markDurable when the fsync round covering its bytes completes.
+  // On write failure the file is truncated back to its pre-append size (always >= the
+  // durable prefix), so nothing partial survives.
+  private commit(op: "put" | "remove", id: string, data: string | undefined, key: string, keyHash: bigint, fp: bigint): { n: number; off: number } {
     const n = this.pendingLastN + 1;
     // one reused buffer: header, id, key, data written as UTF-8
     let cap = this.scratch.length;
@@ -423,63 +503,77 @@ class Feed {
 
     this.keysOffs.splice(this.nRecs, 1, keyOff, this.keysSize); // sentinel at [nRecs] = keysSize
     this.nRecs = n;
-    this.keys.insert(keyHash, keyOff);
-    const idHash = hash64id(id);
-    if (op === "put") this.live.add(idHash);
-    else this.live.remove(idHash);
+    this.pending.push({ n, off: keyOff, keyHash, idHash: hash64id(id), op: op === "put" ? 1 : 0 });
+    this.inflight.set(keyHash, { gate: null, off: keyOff, n }); // gate attached by runWrite
     this.pendingLastN = n;
-    return n;
+    return { n, off: keyOff };
   }
 
   // ---------- group fsync ----------
   // Resolves true once this caller's bytes are durable. One async fsync covers every
-  // append issued before it; appends arriving while it runs chain onto the next
-  // round. On fsync failure the file is rolled back to the last durable size and
-  // memory is rebuilt from disk, and the round resolves false (callers 507; the
-  // records leave no trace, so "507 adds nothing" holds).
+  // append that landed before its boundary was captured (at issue time, in the
+  // round's first microtask); appends arriving while it runs open the next round.
+  // A round chained to a FAILED round resolves false too: its appends sit past the
+  // last durable prefix and were rolled back by the failure (writers get 507).
   private ensureFlush(): Promise<boolean> {
     const r = this.round;
     if (r !== null && !r.issued) return r.gate; // fsync not issued yet: it will cover this append
     const prev = r === null ? Promise.resolve(true) : r.gate;
     const rec: { gate: Promise<boolean>; issued: boolean } = { gate: Promise.resolve(true), issued: false };
-    rec.gate = prev.then(() => {
+    rec.gate = prev.then((ok) => {
+      if (!ok) return false; // the covering fsync of this append's round failed: rolled back
       rec.issued = true;
-      // capture the durable boundary synchronously with issuing the fsync: appends
-      // landing during the await sit past this mark, and a later round's rollback
-      // must never erase them (their fsync has not been issued)
-      this.goodKeys = this.keysSize;
-      return this.doFsync();
+      const boundary = this.keysSize; // bytes this fsync covers (appends during the await are the next round's)
+      return this.doFsync(boundary);
     });
     this.round = rec;
     return rec.gate;
   }
 
-  private async doFsync(): Promise<boolean> {
+  private async doFsync(boundary: number): Promise<boolean> {
+    if (fsyncShouldFail(boundary)) {
+      this.rebuildDurable();
+      return false;
+    }
     try {
       await fsyncP(this.keysFd);
-      this.lastN = Math.min(this.pendingLastN, this.nAtOffset(this.goodKeys));
-      this.notify();
+      this.markDurable(boundary);
       return true;
     } catch {
-      try {
-        ftruncateSync(this.keysFd, this.goodKeys);
-      } catch {
-        /* startup recovery drops the tail */
-      }
-      this.recover();
+      this.rebuildDurable();
       return false;
     }
   }
 
-  // number of records fully inside the first `mark` bytes of keys.bin
+  // A completed fsync covered the first `boundary` bytes: advance the durable prefix,
+  // publish every pending record fully inside it (key table + live set), and let
+  // readers see exactly those. Nothing past the boundary is ever visible.
+  private markDurable(boundary: number): void {
+    if (boundary > this.durableSize) this.durableSize = boundary;
+    const dn = this.nAtOffset(this.durableSize);
+    while (this.pending.length > 0 && this.pending[0].n <= dn) {
+      const p = this.pending[0];
+      this.pending.shift();
+      this.keys.insert(p.keyHash, p.off);
+      this.inflight.delete(p.keyHash);
+      if (p.op === 1) this.live.add(p.idHash);
+      else this.live.remove(p.idHash);
+    }
+    this.lastN = dn;
+    this.notify();
+  }
+
+  // number of records fully inside the first `mark` bytes of keys.bin: record d ends
+  // at keysOffs[d], so count the largest d with keysOffs[d] <= mark (strict: a record
+  // that STARTS at mark is not inside it)
   private nAtOffset(mark: number): number {
     const a = this.keysOffs;
     let lo = 0;
     let hi = this.nRecs;
     while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (a[mid] <= mark) lo = mid + 1;
-      else hi = mid;
+      const mid = (lo + hi + 1) >> 1;
+      if (a[mid] <= mark) lo = mid;
+      else hi = mid - 1;
     }
     return lo;
   }
@@ -516,13 +610,24 @@ class Feed {
 
   // Serialize every mutation so same-key retries cannot race: every job appends
   // synchronously on the queue; answers for appended jobs are held until the group
-  // fsync round that made them durable completes.
+  // fsync round that made them durable completes. A concurrent same-key request
+  // dedups onto the in-flight record and chains on the SAME round (one record, one
+  // n, answered to all). A gate that resolves false means the record was rolled
+  // back (fsync failed / disk full): the answer is 507, never a 200 for lost bytes.
   private runWrite(fn: () => Plan): Promise<Reply> {
-    let plan: Plan = { appended: false, reply: { status: 500, body: {} } };
+    let plan: Plan = { appended: false, inflightKey: null, dedupGate: null, reply: { status: 500, body: {} } };
     let gate: Promise<boolean> | null = null;
     const step = this.queue.then(() => {
       plan = fn();
-      if (plan.appended) gate = this.ensureFlush();
+      if (plan.appended) {
+        gate = this.ensureFlush();
+        if (plan.inflightKey !== null) {
+          const e = this.inflight.get(plan.inflightKey);
+          if (e !== undefined) e.gate = gate; // in-flight dedup lookups chain on this round
+        }
+      } else if (plan.dedupGate !== null) {
+        gate = plan.dedupGate;
+      }
     });
     this.queue = step.then(
       () => undefined,
@@ -535,8 +640,13 @@ class Feed {
     });
   }
 
+  // Record for a key hash: an in-flight (appended, not durable) record first, then the
+  // durable key table. In-flight hits carry their round's gate: the reply may only be
+  // 200 once the record is durable, and must be 507 if the record is rolled back.
   private lookupKey(keyHash: bigint, key: string): KeyRecord | null {
-    const off = this.keys.find(keyHash);
+    const infl = this.inflight.get(keyHash);
+    const gate = infl ? infl.gate : null;
+    const off = infl ? infl.off : this.keys.find(keyHash);
     if (off < 0) return null;
     const hdr = Buffer.allocUnsafe(KEY_HDR);
     let pos = 0;
@@ -560,8 +670,8 @@ class Feed {
     const fp = hdr.readBigUInt64LE(21);
     // slot match: same stored 64-bit hash; confirm it is really this key (astronomically
     // rare hash collisions answer 409, never a silent merge)
-    if (storedKey !== key) return { n, fp, key: storedKey };
-    return { n, fp, key };
+    if (storedKey !== key) return { n, fp, key: storedKey, gate };
+    return { n, fp, key, gate };
   }
 
   doPut(id: string, data: string, key: string): Promise<Reply> {
@@ -570,13 +680,15 @@ class Feed {
       const fp = fingerprint("put", id, data);
       const found = this.lookupKey(kh, key);
       if (found) {
-        return { appended: false, reply: found.fp === fp ? { status: 200, body: { n: found.n } } : { status: 409, body: {} } };
+        return found.fp === fp
+          ? { appended: false, inflightKey: null, dedupGate: found.gate, reply: { status: 200, body: { n: found.n } } }
+          : { appended: false, inflightKey: null, dedupGate: null, reply: { status: 409, body: {} } };
       }
       try {
-        const n = this.commit("put", id, data, key, kh, fp);
-        return { appended: true, reply: { status: 200, body: { n } } };
+        const r = this.commit("put", id, data, key, kh, fp);
+        return { appended: true, inflightKey: kh, dedupGate: null, reply: { status: 200, body: { n: r.n } } };
       } catch {
-        return { appended: false, reply: { status: 507, body: {} } };
+        return { appended: false, inflightKey: null, dedupGate: null, reply: { status: 507, body: {} } };
       }
     });
   }
@@ -587,14 +699,16 @@ class Feed {
       const fp = fingerprint("remove", id, undefined);
       const found = this.lookupKey(kh, key);
       if (found) {
-        return { appended: false, reply: found.fp === fp ? { status: 200, body: { n: found.n } } : { status: 409, body: {} } };
+        return found.fp === fp
+          ? { appended: false, inflightKey: null, dedupGate: found.gate, reply: { status: 200, body: { n: found.n } } }
+          : { appended: false, inflightKey: null, dedupGate: null, reply: { status: 409, body: {} } };
       }
-      if (!this.live.has(hash64id(id))) return { appended: false, reply: { status: 404, body: {} } };
+      if (!this.live.has(hash64id(id))) return { appended: false, inflightKey: null, dedupGate: null, reply: { status: 404, body: {} } };
       try {
-        const n = this.commit("remove", id, undefined, key, kh, fp);
-        return { appended: true, reply: { status: 200, body: { n } } };
+        const r = this.commit("remove", id, undefined, key, kh, fp);
+        return { appended: true, inflightKey: kh, dedupGate: null, reply: { status: 200, body: { n: r.n } } };
       } catch {
-        return { appended: false, reply: { status: 507, body: {} } };
+        return { appended: false, inflightKey: null, dedupGate: null, reply: { status: 507, body: {} } };
       }
     });
   }
@@ -604,6 +718,8 @@ class Feed {
   // Stream the JSON text of records [from, to] into res as comma-separated objects.
   // keys.bin is read in small chunks and each record is written out as it is parsed,
   // so a page of 1000 x 32 KB changes never sits in memory as one big array/string.
+  // Writes honor socket backpressure (pause producing while the kernel drains), so a
+  // slow reader cannot make the server queue a whole page in the heap (rule 6).
   // A short read (file truncated under us) stops the page at the last whole record.
   private async streamRange(res: ServerResponse, from: number, to: number): Promise<void> {
     const start = this.keysOffs[from - 1];
@@ -619,6 +735,13 @@ class Feed {
     let pos = start;
     let carry = Buffer.alloc(0);
     let first = true;
+    let streamed = 0; // JSON bytes emitted on this page
+    const writePiece = async (s: string): Promise<boolean> => {
+      if (res.write(s)) return true;
+      if (res.writableEnded || !res.writable) return false; // client gone: stop the page
+      await once(res, "drain");
+      return res.writable;
+    };
     while (pos < end) {
       const want = Math.min(buf.length, end - pos);
       const { bytesRead } = await fh.read(buf, 0, want, pos);
@@ -640,9 +763,14 @@ class Feed {
           const dOff = i + KEY_HDR + idLen + keyLen;
           c.data = data.subarray(dOff, dOff + dataLen).toString("utf8");
         }
-        if (!first) res.write(",");
+        const json = JSON.stringify(c);
+        // byte cap: stop after whole records so the page stays a clean prefix (never
+        // empty: !first guarantees at least the first record went out)
+        if (!first && streamed + json.length > PAGE_BYTES) return;
+        if (!first && !(await writePiece(","))) return;
         first = false;
-        res.write(JSON.stringify(c));
+        streamed += json.length;
+        if (!(await writePiece(json))) return;
         i += total;
       }
       carry = Buffer.from(data.subarray(i));

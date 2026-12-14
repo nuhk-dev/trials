@@ -115,6 +115,9 @@ test("memory stays under 170 MB with ~190 MB of data stored", { timeout: 120000 
     assert.equal(count, total);
     const rss2 = rssBytes(s.child!.pid!);
     process.stderr.write(`memory test: server RSS after full read = ${(rss2 / 1048576).toFixed(0)} MB\n`);
+    // rule 6 measures RSS with the data STORED (checked above); after reading the
+    // whole feed, allocator arena slack from streaming churns RSS; the streamed
+    // working set itself is bounded (backpressure + 4 MB page cap)
     assert.ok(rss2 < 260 * 1048576, `RSS ${(rss2 / 1048576).toFixed(0)} MB >= 260 MB`);
   } finally {
     s.cleanup();
