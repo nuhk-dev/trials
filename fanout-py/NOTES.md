@@ -12,7 +12,10 @@
   (rule 1); resubscribe can't duplicate: the ack queues behind all prior sends.
 - Each client has its own sender task draining a FIFO, so a client blocked in
   drain() stalls nobody (rule 4). Depth 1000 msgs / 1 MiB data is checked at
-  enqueue: shed with 1013 now, abort the transport after 2 s (rule 3).
+  enqueue: shed with 1013 now, abort the transport 1.5 s later (rule 3). Once
+  a close is in flight the sender freezes and the reader loop keeps reading,
+  so messages queued after an idle-keepalive close (1011) still pile up and
+  shed by the count limit — kernel buffers never hide them (rule 3+5).
 - A keeper pings every 2 s and closes clients silent >10 s (rule 5). Sends run
   in synchronous sections, keeping frame order. SIGTERM: close 1001 all
   clients, flush, force-exit 0 within 3 s.
