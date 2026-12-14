@@ -1,5 +1,6 @@
-// Spawns the real entry point (node app.ts) as a child, kills it without warning
-// (like a power cut), restarts it on the same folder and checks durability.
+// Spawns the real entry point (node app.ts) as a child on an ephemeral port, kills
+// it without warning (like a power cut), restarts it on the same folder and checks
+// durability.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -12,30 +13,39 @@ const APP = join(dirname(fileURLToPath(import.meta.url)), "..", "app.ts");
 
 class Server {
   dir: string;
-  port: number;
+  port = 0;
   child: ChildProcess | null = null;
-  constructor(dir: string, port: number) {
+  constructor(dir: string) {
     this.dir = dir;
-    this.port = port;
   }
   get url(): string {
     return `http://127.0.0.1:${this.port}`;
   }
-  async start(): Promise<void> {
+  start(): Promise<void> {
     this.child = spawn(process.execPath, [APP], {
-      env: { ...process.env, PORT: String(this.port), DATA_DIR: this.dir },
+      env: { ...process.env, PORT: "0", DATA_DIR: this.dir },
       stdio: ["ignore", "pipe", "pipe"],
     });
+    this.child.stdout?.resume();
+    this.child.stderr?.on("data", (c: Buffer) => {
+      const m = /feed listening on 127\.0\.0\.1:(\d+)/.exec(c.toString());
+      if (m) this.port = Number(m[1]);
+    });
+    return this.waitUp();
+  }
+  private async waitUp(): Promise<void> {
     const deadline = Date.now() + 10000;
     for (;;) {
-      try {
-        const r = await fetch(this.url + "/since?n=0", { signal: AbortSignal.timeout(1000) });
-        if (r.status === 200) return;
-      } catch {
-        /* not up yet */
+      if (this.port > 0) {
+        try {
+          const r = await fetch(this.url + "/since?n=0", { signal: AbortSignal.timeout(1000) });
+          if (r.status === 200) return;
+        } catch {
+          /* not up yet */
+        }
       }
       if (Date.now() > deadline) throw new Error("server did not come up");
-      await new Promise((r) => setTimeout(r, 100));
+      await new Promise((r) => setTimeout(r, 50));
     }
   }
   async post(p: string, o: unknown): Promise<Response> {
@@ -62,7 +72,7 @@ async function postOk(s: Server, o: unknown): Promise<number> {
 
 test("survives SIGKILL: numbering, keys, live ids, reader monotonicity", async () => {
   const dir = mkdtempSync(join(tmpdir(), "feedkill-"));
-  const s = new Server(dir, 39111);
+  const s = new Server(dir);
   try {
     await s.start();
     assert.equal(await postOk(s, { id: "a", data: "one", key: "K1" }), 1);
@@ -100,19 +110,13 @@ test("survives SIGKILL: numbering, keys, live ids, reader monotonicity", async (
 
 test("torn last record is dropped, numbers keep going", async () => {
   const dir = mkdtempSync(join(tmpdir(), "feedtorn-"));
-  const s = new Server(dir, 39112);
+  const s = new Server(dir);
   try {
     await s.start();
     assert.equal(await postOk(s, { id: "a", data: "one", key: "K1" }), 1);
     s.killNow();
-    // simulate a half-written record: append garbage to every file, then restart
-    for (const [f, junk] of [
-      ["feed.log", '{"n":2,"id":"a","op":"put","data":"trun'],
-      ["keys.bin", Buffer.from([1, 2, 3, 4, 5]).toString("latin1")],
-      ["live.bin", Buffer.from([9, 9]).toString("latin1")],
-    ] as const) {
-      writeFileSync(join(dir, f), Buffer.concat([readFileSync(join(dir, f)), Buffer.from(junk, "latin1")], ));
-    }
+    // simulate a half-written record: append garbage to keys.bin, then restart
+    writeFileSync(join(dir, "keys.bin"), Buffer.concat([readFileSync(join(dir, "keys.bin")), Buffer.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])]));
     await s.start();
     const s1 = await (await s.get("/since?n=0")).json() as any;
     assert.equal(s1.last, 1);
@@ -128,7 +132,7 @@ test("torn last record is dropped, numbers keep going", async () => {
 
 test("restart is quick and only writes inside DATA_DIR", async () => {
   const dir = mkdtempSync(join(tmpdir(), "feeddir-"));
-  const s = new Server(dir, 39113);
+  const s = new Server(dir);
   try {
     const t0 = Date.now();
     await s.start();
@@ -139,7 +143,7 @@ test("restart is quick and only writes inside DATA_DIR", async () => {
     await s.start();
     assert.ok(Date.now() - t1 < 10000, "restart must accept connections within 10s");
     const files = readdirSync(dir).sort();
-    assert.deepEqual(files, ["feed.log", "keys.bin", "live.bin"]);
+    assert.deepEqual(files, ["keys.bin"]);
   } finally {
     s.cleanup();
   }
