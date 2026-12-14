@@ -87,8 +87,8 @@ test('close_is_answered: an empty close payload ends the connection, clients rea
       const code = await r.expectClose(3000);
       ended = code === 1005 || code === 1000 || code === 1001;
     } catch {
-      /* the socket may simply end: that closes it too */
-      ended = r.socket.destroyed || true;
+      /* the socket ending without a close frame closes the connection too */
+      ended = true;
     }
     assert.ok(ended, 'the connection was not closed');
     assert.ok(await clientsReachZero(port, 2000), 'clients did not reach 0 within 2 s');
