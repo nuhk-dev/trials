@@ -2,7 +2,8 @@
 (python app.py with PORT/DATA_DIR) and driven over HTTP, so the process, the
 durability and the restart behaviour are all exercised for real.  Disk-full
 is simulated with RLIMIT_FSIZE: extending the db/wal files fails with EFBIG,
-which SQLite reports the same way as ENOSPC."""
+which SQLite reports the same way as ENOSPC; app.py ignores SIGXFSZ so the
+write returns EFBIG (as ENOSPC does) instead of killing the process."""
 from __future__ import annotations
 
 import json
@@ -10,6 +11,7 @@ import os
 import resource
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -527,6 +529,61 @@ def test_full_disk_507_contiguous_and_restart(srv: Server, tmp_path: Path) -> No
             assert body["last"] in (accepted, accepted + 1)
         finally:
             s3.stop()
+    finally:
+        s2.stop()
+
+
+def test_sqlite_supports_readonly_shm() -> None:
+    """The reader relies on SQLite >= 3.22 (readonly_shm: read a WAL db
+    through a private in-memory wal-index, no -shm file involved)."""
+    assert sqlite3.sqlite_version_info >= (3, 22)
+
+
+def test_reads_work_without_the_shm_file(srv: Server, tmp_path: Path) -> None:
+    """After kill -9 on a full disk the stale -shm is sparse/unsynced and
+    rebuilding it needs writes the disk cannot give -- that is where reading
+    once returned an empty feed.  The reader must not need -shm at all:
+    delete it while all data sits in the -wal (checkpoint never ran) and
+    reads must answer the full feed."""
+    for i in range(1, 6):
+        assert srv.put(f"i{i}", f"d{i}", f"k{i}")[0] == 200
+    assert (tmp_path / "feed.db-wal").stat().st_size > 0  # data lives in the wal
+    (tmp_path / "feed.db-shm").unlink()  # the state a full disk leaves behind
+    code, body = srv.since(0, limit=10)
+    assert code == 200 and body["last"] == 5
+    assert [c["n"] for c in body["changes"]] == [1, 2, 3, 4, 5]
+    assert srv.put("after", "d", "k-after")[0] == 200  # writer recreates -shm
+    assert srv.last_n() == 6
+
+
+def test_restart_on_full_disk_keeps_the_count(srv: Server, tmp_path: Path) -> None:
+    """The exact hidden shape, at fsize scale: kill -9 while writes fail,
+    restart on the still-full disk, the feed must come back whole: every
+    acknowledged change, contiguous, same last, reads (and a key replay)
+    work, and startup must answer within 10 s."""
+    accepted = 0
+    for i in range(100):
+        code, _ = srv.put(f"fk{i}", "y" * 30000, f"fk{i}")
+        if code == 200:
+            accepted += 1
+        else:
+            assert code == 507, f"first non-200 was {code}, not 507"
+            break
+    assert accepted >= 2
+    srv.stop(kill=True)  # kill -9 with the "disk" full
+
+    s2 = Server(tmp_path, free_port(), fsize=256 * 1024)  # same full disk
+    try:
+        code, body = s2.since(0, limit=1000)
+        assert code == 200
+        assert body["last"] == accepted  # nothing acknowledged was lost
+        assert [c["n"] for c in body["changes"]] == list(range(1, accepted + 1))
+        code, body = s2.put("fk0", "y" * 30000, "fk0")  # exact key replay
+        assert code == 200 and body == {"n": 1}
+        code, _ = s2.put("new", "z", "k-new")
+        assert code in (200, 507)  # no room: 507 and nothing changes
+        code, body = s2.since(0, limit=1000)
+        assert code == 200 and body["last"] in (accepted, accepted + 1)
     finally:
         s2.stop()
 

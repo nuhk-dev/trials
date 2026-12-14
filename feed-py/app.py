@@ -2,11 +2,15 @@
 
 Storage is one SQLite database inside $DATA_DIR (stdlib sqlite3, WAL mode,
 synchronous=FULL), so a committed change is fsync'd before the 200 is sent
-and numbers never gap across a crash.  Nothing is opened or written at
-startup, so the service binds its port in milliseconds even on a full disk;
-the writer connection opens lazily only when the free-space pre-check has
-passed, and all reads use read-only connections, which run WAL recovery in
-memory and never create the -shm file that a full disk cannot hold.
+and numbers never gap across a crash.  Startup creates no file and opens no
+connection; it only unlinks a stale feed.db-shm (pure cache, never durable
+data; the call cannot fail for want of space).  So the port is bound in
+milliseconds on any disk.  The writer connection opens lazily, only behind
+the free-space pre-check.  All reads go through one persistent read-only
+connection opened with URI mode=ro&readonly_shm=1: SQLite >= 3.22 then reads
+the WAL through a private in-memory wal-index and never maps, recovers,
+creates or writes the -shm file, so reading survives a kill -9 on a full
+disk, where the stale sparse -shm would otherwise need writes to rebuild.
 """
 from __future__ import annotations
 
@@ -42,12 +46,14 @@ def _fp(op: str, id_: str, data: Optional[str]) -> str:
 class Feed:
     """Durable append log of changes plus a durable idempotency-key map.
 
-    Reads open the db read-only per query (WAL recovery in memory, no -shm
-    writes, safe on a full disk); one writer connection, serialised by a
-    process-wide lock, opens lazily the first time a write passes the
-    free-space pre-check, and is dropped after any failure so the next
-    write reopens on a healthy disk.  __init__ opens and writes nothing,
-    so startup can never fail, not even on a full disk.
+    Reads run on one persistent read-only connection (opened with
+    mode=ro&readonly_shm=1: a private in-memory wal-index, the -shm file is
+    never touched, so reads work on a full/read-only disk after a kill -9);
+    one writer connection, serialised by a process-wide lock, opens lazily
+    the first time a write passes the free-space pre-check, and is dropped
+    after any failure so the next write reopens on a healthy disk.
+    __init__ creates no file and opens no connection -- it only unlinks a
+    stale -shm (cache only), so startup can never fail, not on a full disk.
     """
 
     def __init__(self, data_dir: str) -> None:
@@ -57,15 +63,29 @@ class Feed:
         except OSError:
             pass  # the folder is specified to exist; keep serving regardless
         self.dbpath = os.path.join(self.data_dir, "feed.db")
+        # A -shm left by a killed process is pure cache; it may be sparse
+        # and unsynced, and recovering it needs disk writes a full disk
+        # cannot give.  Unlink it (no allocation, succeeds when full); the
+        # writer recreates it once the disk has room.  Never -wal: it is
+        # durable acknowledged data.
+        try:
+            os.unlink(self.dbpath + "-shm")
+        except OSError:
+            pass
         self.cond = threading.Condition(threading.Lock())  # writes + wakeups
         self.writer: Optional[sqlite3.Connection] = None  # opens lazily, under cond
+        self.read_lock = threading.Lock()  # guards the shared reader conn
+        self.reader: Optional[sqlite3.Connection] = None  # opens lazily, under read_lock
 
     # ---------- connections ----------
 
     def _open(self, read_only: bool) -> sqlite3.Connection:
         uri = Path(self.dbpath).as_uri()
         if read_only:
-            uri += "?mode=ro"
+            # readonly_shm (SQLite >= 3.22; unknown params are ignored by
+            # older SQLite): build the wal-index in private memory, never
+            # map/create/recover the -shm file, see every synced commit.
+            uri += "?mode=ro&readonly_shm=1"
         conn = sqlite3.connect(
             uri, uri=True, isolation_level=None, timeout=10.0, check_same_thread=False
         )
@@ -94,11 +114,23 @@ class Feed:
                 pass
             self.writer = None
 
-    def _open_read(self) -> Optional[sqlite3.Connection]:
-        try:
-            return self._open(read_only=True)
-        except sqlite3.Error:
-            return None  # db file does not exist yet: the feed is empty
+    def _get_reader(self) -> Optional[sqlite3.Connection]:
+        """Shared reader, opened on demand; caller holds read_lock."""
+        if self.reader is None:
+            try:
+                self.reader = self._open(read_only=True)
+            except sqlite3.Error:
+                return None  # db file does not exist yet: the feed is empty
+        return self.reader
+
+    def _drop_reader(self) -> None:
+        """Caller holds read_lock."""
+        if self.reader is not None:
+            try:
+                self.reader.close()
+            except sqlite3.Error:
+                pass
+            self.reader = None
 
     # ---------- reads ----------
 
@@ -109,24 +141,40 @@ class Feed:
     def read_query(
         self, n: int, limit: int
     ) -> tuple[list[tuple[int, str, str, Optional[str]]], int]:
-        """Snapshot read: changes above n (in order, <= limit) and the feed end."""
-        conn = self._open_read()
-        if conn is None:
-            return [], 0  # nothing stored yet
-        try:
-            last = self.last_n(conn)
-            rows = conn.execute(
-                "SELECT n, id, op, data FROM changes WHERE n > ? ORDER BY n LIMIT ?",
-                (n, limit),
-            ).fetchall()
-            return (
-                [(int(r[0]), str(r[1]), str(r[2]), None if r[3] is None else str(r[3])) for r in rows],
-                last,
-            )
-        except sqlite3.Error:
-            return [], 0  # no schema yet
-        finally:
-            conn.close()
+        """Snapshot read: changes above n (in order, <= limit) and the feed end.
+
+        One persistent read-only connection (readonly_shm) serves every
+        reader: the wal-index is built once per process life, queries
+        serialise on a lock (each is microseconds), and a reopen is
+        attempted once if the conn goes stale (e.g. schema created after)."""
+        with self.read_lock:
+            for attempt in (0, 1):
+                conn = self._get_reader()
+                if conn is None:
+                    return [], 0  # nothing stored yet
+                try:
+                    last = self.last_n(conn)
+                    rows = conn.execute(
+                        "SELECT n, id, op, data FROM changes WHERE n > ? ORDER BY n LIMIT ?",
+                        (n, limit),
+                    ).fetchall()
+                    return (
+                        [
+                            (
+                                int(r[0]),
+                                str(r[1]),
+                                str(r[2]),
+                                None if r[3] is None else str(r[3]),
+                            )
+                            for r in rows
+                        ],
+                        last,
+                    )
+                except sqlite3.Error:
+                    self._drop_reader()  # e.g. no schema yet: reopen once, then give up
+                    if attempt == 0:
+                        continue
+        return [], 0
 
     # ---------- writes ----------
 
@@ -436,6 +484,10 @@ def main() -> None:
     signal.signal(signal.SIGINT, lambda *_: os._exit(0))
     if hasattr(signal, "SIGPIPE"):
         signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    if hasattr(signal, "SIGXFSZ"):
+        # RLIMIT_FSIZE exceeded (the disk-full stand-in in the tests): let
+        # write() return EFBIG, which maps to 507, instead of dying.
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
     feed = Feed(data_dir)  # opens no connection and writes nothing
     Handler.feed = feed
     srv = FeedServer(("127.0.0.1", port), Handler)
