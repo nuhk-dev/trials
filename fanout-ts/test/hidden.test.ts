@@ -11,6 +11,43 @@ function linesReq(lines: string[]): string {
   return lines.join('\r\n') + '\r\n\r\n';
 }
 
+// rawHTTP stops at the header terminator; this one also reads the body, like
+// a normal client (requests) does.
+async function rawHTTPFull(port: number, text: string, timeout = 5000): Promise<string> {
+  const sock = await new Promise<net.Socket>((res, rej) => {
+    const s = net.createConnection({ port, host: '127.0.0.1' }, () => {
+      s.removeListener('error', rej);
+      res(s);
+    });
+    s.once('error', rej);
+  });
+  return new Promise<string>((res, rej) => {
+    let acc = Buffer.alloc(0);
+    const timer = setTimeout(() => {
+      sock.destroy();
+      rej(new Error('rawHTTPFull timeout'));
+    }, timeout);
+    sock.on('data', (d: Buffer) => {
+      acc = Buffer.concat([acc, d]);
+      const i = acc.indexOf('\r\n\r\n');
+      if (i < 0) return;
+      const head = acc.subarray(0, i).toString('latin1');
+      const m = /content-length: *(\d+)/i.exec(head);
+      const want = m === null ? 0 : Number(m[1]);
+      if (acc.length >= i + 4 + want) {
+        clearTimeout(timer);
+        sock.destroy();
+        res(acc.subarray(0, i + 4 + want).toString('latin1'));
+      }
+    });
+    sock.on('error', (e) => {
+      clearTimeout(timer);
+      rej(e);
+    });
+    sock.write(text);
+  });
+}
+
 function statusOf(head: string): number {
   return Number(/\s(\d{3})\s/.exec(head.split('\r\n')[0])?.[1] ?? -1);
 }
@@ -120,7 +157,7 @@ test('a standard python client’s requests are accepted', async () => {
       `POST /publish HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUser-Agent: python-requests/2.32.3\r\n` +
       `Accept-Encoding: gzip, deflate\r\nAccept: */*\r\nConnection: keep-alive\r\n` +
       `Content-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`;
-    const resp = await rawHTTP(port, req);
+    const resp = await rawHTTPFull(port, req);
     assert.equal(statusOf(resp), 200, resp.split('\r\n')[0]);
     assert.match(resp, /\{"n": ?1\}/);
 

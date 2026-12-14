@@ -188,10 +188,6 @@ function fail(c: Client, code: number, reason: string): void {
 
 function onMessage(c: Client, data: RawData, isBinary: boolean): void {
   c.lastSeen = Date.now();
-  if (process.env.DEBUG_WS) {
-    const b = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.alloc(0);
-    console.log(`[ws-msg] bin=${isBinary} len=${b.length} text=${b.toString('utf8').slice(0, 80)}`);
-  }
   if (c.closing) return;
   if (isBinary) {
     fail(c, 1003, 'binary messages are not accepted');
