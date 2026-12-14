@@ -107,7 +107,12 @@ func (c *camConn) onFrame(key bool, pts uint64, au []byte) {
 	s := c.seg
 	switch {
 	case pts <= s.lastPTS, pts-s.lastPTS > span5s:
-		c.endSeg(false, 0) // the PTS jumped: the frame is not recorded
+		// the PTS jumped: the segment ends before this frame; a keyframe
+		// starts the next one, any other frame is not recorded
+		c.endSeg(false, 0)
+		if key {
+			c.startSeg(key, pts, au)
+		}
 	case pts-s.firstPTS >= span60s:
 		c.endSeg(true, pts)
 		if key {

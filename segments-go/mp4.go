@@ -78,8 +78,14 @@ func buildMoov(sps, pps []byte, width, height uint16) []byte {
 		u32(0x00010000), []byte{0x01, 0x00}, make([]byte, 10),
 		identityMatrix, make([]byte, 24), u32(2)))
 
-	avc1 := box("avc1", concat(u32(0), make([]byte, 6), u16(1),
-		u16(0), u16(0), u16(width), u16(height),
+	// Standard VisualSampleEntry (ISO/IEC 14496-12): SampleEntry header
+	// (reserved[6] + data_reference_index), then pre_defined(2) +
+	// reserved[6], width/height as 32-bit, resolutions, reserved,
+	// frame_count, compressorname[32], depth, pre_defined. 74 bytes total
+	// before the avcC box.
+	avc1 := box("avc1", concat(make([]byte, 6), u16(1),
+		u16(0), make([]byte, 6),
+		u32(uint32(width)), u32(uint32(height)),
 		u32(0x00480000), u32(0x00480000), u32(0),
 		u16(1), make([]byte, 32), u16(0x0018), u16(0xFFFF),
 		buildAvcC(sps, pps)))

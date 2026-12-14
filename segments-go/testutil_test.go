@@ -83,6 +83,7 @@ type env struct {
 	srv  *Server
 	addr string
 	vd   string
+	segD time.Duration // how long waitForSegs waits for the segment files
 }
 
 func newEnv(t *testing.T) *env {
@@ -95,7 +96,7 @@ func newEnv(t *testing.T) *env {
 	}
 	go s.Serve(ln)
 	t.Cleanup(func() { ln.Close() })
-	return &env{srv: s, addr: ln.Addr().String(), vd: vd}
+	return &env{srv: s, addr: ln.Addr().String(), vd: vd, segD: 5 * time.Second}
 }
 
 func (e *env) dial(t *testing.T) net.Conn {
@@ -133,7 +134,11 @@ func (e *env) stream(t *testing.T, cam string, epoch uint64, pts []uint64, keys 
 // waitForSegs lists segment files of a camera, waiting for n of them.
 func (e *env) waitForSegs(t *testing.T, cam string, n int) []string {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	d := e.segD
+	if d == 0 {
+		d = 5 * time.Second
+	}
+	deadline := time.Now().Add(d)
 	for {
 		ents, _ := os.ReadDir(filepath.Join(e.vd, cam))
 		var names []string
@@ -166,6 +171,7 @@ func (e *env) readSeg(t *testing.T, cam, name string) []byte {
 type frag struct {
 	seq   uint32
 	base  uint32
+	dur   uint32
 	size  uint32
 	flags uint32
 	mdat  []byte
@@ -228,6 +234,7 @@ func expectLayout(t *testing.T, data []byte, w, h uint16, sps, pps []byte) []fra
 			t.Fatalf("trun sample count = %d, want 1", cnt)
 		}
 		doff := binary.BigEndian.Uint32(trun.data[8:12])
+		dur := binary.BigEndian.Uint32(trun.data[12:16])
 		size := binary.BigEndian.Uint32(trun.data[16:20])
 		flags := binary.BigEndian.Uint32(trun.data[20:24])
 		mdat := top[i+1].data
@@ -238,7 +245,7 @@ func expectLayout(t *testing.T, data []byte, w, h uint16, sps, pps []byte) []fra
 		if int(doff) != len(top[i].data)+16 {
 			t.Fatalf("data_offset %d, want %d", doff, len(top[i].data)+16)
 		}
-		frags = append(frags, frag{seq, base, size, flags, mdat})
+		frags = append(frags, frag{seq, base, dur, size, flags, mdat})
 		i += 2
 	}
 	return frags
@@ -327,18 +334,43 @@ func checkMoov(t *testing.T, moov []byte, w, h uint16, sps, pps []byte) {
 	if len(entries) != 1 || entries[0].typ != "avc1" {
 		t.Fatalf("stsd entries = %v", types(entries))
 	}
+	// Standard VisualSampleEntry: a client parses these fixed fields and
+	// finds the avcC box after exactly 74 bytes: reserved[6] data_ref(2)
+	// pre_defined(2) reserved[6] width(4) height(4) horiz(4) vert(4)
+	// reserved(4) frame_count(2) compressorname(32) depth(2) pre_defined(2).
 	avc := entries[0].data
-	// avc1 payload: vf(4) reserved(6) data_ref(2) pre_defined(2) reserved(2)
-	// width(2) height(2) ...
-	if binary.BigEndian.Uint16(avc[16:18]) != w || binary.BigEndian.Uint16(avc[18:20]) != h {
-		t.Fatalf("avc1 size = %dx%d, want %dx%d",
-			binary.BigEndian.Uint16(avc[16:18]), binary.BigEndian.Uint16(avc[18:20]), w, h)
+	if len(avc) < 74 {
+		t.Fatalf("avc1 header = %d bytes, want 74 before avcC", len(avc))
 	}
-	kids2, err := parseBoxes(avc[70:])
+	if binary.BigEndian.Uint32(avc[16:20]) != uint32(w) || binary.BigEndian.Uint32(avc[20:24]) != uint32(h) {
+		t.Fatalf("avc1 size = %dx%d, want %dx%d",
+			binary.BigEndian.Uint32(avc[16:20]), binary.BigEndian.Uint32(avc[20:24]), w, h)
+	}
+	for i := 0; i < 6; i++ {
+		if avc[i] != 0 {
+			t.Fatal("avc1 reserved not zero")
+		}
+	}
+	if binary.BigEndian.Uint16(avc[6:8]) != 1 {
+		t.Fatal("data_reference_index != 1")
+	}
+	if binary.BigEndian.Uint16(avc[36:38]) != 1 {
+		t.Fatal("frame_count != 1")
+	}
+	if binary.BigEndian.Uint16(avc[70:72]) != 0x0018 {
+		t.Fatal("depth != 0x0018")
+	}
+	kids2, err := parseBoxes(avc[74:])
 	if err != nil || len(kids2) != 1 || kids2[0].typ != "avcC" {
 		t.Fatalf("avc1 children = %v", types(kids2))
 	}
 	ac := kids2[0].data
+	if len(ac) < 8 || ac[0] != 1 {
+		t.Fatal("avcC configurationVersion != 1")
+	}
+	if ac[1] != sps[1] || ac[2] != sps[2] || ac[3] != sps[3] {
+		t.Fatal("avcC profile bytes differ from the SPS")
+	}
 	// ac[4] = reserved(6 bits, all 1) | lengthSizeMinusOne(2 bits)
 	if ac[4]&0x03 != 3 {
 		t.Fatal("lengthSizeMinusOne != 3")
@@ -348,6 +380,9 @@ func checkMoov(t *testing.T, moov []byte, w, h uint16, sps, pps []byte) {
 	exp = append(exp, pps...)
 	if !bytes.Contains(ac, exp) {
 		t.Fatal("avcC does not hold exactly the SPS and PPS")
+	}
+	if len(ac) != 11+len(sps)+len(pps) {
+		t.Fatalf("avcC payload = %d bytes, want %d", len(ac), 11+len(sps)+len(pps))
 	}
 	tk2, _ := parseBoxes(mvex.data)
 	if len(tk2) != 1 || tk2[0].typ != "trex" || binary.BigEndian.Uint32(tk2[0].data[4:8]) != 1 {

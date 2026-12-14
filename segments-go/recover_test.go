@@ -53,6 +53,12 @@ func TestRecoveryFinalizesTemp(t *testing.T) {
 	if len(frags) != 3 {
 		t.Fatalf("frags = %d, want 3", len(frags))
 	}
+	// last sample's duration must be settled to the previous sample's
+	for i, want := range []uint32{3600, 3600, 3600} {
+		if frags[i].dur != want {
+			t.Fatalf("sample %d dur = %d, want %d", i, frags[i].dur, want)
+		}
+	}
 }
 
 func TestRecoveryTruncatesTornTail(t *testing.T) {
@@ -119,9 +125,12 @@ func TestRecoveryKeepsNamedSegmentIntact(t *testing.T) {
 	if string(before) != string(after) {
 		t.Fatal("named segment was changed")
 	}
-	temps := tempsIn(t, filepath.Join(vd, "cam1"))
-	if len(temps) != 1 || temps[0] != filepath.Base(p2) {
-		t.Fatalf("colliding temp should be kept, got %v", temps)
+	// the colliding temp is dropped: no dot-file may remain
+	if temps := tempsIn(t, filepath.Join(vd, "cam1")); len(temps) != 0 {
+		t.Fatalf("colliding temp should be removed, got %v", temps)
+	}
+	if _, err := os.Stat(p2); !os.IsNotExist(err) {
+		t.Fatal("colliding temp file should be gone")
 	}
 }
 
@@ -145,17 +154,49 @@ func TestScanFragmentsMonotonic(t *testing.T) {
 	data, _ := os.ReadFile(path)
 	// last fragment: mdat = 8 + (4+40) bytes, moof = 96 bytes
 	off := len(data) - 96 - (8 + 44)
-	end, n, last, _, ok := scanFragments(data, 0)
-	if !ok || n != 3 || last != 7200 || end != int64(len(data)) {
-		t.Fatalf("end=%d n=%d last=%d ok=%v", end, n, last, ok)
+	end, n, last, _, mstart, ok := scanFragments(data, 0)
+	if !ok || n != 3 || last != 7200 || end != int64(len(data)) || mstart != uint64(off) {
+		t.Fatalf("end=%d n=%d last=%d mstart=%d ok=%v", end, n, last, mstart, ok)
 	}
 	// tfdt box within a moof: payload = mfhd(16) + traf(8 + tfhd(16) + tfdt(16) + trun(32));
 	// tfdt box starts at 8+16+8+16 = 48, its base value at 48+8+4 = 60.
 	b := append([]byte{}, data...)
 	p := off + 60
 	b[p], b[p+1], b[p+2], b[p+3] = 0, 0, 0, 100 // base = 100 <= 3600: drop fragment
-	end, n, last, prev, ok := scanFragments(b, 0)
+	end, n, last, prev, mstart, ok := scanFragments(b, 0)
 	if !ok || n != 2 || last != 3600 || prev != 0 || end != int64(off) {
 		t.Fatalf("after tamper: end=%d n=%d last=%d prev=%d ok=%v", end, n, last, prev, ok)
 	}
+	if want := uint64(off - 96 - (8 + 44)); mstart != want {
+		t.Fatalf("after tamper mstart = %d, want %d", mstart, want)
+	}
+}
+
+// A recovered segment's last sample duration is settled to the duration of
+// the sample before it (the next frame never arrived).
+func TestRecoverySettlesLastDuration(t *testing.T) {
+	vd := t.TempDir()
+	makeTemp(t, vd, "cam1", 0, 0, []uint64{0, 3000, 9003}, []bool{true, false, false})
+	recoverAll(vd)
+	names := listNames(t, filepath.Join(vd, "cam1"))
+	// last = 9003, dur = 9003-3000 = 6003, length = (9003+6003)/90 = 166
+	if len(names) != 1 || names[0] != "0000000000000-166.mp4" {
+		t.Fatalf("files = %v, want [0000000000000-166.mp4]", names)
+	}
+	frags := expectLayout(t, e0ReadFile(t, filepath.Join(vd, "cam1", names[0])), 640, 480, sps(), pps())
+	want := []uint32{3000, 6003, 6003}
+	for i, w := range want {
+		if frags[i].dur != w {
+			t.Fatalf("sample %d dur = %d, want %d", i, frags[i].dur, w)
+		}
+	}
+}
+
+func e0ReadFile(t *testing.T, p string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }

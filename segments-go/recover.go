@@ -72,7 +72,7 @@ func recoverTemp(path string) {
 	if err != nil {
 		return
 	}
-	end, n, last, prev, ok := scanFragments(data, first)
+	end, n, last, prev, mstart, ok := scanFragments(data, first)
 	if !ok {
 		return // header damaged: leave the file as it is
 	}
@@ -84,23 +84,25 @@ func recoverTemp(path string) {
 		if err := os.Truncate(path, end); err != nil {
 			return
 		}
-		if f, err := os.Open(path); err == nil {
-			f.Sync()
-			f.Close()
-		}
 	}
-	dur := uint64(3600)
-	if n >= 2 {
-		dur = last - prev
+	dur := lastDur(false, 0, last, prev, n)
+	if f, err := os.OpenFile(path, os.O_WRONLY, 0); err == nil {
+		// settle the last sample's duration (the next frame never arrived)
+		if _, err := f.WriteAt(u32(uint32(dur)), int64(mstart)+durFieldOff); err == nil {
+			f.Sync()
+		}
+		f.Close()
 	}
 	length := (last + dur - first) / 90
 	start := epoch + first/90
 	dir := filepath.Dir(path)
 	final := filepath.Join(dir, segName(start, length))
 	if _, err := os.Stat(final); err == nil {
-		return // keep the existing named segment untouched
+		os.Remove(path) // keep the existing named segment untouched
+		return
 	}
 	if err := os.Rename(path, final); err != nil {
+		os.Remove(path)
 		return
 	}
 	fsyncDir(dir)
@@ -108,24 +110,27 @@ func recoverTemp(path string) {
 
 // scanFragments walks the top-level boxes of a (possibly torn) temp file.
 // It returns the byte offset just after the last complete fragment, the
-// total sample count, the last and second-to-last sample PTS.
-func scanFragments(data []byte, firstPTS uint64) (end int64, n int, last, prev uint64, ok bool) {
+// total sample count, the last and second-to-last sample PTS, and the
+// offset of the last moof (for patching the last sample's duration;
+// ^0 when there is no complete fragment).
+func scanFragments(data []byte, firstPTS uint64) (end int64, n int, last, prev, mstart uint64, ok bool) {
 	off := 0
+	mstart = ^uint64(0)
 	var prevFragPTS uint64
 	st := func(s int) bool { return s < len(data) }
 	if !st(8) {
-		return 0, 0, 0, 0, false
+		return 0, 0, 0, 0, 0, false
 	}
 	if string(data[4:8]) != "ftyp" {
-		return 0, 0, 0, 0, false
+		return 0, 0, 0, 0, 0, false
 	}
 	sz := int(binary.BigEndian.Uint32(data[:4]))
 	if sz < 8 || !st(sz+8) || string(data[sz+4:sz+8]) != "moov" {
-		return 0, 0, 0, 0, false
+		return 0, 0, 0, 0, 0, false
 	}
 	off = sz + int(intAt(data, sz))
 	if !st(off) {
-		return int64(off), 0, 0, 0, true // header only
+		return int64(off), 0, 0, 0, 0, true // header only
 	}
 	for st(off+8) {
 		sz := int(intAt(data, off))
@@ -134,6 +139,7 @@ func scanFragments(data []byte, firstPTS uint64) (end int64, n int, last, prev u
 			break
 		}
 		if typ == "moof" {
+			moofStart := off
 			base, count, sum, ok := parseMoof(data[off+8 : off+sz])
 			if !ok {
 				break
@@ -160,11 +166,12 @@ func scanFragments(data []byte, firstPTS uint64) (end int64, n int, last, prev u
 			n += count
 			off = moff + msz
 			end = int64(off)
+			mstart = uint64(moofStart)
 			continue
 		}
 		break // ftyp/moov already seen; anything else stops the scan
 	}
-	return end, n, last, prev, true
+	return end, n, last, prev, mstart, true
 }
 
 func intAt(b []byte, i int) uint32 { return binary.BigEndian.Uint32(b[i:]) }

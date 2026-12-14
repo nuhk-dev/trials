@@ -1,10 +1,16 @@
 # How it stays correct
-- Every frame = one moof+mdat fragment, fdatasynced when accepted: a kill loses nothing, a power cut at most the last unsynced frames.
-- A segment keeps a `.w-<firstPTS>-<epoch>-...` name until complete, then fsync, rename to `<start>-<length>.mp4`, dir fsync; renames never overwrite a named file.
-- Startup: scan `.w-*` temps, keep complete moof/mdat pairs, truncate a torn tail, recompute start/length from the tfdt PTS values, rename.
-- Zero-frame temps and stray files are removed; nothing extra is left in VIDEO_DIR.
-- Length rule: last frame duration = next frame's PTS (2 s/60 s end), else the previous frame's duration, 3600 ticks if alone.
-- Rules 1-3 (keyframe start, 2 s/60 s, PTS jump, config change) are a per-connection state machine; a violation ends only that connection, its segment finalized as if closed.
-- A superseded connection drains its in-flight messages (50 ms) before ending, so what arrived is kept.
-- Disk full: a failed write/fsync truncates to the last durable byte, only that frame is lost, the connection stays open and retries each frame.
-- Stdlib only; fMP4 boxes are written byte-exact (bluenviron/mediacommon and peers checked; none gives the "exactly" layout the spec demands).
+- One goroutine per connection parses the strict wire protocol; any violation
+  ends only that connection; a superseded connection drains, closes, keeps.
+- Segmentation (keyframe start, 2 s keyframe cut, 60 s cap, PTS not
+  increasing / >5 s jump, config change) is applied per frame and mirrored
+  by a reference simulator in the tests.
+- Standard ISO BMFF: ftyp, moov with the standard 74-byte VisualSampleEntry
+  before avcC, then fixed 96-byte moof+mdat pairs; one sample per trun, real
+  durations, ISO sync/non-sync flags.
+- Every frame: WriteAt + fdatasync before acknowledgement, so the dot-named
+  file is always a valid segment; the previous sample's duration is patched
+  in the same sync.
+- Close: settle last duration, sync, rename, fsync dir; a named file is
+  never partly written. Restart: recover .w- temps (truncate torn tail,
+  settle duration, rename), never rewrite named segments; disk-full write
+  loses one frame, recording resumes by itself.
