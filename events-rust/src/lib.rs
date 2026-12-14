@@ -1,13 +1,12 @@
 //! Events service: HTTP + PostgreSQL, with per-request authorization.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
-use axum::routing::{delete, get, patch, put};
+use axum::routing::{get, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -25,6 +24,7 @@ const BODY_LIMIT: usize = 64 * 1024;
 
 // ---------------------------------------------------------------- errors
 
+#[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,
     message: String,
@@ -86,21 +86,25 @@ type Res = (StatusCode, Json<Value>);
 #[derive(Clone)]
 pub struct AppState {
     pool: PgPool,
-    admin: Arc<String>,
 }
 
 pub fn make_pool(url: &str) -> PgPool {
-    sqlx::postgres::PgPoolOptions::new()
+    let opts = sqlx::postgres::PgPoolOptions::new()
         .max_connections(10)
-        .acquire_timeout(Duration::from_millis(1500))
-        .connect_lazy(url)
+        .acquire_timeout(Duration::from_millis(1500));
+    opts.connect_lazy(url).unwrap_or_else(|e| {
+        // A syntactically broken URL: keep serving (everything answers 503).
+        eprintln!("DATABASE_URL is not usable: {e}");
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(10)
+            .acquire_timeout(Duration::from_millis(1500))
+            .connect_lazy("postgres://invalid.invalid:1/none")
+            .expect("static url")
+    })
 }
 
-pub fn build_router(pool: PgPool, admin: String) -> Router {
-    let state = AppState {
-        pool,
-        admin: Arc::new(admin),
-    };
+pub fn build_router(pool: PgPool, _admin: String) -> Router {
+    let state = AppState { pool };
     Router::new()
         .route("/me", get(me))
         .route("/grants", put(grant_put).delete(grant_delete))
@@ -1083,13 +1087,13 @@ mod tests {
         // missing field
         assert!(parse_json::<CreateEventReq>(&Bytes::from(
             r#"{"camera":"a","at":1,"kind":"person"}"#
-        )))
-        .is_err();
+        ))
+        .is_err());
         // wrong type
         assert!(parse_json::<CreateEventReq>(&Bytes::from(
             r#"{"camera":"a","at":1.5,"kind":"person","labels":[]}"#
-        )))
-        .is_err();
+        ))
+        .is_err());
         assert!(parse_json::<CreateEventReq>(&Bytes::from("")).is_err());
         assert!(parse_json::<CreateEventReq>(&Bytes::from("not json")).is_err());
     }

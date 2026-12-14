@@ -92,7 +92,9 @@ mod tests {
         assert!(!valid_labels(&l(&[""])));
         assert!(valid_labels(&l(&["ü"]))); // 1 char
         assert!(!valid_labels(&l(&["a".repeat(41).as_str()])));
-        assert!(valid_labels(&l(&vec!["x"; 16].as_slice())));
+        let sixteen: Vec<String> = (0..16).map(|i| format!("l{}", i)).collect();
+        assert!(valid_labels(&sixteen));
+        assert!(!valid_labels(&l(&vec!["x"; 16].as_slice()))); // duplicates
         let many: Vec<String> = (0..17).map(|i| format!("l{}", i)).collect();
         assert!(!valid_labels(&many));
     }
