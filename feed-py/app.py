@@ -1,15 +1,17 @@
 """Change feed: one ordered list of changes, replayable from a number.
 
-Storage is one SQLite database inside $DATA_DIR (stdlib sqlite3, rollback
-journal -- journal_mode=DELETE, synchronous=FULL): a commit's journal fsync
-completes before the 200 is sent, so an acknowledged change is on the disk,
-and after a commit the data lives in the single db file.  There are no
--wal/-shm side files: the reader opens the plain db read-only and works on
-a full (even read-only) disk; a hot journal from a mid-commit crash is
-replayed by opening read-write, which writes existing pages in place and
-deletes the journal -- all operations a full disk can do.  Startup creates
-no file and opens no connection (it only unlinks a stale -shm from a legacy
-run; a call a full disk cannot fail), so the port binds in milliseconds.
+Storage is one SQLite database inside $DATA_DIR (stdlib sqlite3, WAL mode,
+synchronous=FULL): the wal commit's fsync completes before the 200 goes out,
+so an acknowledged change is on the disk, and a kill -9 replays the wal.
+A full disk is detected honestly: wal/journal writes that cannot allocate
+return IOERR and map to 507 (journal modes under a size cap silently drop
+flushes past the cap, so WAL it is).  The reader opens the db read-only and
+rebuilds the wal-index in private memory, so it needs no -shm file at all
+-- that is the key to reading after a kill -9 on a full disk.  Startup
+creates no file and opens no connection; it only unlinks a stale feed.db-shm
+(pure cache; the call cannot fail for want of space), so the port binds in
+milliseconds on any disk.  The writer opens lazily, only behind the
+free-space pre-check, so -shm is ever created only while the disk has room.
 """
 from __future__ import annotations
 
@@ -49,16 +51,16 @@ _Req = tuple[str, str, Optional[str], str, str, "list[tuple[int, dict[str, Any]]
 class Feed:
     """Durable append log of changes plus a durable idempotency-key map.
 
-    Reads run on one persistent read-only connection on the plain db file
-    (journal_mode=DELETE: after a commit everything lives in the single
-    db file; no -wal/-shm exists for a full disk to choke on; a hot journal
-    left by a mid-commit crash is replayed by the read-write fallback
-    below, which needs only in-place writes and a delete -- both fine on a
-    full disk).  One writer connection, serialised by a process-wide lock,
-    opens lazily the first time a write passes the free-space pre-check,
-    and is dropped after any failure so the next write reopens on a healthy
-    disk.  __init__ creates no file and opens no connection, so startup can
-    never fail, not even on a full disk.
+    Each read opens the db read-only (mode=ro): SQLite reads the WAL with
+    a private in-memory wal-index, so reading survives kill -9 on a full
+    (even read-only) disk; if that open fails (e.g. a hot WAL needing
+    recovery) the reader falls back to a read-write open, whose recovery
+    writes only in place plus a delete -- fine on a full disk.  One writer
+    connection, serialised by a process-wide lock, opens lazily the first
+    time a write passes the free-space pre-check (so -shm is only ever
+    created with room), and is dropped after any failure so the next write
+    reopens on a healthy disk.  __init__ creates no file and opens no
+    connection, so startup can never fail, not even on a full disk.
     """
 
     def __init__(self, data_dir: str) -> None:
@@ -68,20 +70,10 @@ class Feed:
         except OSError:
             pass  # the folder is specified to exist; keep serving regardless
         self.dbpath = os.path.join(self.data_dir, "feed.db")
-        # A -shm from a legacy WAL-mode run is pure cache, and rebuilding a
-        # killed one needs writes a full disk cannot give.  Unlink it (no
-        # allocation, succeeds when full).  Never -wal: it can hold durable
-        # acknowledged data from such a run; the writer checkpoints it away.
-        try:
-            os.unlink(self.dbpath + "-shm")
-        except OSError:
-            pass
         self.cond = threading.Condition(threading.Lock())  # writes + wakeups
         self.queue: list[_Req] = []  # group-commit queue, guarded by cond
         self.committing = False  # a leader is draining the queue, under cond
         self.writer: Optional[sqlite3.Connection] = None  # opens lazily, under cond
-        self.read_lock = threading.Lock()  # guards the shared reader conn
-        self.reader: Optional[sqlite3.Connection] = None  # opens lazily, under read_lock
 
     # ---------- connections ----------
 
@@ -96,8 +88,9 @@ class Feed:
         conn.execute("PRAGMA cache_size=-%d" % CACHE_KB)
         conn.execute("PRAGMA temp_store=MEMORY")
         if not read_only:
-            conn.execute("PRAGMA journal_mode=DELETE")  # side files only mid-commit
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=FULL")  # commit == on the disk
+            conn.execute("PRAGMA wal_autocheckpoint=1000")  # wal stays small
         return conn
 
     def _get_writer(self) -> sqlite3.Connection:

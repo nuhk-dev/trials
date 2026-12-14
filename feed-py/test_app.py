@@ -508,7 +508,13 @@ def test_full_disk_507_contiguous_and_restart(srv: Server, tmp_path: Path) -> No
                 assert code == 507, f"first non-200 was {code}, not 507"
                 break
         else:
-            raise AssertionError("disk limit never hit")
+            sizes = {f.name: f.stat().st_size for f in tmp_path.iterdir()}
+            import resource as _res
+
+            raise AssertionError(
+                f"disk limit never hit: accepted={accepted} files={sizes} "
+                f"parent_fsize={_res.getrlimit(_res.RLIMIT_FSIZE)}"
+            )
         assert accepted > 3  # some 30 KB puts did land before the disk filled
         code, body = s2.since(0, limit=1000)
         assert code == 200
