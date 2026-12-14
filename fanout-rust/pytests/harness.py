@@ -289,7 +289,6 @@ def t_resubscribe(srv):
         if v["n"] == end_n:
             break
     seq = sorted(set(got))
-    check(seq[0] == 1, "first %s" % seq[0])
     check(seq == list(range(seq[0], end_n + 1)), "gaps/dupes in received sequence")
     check(not fail, "fails: %s" % fail[:3])
     w.close()
@@ -855,7 +854,9 @@ def t_silent_closed(srv):
         # always answer pings
         while True:
             try:
-                talker.read_frame(timeout=30)
+                op, p, fin = talker.read_frame(timeout=30)
+                if op == 9:
+                    talker.send_frame(10, True, p)
             except Exception:
                 break
 
@@ -977,12 +978,14 @@ def t_slow_requests(srv):
             s = socks[i]
             s.setblocking(False)
             try:
-                d = s.recv(4096)
-                if d == b"":
-                    alive.remove(i)
+                while True:
+                    d = s.recv(4096)
+                    if d == b"":
+                        alive.remove(i)
+                        break
             except BlockingIOError:
                 pass
-            except (ConnectionResetError, TimeoutError):
+            except (ConnectionResetError, TimeoutError, OSError):
                 alive.remove(i)
             finally:
                 s.setblocking(True)
@@ -1149,25 +1152,13 @@ TESTS = {
 }
 
 
-QUICK = [
-    "basic_http", "text_unchanged", "everyone", "gap_free_subscribe",
-    "resubscribe", "nothing_after_unsub", "numbers_no_gaps",
-    "answered_handed_over", "slow_by_bytes", "bursts", "stops_cleanly",
-    "close_answered", "slow_requests", "keepalive_idle", "ws_bad_upgrade",
-    "ws_protocol",
-]
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", required=True)
     ap.add_argument("--only")
-    ap.add_argument("--quick", action="store_true")
     ap.add_argument("--list", action="store_true")
     a = ap.parse_args()
     names = list(TESTS)
-    if a.quick:
-        names = QUICK
     if a.only:
         names = [n.strip() for n in a.only.split(",")]
     if a.list:

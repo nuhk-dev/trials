@@ -254,6 +254,16 @@ fn expect_close(ws: &mut Ws, want: u16) {
     assert_eq!(close_code(&p), want);
 }
 
+fn expect_close_logged(app: &App, ws: &mut Ws, want: u16) {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| expect_close(ws, want)));
+    if r.is_err() {
+        panic!(
+            "close {want} not received; server log:\n{}",
+            app.server_log()
+        );
+    }
+}
+
 // ---------------------------------------------------------- tests
 
 #[test]
@@ -431,18 +441,14 @@ fn ws_protocol_violations() {
     w.read_json();
     w.send_frame(2, true, b"bin");
     w.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        expect_close(&mut w, 1003);
-    }));
-    if r.is_err() {
-        panic!("binary close failed; server log:\n{}", app.server_log());
-    }
+    expect_close_logged(&app, &mut w, 1003);
 
     // unmasked client frame -> 1002
     let mut w = Ws::connect(&app);
     w.read_json();
     w.send_frame_masked(1, true, b"{\"sub\":\"a\"}", false);
-    expect_close(&mut w, 1002);
+    w.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    expect_close_logged(&app, &mut w, 1002);
 
     // reserved bit set -> 1002
     let mut w = Ws::connect(&app);
@@ -450,19 +456,22 @@ fn ws_protocol_violations() {
     let mut f: Vec<u8> = vec![0xc1, 0x84, 0x3a, 0x17, 0xc9, 0x5e];
     f.extend(b"ab".iter().enumerate().map(|(i, b)| b ^ [0x3a, 0x17, 0xc9, 0x5e][i % 4]));
     w.s.write_all(&f).unwrap();
-    expect_close(&mut w, 1002);
+    w.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    expect_close_logged(&app, &mut w, 1002);
 
     // text that is not UTF-8 -> 1007
     let mut w = Ws::connect(&app);
     w.read_json();
     w.send_frame(1, true, &[0xff, 0xfe, 0x00]);
-    expect_close(&mut w, 1007);
+    w.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    expect_close_logged(&app, &mut w, 1007);
 
     // message over 4096 bytes -> 1009
     let mut w = Ws::connect(&app);
     w.read_json();
     w.send_text(&"a".repeat(5000));
-    expect_close(&mut w, 1009);
+    w.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    expect_close_logged(&app, &mut w, 1009);
 }
 
 #[test]
