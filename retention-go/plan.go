@@ -18,6 +18,15 @@ type seg struct {
 	Lim    Limits
 }
 
+// maxPlanPerCycle caps how many files one cycle may delete. The cycle runs
+// every 200 ms, so this is ~1000 files/s: fast enough for the space and age
+// rules, and slow enough that a hold answered while a big backlog is being
+// deleted is seen by the next plan and the per-file check.
+const maxPlanPerCycle = 200
+
+// removeFile is a seam so tests can simulate files that cannot be deleted.
+var removeFile = os.Remove
+
 // readClock reads the current time in Unix ms. The clock is unusable when it
 // is not a whole number (then n == 0, ok == false).
 func readClock(path string) (int64, bool) {
@@ -60,36 +69,16 @@ func limitsFor(pol *Policy, camera string) Limits {
 	return pol.Cameras["*"]
 }
 
-// planDeletions returns segments to remove: first every non-held segment
-// that ended more than its max ago (only when the clock is usable), then,
-// while free stays under reserve, oldest start first: segments that ended
-// more than their min ago, and if those run out the rest. Held segments are
-// never in the plan.
-func planDeletions(segs []seg, clockOK bool, eff int64, free, reserve int64) []seg {
+// planDeletions returns at most maxPlan segments to remove, oldest start
+// first: first every non-held segment that ended more than its max ago (only
+// when the clock is usable), then, while free stays under reserve, segments
+// that ended more than their camera's min ago, and if those run out, the
+// rest. Held segments and paths in failed (files a previous removal proved
+// unremovable) are never in the plan: counting them toward the space budget
+// would let the shortage stall on them.
+func planDeletions(segs []seg, clockOK bool, eff int64, free, reserve int64, failed map[string]bool, maxPlan int) []seg {
 	plan := make([]seg, 0, 16)
 	if len(segs) == 0 {
-		return plan
-	}
-	picked := make([]bool, len(segs))
-	freed := int64(0)
-	if clockOK {
-		for i := range segs {
-			sg := &segs[i]
-			if sg.Held {
-				continue
-			}
-			if eff-(sg.Start+sg.Length) > sg.Lim.Max*1000 {
-				picked[i] = true
-				plan = append(plan, *sg)
-				freed += sg.Size
-			}
-		}
-	}
-	if free >= reserve {
-		return plan
-	}
-	need := reserve - free - freed
-	if need <= 0 {
 		return plan
 	}
 	order := make([]int, len(segs))
@@ -103,18 +92,45 @@ func planDeletions(segs []seg, clockOK bool, eff int64, free, reserve int64) []s
 		}
 		return x.Path < y.Path
 	})
+	picked := make([]bool, len(segs))
+	freed := int64(0)
+	add := func(i int) {
+		picked[i] = true
+		plan = append(plan, segs[i])
+		freed += segs[i].Size
+	}
+	if clockOK {
+		for _, i := range order {
+			sg := &segs[i]
+			if sg.Held || failed[sg.Path] {
+				continue
+			}
+			if eff-(sg.Start+sg.Length) > sg.Lim.Max*1000 {
+				add(i)
+				if len(plan) >= maxPlan {
+					return plan
+				}
+			}
+		}
+	}
+	if free >= reserve {
+		return plan
+	}
+	need := reserve - free - freed
+	if need <= 0 {
+		return plan
+	}
 	// first pass: only segments that ended more than their camera's min ago
 	if clockOK {
 		for _, i := range order {
 			sg := &segs[i]
-			if sg.Held || picked[i] {
+			if sg.Held || picked[i] || failed[sg.Path] {
 				continue
 			}
 			if eff-(sg.Start+sg.Length) > sg.Lim.Min*1000 {
-				picked[i] = true
-				plan = append(plan, *sg)
+				add(i)
 				need -= sg.Size
-				if need <= 0 {
+				if need <= 0 || len(plan) >= maxPlan {
 					return plan
 				}
 			}
@@ -123,13 +139,12 @@ func planDeletions(segs []seg, clockOK bool, eff int64, free, reserve int64) []s
 	// second pass: the rest, also oldest first
 	for _, i := range order {
 		sg := &segs[i]
-		if sg.Held || picked[i] {
+		if sg.Held || picked[i] || failed[sg.Path] {
 			continue
 		}
-		picked[i] = true
-		plan = append(plan, *sg)
+		add(i)
 		need -= sg.Size
-		if need <= 0 {
+		if need <= 0 || len(plan) >= maxPlan {
 			break
 		}
 	}

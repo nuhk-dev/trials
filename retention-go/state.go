@@ -376,6 +376,19 @@ func (s *Store) DeleteHold(id string) error {
 	return nil
 }
 
+// overlapsLocked reports whether any current hold covers [start, end) on
+// camera. Callers must hold s.mu, which makes the check and the file removal
+// that follows it atomic against PutHold: once PUT /hold answers 200 (its
+// write is durable under this lock), every later removal sees the hold.
+func (s *Store) overlapsLocked(camera string, start, end int64) bool {
+	for _, h := range s.holds {
+		if h.Camera == camera && start < h.To && h.From < end {
+			return true
+		}
+	}
+	return false
+}
+
 // Snapshot returns the (immutable) policy and holds grouped by camera.
 func (s *Store) Snapshot() (*Policy, map[string][][2]int64) {
 	s.mu.Lock()

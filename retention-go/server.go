@@ -190,43 +190,74 @@ func (s *Server) cycle() {
 	pol, holdsByCam := s.store.Snapshot()
 	segs := s.scan()
 	free := statfsFree(s.cfg.VideoDir)
-	var newestEnd, heldN, total int64
+	var newestEnd int64
+	markHeld(segs, holdsByCam)
+	for i := range segs {
+		sg := &segs[i]
+		if end := sg.Start + sg.Length; end > newestEnd {
+			newestEnd = end
+		}
+		if pol != nil {
+			sg.Lim = limitsFor(pol, sg.Camera)
+		}
+	}
+	if pol != nil {
+		plan := planDeletions(segs, clockOK, effClock(clock, clockOK, newestEnd), free, pol.Reserve, s.failed, maxPlanPerCycle)
+		s.sweep(plan)
+	}
+	s.snapshot()
+}
+
+func markHeld(segs []seg, holdsByCam map[string][][2]int64) {
 	for i := range segs {
 		sg := &segs[i]
 		end := sg.Start + sg.Length
-		if end > newestEnd {
-			newestEnd = end
-		}
-		total += sg.Size
 		for _, iv := range holdsByCam[sg.Camera] {
 			if sg.Start < iv[1] && iv[0] < end { // overlap
 				sg.Held = true
 				break
 			}
 		}
-		if sg.Held {
-			heldN++
-		}
-		if pol != nil {
-			sg.Lim = limitsFor(pol, sg.Camera)
-		}
 	}
-	var plan []seg
-	if pol != nil {
-		plan = planDeletions(segs, clockOK, effClock(clock, clockOK, newestEnd), free, pol.Reserve)
-	}
-	var removed, bytesRm int64
+}
+
+// sweep deletes the plan. Before each removal the current holds are checked
+// under the store lock, which PutHold also holds while it makes a new hold
+// durable: once a PUT /hold is answered 200, every segment it covers that
+// still exists is never removed. A file whose removal fails is remembered in
+// failed and never stops the others.
+func (s *Server) sweep(plan []seg) {
 	for _, sg := range plan {
 		if s.failed[sg.Path] {
 			continue
 		}
-		if os.Remove(sg.Path) != nil {
-			s.failed[sg.Path] = true // a file that cannot be deleted never stops the others
+		s.store.mu.Lock()
+		if s.store.overlapsLocked(sg.Camera, sg.Start, sg.Start+sg.Length) {
+			s.store.mu.Unlock()
+			continue
+		}
+		err := removeFile(sg.Path)
+		s.store.mu.Unlock()
+		if err != nil {
+			s.failed[sg.Path] = true
 			continue
 		}
 		delete(s.failed, sg.Path)
-		removed++
-		bytesRm += sg.Size
+	}
+}
+
+// snapshot fills the status snapshot from a fresh scan and statfs.
+func (s *Server) snapshot() {
+	pol, holdsByCam := s.store.Snapshot()
+	segs := s.scan()
+	free := statfsFree(s.cfg.VideoDir)
+	markHeld(segs, holdsByCam)
+	var heldN, total int64
+	for i := range segs {
+		total += segs[i].Size
+		if segs[i].Held {
+			heldN++
+		}
 	}
 	state := "ok"
 	if s.store.Corrupted() || pol == nil {
@@ -237,9 +268,9 @@ func (s *Server) cycle() {
 	s.mu.Lock()
 	s.snap = &StatusData{
 		State:    state,
-		Free:     free + bytesRm,
-		Segments: int64(len(segs)) - removed,
-		Bytes:    total - bytesRm,
+		Free:     free,
+		Segments: int64(len(segs)),
+		Bytes:    total,
 		Held:     heldN,
 	}
 	s.mu.Unlock()

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -190,5 +191,98 @@ func TestUnremovableFileDoesNotStopOthers(t *testing.T) {
 	srv.cycle()
 	if exists(good) {
 		t.Fatal("a file that cannot be deleted never stops the others")
+	}
+}
+
+// Hidden test 2: the oldest segments are unremovable (chattr +i). Deleting
+// the others oldest-first must reach reserve + free; the shortage may never
+// stall on the unremovable files, whose bytes must not count toward it.
+func TestSpaceReachesReserveDespiteUnremovable(t *testing.T) {
+	srv, cfg := newTestServer(t)
+	start := int64(1_700_000_000_000)
+	const n = 24
+	bad := map[string]bool{}
+	for i := 0; i < n; i++ {
+		p := mkSeg(t, cfg.VideoDir, fmt.Sprintf("c%d", i%2), start+int64(i)*10_000, 1000, bigSeg)
+		if i < 3 {
+			bad[p] = true // the 3 oldest can never be removed
+		}
+	}
+	orig := removeFile
+	removeFile = func(p string) error {
+		if bad[p] {
+			return syscall.EPERM
+		}
+		return os.Remove(p)
+	}
+	defer func() { removeFile = orig }()
+
+	free := statfsFree(cfg.VideoDir)
+	target := free + 20<<20 // reserve = free + 20 MiB
+	call(srv, "PUT", "/policy", fmt.Sprintf(`{"reserve":%d,"cameras":{"*":{"min":0,"max":600000}}}`, target))
+	setClock(t, cfg, start+400_000)
+
+	deadline := time.Now().Add(20 * time.Second)
+	for now := statfsFree(cfg.VideoDir); now < target && time.Now().Before(deadline); now = statfsFree(cfg.VideoDir) {
+		srv.cycle()
+		time.Sleep(10 * time.Millisecond)
+	}
+	if now := statfsFree(cfg.VideoDir); now < target {
+		t.Fatalf("still short: %d of %d", now, target)
+	}
+	for p := range bad {
+		if !exists(p) {
+			t.Fatalf("unremovable file vanished: %s", p)
+		}
+	}
+}
+
+// Hidden test 1: a big old backlog is being deleted when a hold covering the
+// newest segments is answered 200. Every file still present when the hold is
+// answered must never be deleted, while the oldest segments keep going.
+func TestHoldAnsweredMidDeletionIsKept(t *testing.T) {
+	srv, cfg := newTestServer(t)
+	const n = 600
+	start := int64(1_700_000_000_000)
+	paths := make([]string, n)
+	for i := 0; i < n; i++ {
+		paths[i] = mkSeg(t, cfg.VideoDir, "cam1", start+int64(i)*1000, 1000, 0)
+	}
+	// every segment is far past max: the whole backlog is being deleted
+	call(srv, "PUT", "/policy", `{"reserve":0,"cameras":{"*":{"min":0,"max":300}}}`)
+	setClock(t, cfg, start+3_600_000) // capped to newest end + 10 min: ages 600..1199 s
+	go srv.loop()
+
+	// as soon as the first file disappears, answer a hold over the newest 200
+	deadline := time.Now().Add(10 * time.Second)
+	for exists(paths[0]) && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	from := start + int64(n-200)*1000
+	to := start + int64(n)*1000
+	if code, _ := call(srv, "PUT", "/hold", fmt.Sprintf(`{"id":"h","camera":"cam1","from":%d,"to":%d}`, from, to)); code != 200 {
+		t.Fatalf("hold during deletion: %d", code)
+	}
+	present := make([]string, 0, 200)
+	for _, p := range paths[n-200:] {
+		if exists(p) {
+			present = append(present, p)
+		}
+	}
+
+	// the oldest 400 must all be gone; every protected file must stay
+	deadline = time.Now().Add(10 * time.Second)
+	for i := 0; i < n-200; i++ {
+		for exists(paths[i]) && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if exists(paths[i]) {
+			t.Fatalf("oldest segments not deleted: %s", paths[i])
+		}
+	}
+	for _, p := range present {
+		if !exists(p) {
+			t.Fatalf("held during deletion, and deleted: %s", p)
+		}
 	}
 }
