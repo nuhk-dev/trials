@@ -15,6 +15,7 @@ sha1 = "0.10"
 base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 futures-util = "0.3"
+libc = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }

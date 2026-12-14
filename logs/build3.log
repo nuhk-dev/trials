@@ -1,0 +1,85 @@
+== dependencies: cargo fetch
+    Updating crates.io index
+     Locking 106 packages to highest compatible versions
+      Adding base64 v0.22.1 (available: v0.23.1)
+      Adding generic-array v0.14.7 (available: v0.14.9)
+      Adding sha1 v0.10.7 (available: v0.11.0)
+      Adding tokio-tungstenite v0.28.0 (available: v0.30.0)
+      Adding tungstenite v0.28.0 (available: v0.30.0)
+== your tests: cargo build --release --offline && cargo test --offline
+   Compiling app v0.1.0 (/home/coder/nuhk-dev/tools/work/fanout-rust-1-swift-g/src)
+warning: linker stderr: ignoring deprecated linker optimization setting "1"
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `app` (bin "app") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 5.08s
+   Compiling app v0.1.0 (/home/coder/nuhk-dev/tools/work/fanout-rust-1-swift-g/src)
+warning: unused variable: `n`
+   --> tests/app.rs:134:17
+    |
+134 |             let n = match s.read(&mut tmp) {
+    |                 ^ help: if this is intentional, prefix it with an underscore: `_n`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: `app` (test "app") generated 1 warning (run `cargo fix --test "app" -p app` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.05s
+     Running unittests src/main.rs (/home/coder/nuhk-dev/tools/work/fanout-rust-1-swift-g/target/debug/build/app/812bfc1aaee6ff7f/out/app-812bfc1aaee6ff7f)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/app.rs (/home/coder/nuhk-dev/tools/work/fanout-rust-1-swift-g/target/debug/build/app/fb3acf64fbf0f047/out/app-fb3acf64fbf0f047)
+
+running 13 tests
+test post_publish_roundtrip ... ok
+test sigterm_closes_with_1001_and_exits_0 ... ok
+test http_validation_and_errors ... ok
+test stats_counts_clients ... ok
+test ws_bad_messages_close_1008 ... ok
+test ws_fragmented_with_control_between ... ok
+test ws_hello_sub_flow ... ok
+test ws_ping_and_close ... ok
+test ws_sub_last_semantics ... ok
+test ws_topic_limit_1008 ... ok
+test concurrent_publishers_keep_order ... ok
+test slow_client_gets_1013_healthy_survives ... FAILED
+test ws_protocol_violations ... FAILED
+
+failures:
+
+---- slow_client_gets_1013_healthy_survives stdout ----
+
+thread 'slow_client_gets_1013_healthy_survives' (586) panicked at tests/app.rs:253:5:
+assertion `left == right` failed: expected close frame, got opcode 1
+  left: 1
+ right: 8
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- ws_protocol_violations stdout ----
+
+thread 'ws_protocol_violations' (638) panicked at tests/app.rs:253:5:
+assertion `left == right` failed: expected close frame, got opcode 9
+  left: 9
+ right: 8
+
+
+failures:
+    slow_client_gets_1013_healthy_survives
+    ws_protocol_violations
+
+test result: FAILED. 11 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.05s
+
+error: test failed, to rerun pass `--test app`
+== the build the scorer uses: cargo build --release --offline
+warning: linker stderr: ignoring deprecated linker optimization setting "1"
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `app` (bin "app") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 0.09s
+== start check: run it as the scorer does, with PORT and DATA_DIR set; it must listen within 10 s
+starts: listening on 127.0.0.1:38881
+== exit 1

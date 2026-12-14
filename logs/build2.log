@@ -1,0 +1,184 @@
+== dependencies: cargo fetch
+    Updating crates.io index
+     Locking 106 packages to highest compatible versions
+      Adding base64 v0.22.1 (available: v0.23.1)
+      Adding generic-array v0.14.7 (available: v0.14.9)
+      Adding sha1 v0.10.7 (available: v0.11.0)
+      Adding tokio-tungstenite v0.28.0 (available: v0.30.0)
+      Adding tungstenite v0.28.0 (available: v0.30.0)
+== your tests: cargo build --release --offline && cargo test --offline
+warning: linker stderr: ignoring deprecated linker optimization setting "1"
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `app` (bin "app") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 1.35s
+warning: unused import: `http_body_util::BodyExt`
+   --> tests/app.rs:255:9
+    |
+255 |     use http_body_util::BodyExt;
+    |         ^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+   Compiling app v0.1.0 (/home/coder/nuhk-dev/tools/work/fanout-rust-1-swift-g/src)
+warning: `app` (test "app") generated 1 warning (run `cargo fix --test "app" -p app` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.65s
+     Running unittests src/main.rs (/home/coder/nuhk-dev/tools/work/fanout-rust-1-swift-g/target/debug/build/app/812bfc1aaee6ff7f/out/app-812bfc1aaee6ff7f)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/app.rs (/home/coder/nuhk-dev/tools/work/fanout-rust-1-swift-g/target/debug/build/app/fb3acf64fbf0f047/out/app-fb3acf64fbf0f047)
+
+running 14 tests
+test raw_http_dump ... FAILED
+test sigterm_closes_with_1001_and_exits_0 ... ok
+test hyper_min_repro ... FAILED
+test stats_counts_clients ... ok
+test ws_bad_messages_close_1008 ... ok
+test slow_client_gets_1013_healthy_survives ... FAILED
+test http_validation_and_errors ... FAILED
+test concurrent_publishers_keep_order ... FAILED
+test ws_ping_and_close ... FAILED
+test ws_fragmented_with_control_between ... FAILED
+test ws_topic_limit_1008 ... ok
+test ws_protocol_violations ... FAILED
+test ws_sub_last_semantics ... FAILED
+test ws_hello_sub_flow ... FAILED
+
+failures:
+
+---- raw_http_dump stdout ----
+
+thread 'raw_http_dump' (105) panicked at tests/app.rs:375:5:
+DUMP 155 bytes: "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: 21\r\ndate: Mon, 14 Dec 2026 11:31:29 GMT\r\n\r\n{\"error\":\"not found\"}"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- hyper_min_repro stdout ----
+minisrv: peeked 50 bytes: "GET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+
+thread '<unnamed>' (106) panicked at /home/coder/nuhk-dev/tools/work/fanout-rust-1-swift-g/cache/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/hyper-1.13.1/src/common/time.rs:84:32:
+timeout `header_read_timeout` set, but no timer set
+minisrv client: 0 bytes: ""
+
+thread 'hyper_min_repro' (104) panicked at tests/app.rs:363:5:
+minisrv CLIENT got 0 bytes: ""
+
+---- slow_client_gets_1013_healthy_survives stdout ----
+
+thread 'slow_client_gets_1013_healthy_survives' (149) panicked at tests/app.rs:64:29:
+called `Result::unwrap()` on an `Err` value: Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }
+
+---- http_validation_and_errors stdout ----
+
+thread 'http_validation_and_errors' (103) panicked at tests/app.rs:64:29:
+called `Result::unwrap()` on an `Err` value: Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }
+
+---- concurrent_publishers_keep_order stdout ----
+
+thread '<unnamed>' (134) panicked at tests/app.rs:688:45:
+called `Result::unwrap()` on an `Err` value: Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }
+
+thread '<unnamed>' (139) panicked at tests/app.rs:688:45:
+called `Result::unwrap()` on an `Err` value: Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }
+
+thread '<unnamed>' (131) panicked at tests/app.rs:688:45:
+called `Result::unwrap()` on an `Err` value: Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }
+
+thread '<unnamed>' (138) panicked at tests/app.rs:688:45:
+called `Result::unwrap()` on an `Err` value: Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }
+
+thread '<unnamed>' (129) panicked at tests/app.rs:688:45:
+called `Result::unwrap()` on an `Err` value: Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }
+
+thread '<unnamed>' (143) panicked at tests/app.rs:688:45:
+called `Result::unwrap()` on an `Err` value: Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }
+
+thread '<unnamed>' (141) panicked at tests/app.rs:688:45:
+called `Result::unwrap()` on an `Err` value: Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }
+
+thread '<unnamed>' (128) panicked at tests/app.rs:688:45:
+called `Result::unwrap()` on an `Err` value: Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }
+
+thread '<unnamed>' (137) panicked at tests/app.rs:688:45:
+called `Result::unwrap()` on an `Err` value: Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }
+
+thread '<unnamed>' (132) panicked at tests/app.rs:688:45:
+called `Result::unwrap()` on an `Err` value: Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }
+
+thread '<unnamed>' (142) panicked at tests/app.rs:688:45:
+called `Result::unwrap()` on an `Err` value: Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }
+
+thread '<unnamed>' (140) panicked at tests/app.rs:688:45:
+called `Result::unwrap()` on an `Err` value: Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }
+
+thread '<unnamed>' (130) panicked at tests/app.rs:688:45:
+called `Result::unwrap()` on an `Err` value: Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }
+
+thread '<unnamed>' (136) panicked at tests/app.rs:688:45:
+called `Result::unwrap()` on an `Err` value: Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }
+
+thread '<unnamed>' (133) panicked at tests/app.rs:688:45:
+called `Result::unwrap()` on an `Err` value: Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }
+
+thread '<unnamed>' (135) panicked at tests/app.rs:688:45:
+called `Result::unwrap()` on an `Err` value: Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }
+
+thread 'concurrent_publishers_keep_order' (102) panicked at tests/app.rs:696:18:
+called `Result::unwrap()` on an `Err` value: Any { .. }
+
+---- ws_ping_and_close stdout ----
+
+thread 'ws_ping_and_close' (174) panicked at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/alloc/src/vec/mod.rs:2990:36:
+range end index 2 out of range for slice of length 0
+
+---- ws_fragmented_with_control_between stdout ----
+
+thread 'ws_fragmented_with_control_between' (167) panicked at tests/app.rs:64:29:
+called `Result::unwrap()` on an `Err` value: Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }
+
+---- ws_protocol_violations stdout ----
+
+thread 'ws_protocol_violations' (175) panicked at tests/app.rs:241:5:
+assertion `left == right` failed: expected close frame, got opcode 9
+  left: 9
+ right: 8
+
+---- ws_sub_last_semantics stdout ----
+
+thread 'ws_sub_last_semantics' (191) panicked at tests/app.rs:64:29:
+called `Result::unwrap()` on an `Err` value: Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }
+
+---- ws_hello_sub_flow stdout ----
+
+thread 'ws_hello_sub_flow' (173) panicked at tests/app.rs:64:29:
+called `Result::unwrap()` on an `Err` value: Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }
+
+
+failures:
+    concurrent_publishers_keep_order
+    http_validation_and_errors
+    hyper_min_repro
+    raw_http_dump
+    slow_client_gets_1013_healthy_survives
+    ws_fragmented_with_control_between
+    ws_hello_sub_flow
+    ws_ping_and_close
+    ws_protocol_violations
+    ws_sub_last_semantics
+
+test result: FAILED. 4 passed; 10 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.21s
+
+error: test failed, to rerun pass `--test app`
+== the build the scorer uses: cargo build --release --offline
+warning: linker stderr: ignoring deprecated linker optimization setting "1"
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `app` (bin "app") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 0.09s
+== start check: run it as the scorer does, with PORT and DATA_DIR set; it must listen within 10 s
+starts: listening on 127.0.0.1:27333
+== exit 1

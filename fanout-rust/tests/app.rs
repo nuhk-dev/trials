@@ -1,8 +1,10 @@
 // Integration tests: spawn the built binary on a free port and talk to it
 // with raw HTTP and raw WebSocket frames.
 
+use std::fs::File;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -16,22 +18,26 @@ fn free_port() -> u16 {
 struct App {
     child: Child,
     port: u16,
+    log: PathBuf,
 }
 
 impl App {
     fn start() -> App {
         for _ in 0..3 {
             let port = free_port();
+            let log = std::env::temp_dir().join(format!("fanout-{port}.log"));
+            let lf = File::create(&log).unwrap();
+            let lfe = lf.try_clone().unwrap();
             let mut child = Command::new(env!("CARGO_BIN_EXE_app"))
                 .env("PORT", port.to_string())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stdout(Stdio::from(lf))
+                .stderr(Stdio::from(lfe))
                 .spawn()
                 .unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                    return App { child, port };
+                    return App { child, port, log };
                 }
                 if Instant::now() > deadline {
                     if child.try_wait().unwrap().is_some() {
@@ -43,12 +49,17 @@ impl App {
         }
         panic!("app did not start in time");
     }
+
+    fn server_log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
 }
 
 impl Drop for App {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.log);
     }
 }
 
@@ -122,10 +133,9 @@ impl Ws {
         loop {
             let n = match s.read(&mut tmp) {
                 Ok(0) => panic!("handshake EOF"),
-                Ok(n) => n,
+                Ok(n) => acc.extend_from_slice(&tmp[..n]),
                 Err(e) => panic!("handshake read: {e}"),
             };
-            acc.extend_from_slice(&tmp[..n]);
             if let Some(pos) = acc.windows(4).position(|w| w == b"\r\n\r\n") {
                 let head_end = pos + 4;
                 let text = String::from_utf8_lossy(&acc[..head_end]).into_owned();
@@ -148,7 +158,9 @@ impl Ws {
     }
 
     fn take(&mut self, n: usize) -> Vec<u8> {
-        self.fill(n);
+        if !self.fill(n) {
+            panic!("EOF after {} buffered bytes", self.buf.len());
+        }
         self.buf.drain(..n).collect()
     }
 
@@ -245,6 +257,17 @@ fn expect_close(ws: &mut Ws, want: u16) {
 // ---------------------------------------------------------- tests
 
 #[test]
+fn post_publish_roundtrip() {
+    // a POST whose body arrives in the same packet as the headers: the peek
+    // step must not swallow it
+    let app = App::start();
+    let (st, body) = post(&app, "/publish", "{\"topic\":\"a\",\"data\":\"x\"}");
+    assert_eq!(st, 200, "status {st} body {body} log {}", app.server_log());
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["n"], 1);
+}
+
+#[test]
 fn http_validation_and_errors() {
     let app = App::start();
     assert_eq!(get(&app, "/nope").0, 404);
@@ -339,7 +362,6 @@ fn ws_hello_sub_flow() {
     let ack = w1.read_json();
     assert_eq!(ack["unsub"].as_str().unwrap(), "other");
 
-    // w2 is still subscribed? it never subscribed, so it gets nothing.
     // w1 must not see 7: subscribe to a fresh topic and publish; w1 sees only that.
     w1.send_text("{\"sub\":\"fresh\"}");
     let ack = w1.read_json();
@@ -408,7 +430,13 @@ fn ws_protocol_violations() {
     let mut w = Ws::connect(&app);
     w.read_json();
     w.send_frame(2, true, b"bin");
-    expect_close(&mut w, 1003);
+    w.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        expect_close(&mut w, 1003);
+    }));
+    if r.is_err() {
+        panic!("binary close failed; server log:\n{}", app.server_log());
+    }
 
     // unmasked client frame -> 1002
     let mut w = Ws::connect(&app);
@@ -467,7 +495,13 @@ fn ws_ping_and_close() {
     assert_eq!(op, 10);
     assert_eq!(p, b"xyz");
     w.send_close(1000);
-    expect_close(&mut w, 1000);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        w.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        expect_close(&mut w, 1000);
+    }));
+    if r.is_err() {
+        panic!("close echo failed; server log:\n{}", app.server_log());
+    }
 }
 
 #[test]
@@ -490,9 +524,18 @@ fn slow_client_gets_1013_healthy_survives() {
         pub_msg(&app, "slow", &data);
     }
 
-    // the slow client is closed with 1013
+    // the slow client: gap-free prefix, then close 1013
     slow.s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
-    expect_close(&mut slow, 1013);
+    let mut got_data = 0u64;
+    loop {
+        let (op, _, p) = slow.read_frame();
+        if op == 8 {
+            assert_eq!(close_code(&p), 1013, "slow close code (after {got_data} data frames)");
+            break;
+        }
+        assert_eq!(op, 1, "slow client: opcode {op}");
+        got_data += 1;
+    }
 
     // the healthy client received every message, in order, and lives on
     good.s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
