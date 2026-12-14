@@ -16,7 +16,7 @@ import threading
 import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, override
 from urllib.parse import urlsplit
 
 CAMERA_RE = re.compile(r"[a-z0-9-]{1,40}")
@@ -247,6 +247,9 @@ class Service:
         self._mode: Mode = "fresh"
         self._policy: Policy | None = None
         self._holds: dict[str, Hold] = {}
+        # Overlap index of self._holds, kept in step with it under _lock so a
+        # deletion decision always sees the holds committed so far.
+        self._held_idx: dict[str, list[tuple[int, int]]] = {}
         self._thread: threading.Thread | None = None
         try:
             os.makedirs(state_dir, exist_ok=True)
@@ -278,6 +281,7 @@ class Service:
         policy, holds = parsed
         self._policy = policy
         self._holds = holds
+        self._held_idx = held_index(holds.values())
         self._mode = "ok" if policy is not None else "fresh"
 
     def _persist_code(self, policy: Policy | None, holds: dict[str, Hold]) -> int:
@@ -355,7 +359,9 @@ class Service:
             new_holds[hold.id] = hold
             code = self._persist_code(self._policy, new_holds)
             if code == 200:
+                # visible to every later deletion check before the 200 is sent
                 self._holds = new_holds
+                self._held_idx = held_index(new_holds.values())
             return code
 
     def delete_hold(self, hold_id: str) -> int:
@@ -371,6 +377,7 @@ class Service:
             code = self._persist_code(self._policy, new_holds)
             if code == 200:
                 self._holds = new_holds
+                self._held_idx = held_index(new_holds.values())
             return code
 
     def get_holds(self) -> list[dict[str, Any]]:
@@ -425,22 +432,32 @@ class Service:
 
     # ---- retention ----
 
-    def _delete(self, seg: Segment) -> None:
-        try:
-            os.unlink(seg.path)
-        except OSError:
-            return  # rule 5: one bad file never stops the others
+    def _delete_if_free(self, seg: Segment) -> bool:
+        """Unlink one segment, deciding under the API lock.
+
+        The live-hold check for each file runs at the moment of unlinking,
+        inside the same lock that PUT/DELETE /hold commits new holds under.
+        A hold answered 200 therefore can never race with an in-flight
+        sweep: every later check sees it and skips the file (rule 1).
+        """
+        with self._lock:
+            if is_held(self._held_idx, seg):
+                return False  # rule 1
+            try:
+                os.unlink(seg.path)
+            except OSError:
+                return False  # rule 5: one bad file never stops the others
         if self._on_delete is not None:
             self._on_delete(seg)
+        return True
 
     def sweep_once(self) -> None:
         """Apply rules 1-4 once. Deletes nothing unless the record is sane."""
         with self._lock:
-            mode, policy, holds = self._mode, self._policy, list(self._holds.values())
+            mode, policy = self._mode, self._policy
         if mode != "ok" or policy is None:
             return  # rule 6: before a policy, or with damaged records
         segs = scan_segments(self.video_dir)
-        idx = held_index(holds)
         clock = self.read_clock()
         newest_end = max((seg.end for seg in segs), default=None)
         eff: int | None = None
@@ -456,8 +473,8 @@ class Service:
         # Rule 3: age.
         if eff is not None:
             for seg in segs:
-                if past(policy.rule_for(seg.camera).max_s, seg) and not is_held(idx, seg):
-                    self._delete(seg)
+                if past(policy.rule_for(seg.camera).max_s, seg):
+                    self._delete_if_free(seg)
 
         # Rule 2: space.
         free = self.free_bytes()
@@ -468,29 +485,45 @@ class Service:
                 for seg in ordered:
                     current = self.free_bytes()
                     if current is not None and current >= policy.reserve:
-                        break
-                    if mins[seg] != phase or is_held(idx, seg):
+                        return
+                    if mins[seg] != phase:
                         continue
-                    self._delete(seg)
+                    self._delete_if_free(seg)
 
     def start_loop(self) -> None:
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
+    def _space_short(self) -> bool:
+        """True when the video disk is currently under the reserve."""
+        with self._lock:
+            policy = self._policy if self._mode == "ok" else None
+        if policy is None:
+            return False
+        free = self.free_bytes()
+        return free is not None and free < policy.reserve
+
     def _loop(self) -> None:
         while True:
+            started = time.monotonic()
             try:
                 self.sweep_once()
             except Exception:
                 pass
-            time.sleep(self.sweep_interval)
+            # "being short starts to be put right within half a second": when
+            # the disk is still under the reserve, start the next sweep soon
+            delay = self.sweep_interval
+            if self._space_short():
+                delay = min(delay, 0.05)
+            time.sleep(max(0.0, delay - (time.monotonic() - started)))
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     service: Service
 
-    def log_message(self, fmt: str, *args: Any) -> None:
+    @override
+    def log_message(self, format: str, *args: Any) -> None:
         pass
 
     def _send_json(self, code: int, obj: Any) -> None:

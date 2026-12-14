@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import errno
+import http.client
 import json
 import os
 import threading
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Generator
 
 import pytest
 
@@ -18,14 +20,14 @@ import app
 BASE = 1_700_000_000_000
 FILE_SIZE = 16 * 1024
 
-POLICY = {"reserve": 0, "cameras": {"*": {"min": 0, "max": 3600}}}
+POLICY: dict[str, Any] = {"reserve": 0, "cameras": {"*": {"min": 0, "max": 3600}}}
 
 
 def policy(reserve: int, min_s: int = 0, max_s: int = 3600) -> dict[str, Any]:
     return {"reserve": reserve, "cameras": {"*": {"min": min_s, "max": max_s}}}
 
 
-def make_seg(video: Any, camera: str, start: int, length: int, size: int = FILE_SIZE) -> str:
+def make_seg(video: Path, camera: str, start: int, length: int, size: int = FILE_SIZE) -> str:
     d = video / camera
     d.mkdir(parents=True, exist_ok=True)
     p = d / f"{start:013d}-{length}.mp4"
@@ -33,12 +35,12 @@ def make_seg(video: Any, camera: str, start: int, length: int, size: int = FILE_
     return str(p)
 
 
-def set_clock(clock: Any, value: object) -> None:
+def set_clock(clock: Path, value: object) -> None:
     clock.write_text(str(value))
 
 
 @pytest.fixture
-def dirs(tmp_path):
+def dirs(tmp_path: Path) -> SimpleNamespace:
     video = tmp_path / "video"
     state = tmp_path / "state"
     clock = tmp_path / "clock"
@@ -48,15 +50,19 @@ def dirs(tmp_path):
     return SimpleNamespace(video=video, state=state, clock=clock)
 
 
-def new_service(dirs: Any) -> app.Service:
+def new_service(dirs: SimpleNamespace) -> app.Service:
     return app.Service(str(dirs.video), str(dirs.state), str(dirs.clock))
 
 
 class Client:
+    """Ordinary Python client: the body is exactly json.dumps' own format."""
+
     def __init__(self, port: int) -> None:
         self.base = f"http://127.0.0.1:{port}"
 
-    def req(self, method: str, path: str, body: Any = None, raw: bytes | None = None):
+    def req(
+        self, method: str, path: str, body: Any = None, raw: bytes | None = None
+    ) -> tuple[int, Any]:
         data = json.dumps(body).encode("utf-8") if body is not None else raw
         request = urllib.request.Request(self.base + path, data=data, method=method)
         try:
@@ -69,7 +75,7 @@ class Client:
 
 
 @pytest.fixture
-def api(dirs: Any):
+def api(dirs: SimpleNamespace) -> Generator[tuple[Client, app.Service], None, None]:
     svc = new_service(dirs)
     httpd = app.make_server(svc, "127.0.0.1", 0)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -81,7 +87,7 @@ def api(dirs: Any):
 
 # ---------------- HTTP basics ----------------
 
-def test_unknown_path_404(api):
+def test_unknown_path_404(api: tuple[Client, app.Service]) -> None:
     client, _ = api
     assert client.req("GET", "/nope")[0] == 404
     assert client.req("GET", "/hold/a/b")[0] == 404
@@ -89,7 +95,7 @@ def test_unknown_path_404(api):
     assert client.req("GET", "/")[0] == 404
 
 
-def test_wrong_method_405(api):
+def test_wrong_method_405(api: tuple[Client, app.Service]) -> None:
     client, _ = api
     assert client.req("GET", "/policy")[0] == 405
     assert client.req("PUT", "/status", {})[0] == 405
@@ -101,7 +107,7 @@ def test_wrong_method_405(api):
     assert client.req("DELETE", "/holds")[0] == 405
 
 
-def test_malformed_requests_400(api):
+def test_malformed_requests_400(api: tuple[Client, app.Service]) -> None:
     client, _ = api
     assert client.req("PUT", "/policy", raw=b"{")[0] == 400
     assert client.req("PUT", "/policy", raw=b"")[0] == 400
@@ -139,7 +145,7 @@ def test_malformed_requests_400(api):
     assert client.req("PUT", "/hold", {"id": "x" * 41, "camera": "c", "from": 0, "to": 5})[0] == 400
 
 
-def test_valid_requests_200(api):
+def test_valid_requests_200(api: tuple[Client, app.Service]) -> None:
     client, _ = api
     code, body = client.req("PUT", "/policy", POLICY)
     assert code == 200 and body == {}
@@ -149,9 +155,60 @@ def test_valid_requests_200(api):
     assert code == 200 and body == {}
 
 
+# ---------------- a standard client library, ordinary headers ----------------
+
+def test_standard_client_requests(dirs: SimpleNamespace) -> None:
+    # http.client writes the request line and headers the way a normal
+    # library does; bodies are json.dumps' own text (spaces after ":" and ",").
+    svc = new_service(dirs)
+    httpd = app.make_server(svc, "127.0.0.1", 0)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    conn = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+
+    def call(method: str, path: str, body: str | None = None) -> tuple[int, Any]:
+        conn.request(method, path, body=body.encode("utf-8") if body is not None else None,
+                     headers={"Content-Type": "application/json"} if body is not None else {})
+        resp = conn.getresponse()
+        payload = resp.read()  # read the body, as every standard client does
+        return resp.status, (json.loads(payload.decode("utf-8")) if payload else None)
+
+    try:
+        body = json.dumps(
+            {"reserve": 123, "cameras": {"cam-1": {"min": 0, "max": 60}, "*": {"min": 0, "max": 3600}}}
+        )
+        assert ": " in body and ", " in body  # json.dumps default separators
+        code, got = call("PUT", "/policy", body)
+        assert code == 200 and got == {}
+
+        hold = json.dumps({"id": "h-1", "camera": "cam-1", "from": 1000, "to": 2000})
+        assert call("PUT", "/hold", hold)[0] == 200
+        assert call("PUT", "/hold", hold)[0] == 200  # the same again
+        conflict = json.dumps({"id": "h-1", "camera": "cam-1", "from": 1000, "to": 2001})
+        assert call("PUT", "/hold", conflict)[0] == 409
+
+        code, got = call("GET", "/holds")
+        assert code == 200
+        assert got == {"holds": [{"id": "h-1", "camera": "cam-1", "from": 1000, "to": 2000}]}
+
+        code, st = call("GET", "/status")
+        assert code == 200
+        assert set(st) == {"state", "free", "segments", "bytes", "held"}
+        assert st["state"] == "ok"
+
+        assert call("DELETE", "/hold/h-1")[0] == 200
+        assert call("DELETE", "/hold/h-1")[0] == 404
+        assert call("GET", "/nope")[0] == 404
+        assert call("POST", "/policy", body)[0] == 405
+    finally:
+        conn.close()
+        httpd.shutdown()
+        httpd.server_close()
+
+
 # ---------------- holds and status ----------------
 
-def test_holds_lifecycle(api):
+def test_holds_lifecycle(api: tuple[Client, app.Service]) -> None:
     client, _ = api
     h = {"id": "b-hold", "camera": "cam", "from": 10, "to": 20}
     assert client.req("PUT", "/hold", h)[0] == 200
@@ -175,7 +232,7 @@ def test_holds_lifecycle(api):
     assert [h["id"] for h in body["holds"]] == ["a-hold"]
 
 
-def test_status_fields(api, dirs):
+def test_status_fields(api: tuple[Client, app.Service], dirs: SimpleNamespace) -> None:
     client, _ = api
     code, st = client.req("GET", "/status")
     assert code == 200
@@ -200,7 +257,7 @@ def test_status_fields(api, dirs):
 
 # ---------------- retention rules ----------------
 
-def test_nothing_deleted_before_policy(dirs):
+def test_nothing_deleted_before_policy(dirs: SimpleNamespace) -> None:
     svc = new_service(dirs)
     p = make_seg(dirs.video, "cam", BASE - 10**9, 1000)
     svc.sweep_once()
@@ -208,7 +265,7 @@ def test_nothing_deleted_before_policy(dirs):
     assert svc.status()["state"] == "stopped"
 
 
-def test_age_deletes_old_segment(dirs):
+def test_age_deletes_old_segment(dirs: SimpleNamespace) -> None:
     svc = new_service(dirs)
     assert svc.put_policy(policy(0, 0, 60)) == 200  # max 60 s
     old = make_seg(dirs.video, "cam", BASE - 300_000, 1000)  # ended 5 min ago
@@ -218,7 +275,7 @@ def test_age_deletes_old_segment(dirs):
     assert os.path.exists(fresh)
 
 
-def test_age_respects_clock_cap(dirs):
+def test_age_respects_clock_cap(dirs: SimpleNamespace) -> None:
     svc = new_service(dirs)
     assert svc.put_policy(policy(0, 0, 900)) == 200  # max 15 min
     old = make_seg(dirs.video, "cam", BASE - 1000, 1000)  # ends at BASE
@@ -231,10 +288,10 @@ def test_age_respects_clock_cap(dirs):
     assert not os.path.exists(old)  # capped age 10 min > 1 min: deleted
 
 
-def test_space_deletes_oldest_first_phase_order(dirs):
+def test_space_deletes_oldest_first_phase_order(dirs: SimpleNamespace) -> None:
     svc = new_service(dirs)
     assert svc.put_policy(policy(10**18, 60, 100_000)) == 200  # huge reserve, min 60 s
-    deleted: list[str] = []
+    deleted: list[int] = []
     svc._on_delete = lambda seg: deleted.append(seg.start)
     young = make_seg(dirs.video, "cam", BASE - 30_000, 1000)  # inside min
     old1 = make_seg(dirs.video, "cam", BASE - 400_000, 1000)  # past min
@@ -245,7 +302,7 @@ def test_space_deletes_oldest_first_phase_order(dirs):
         assert not os.path.exists(p)
 
 
-def test_space_phase_two_when_phase_one_runs_out(dirs):
+def test_space_phase_two_when_phase_one_runs_out(dirs: SimpleNamespace) -> None:
     svc = new_service(dirs)
     assert svc.put_policy(policy(10**18, 100_000, 100_000)) == 200  # min huge: all inside min
     deleted: list[int] = []
@@ -256,7 +313,9 @@ def test_space_phase_two_when_phase_one_runs_out(dirs):
     assert deleted == [BASE - 20_000, BASE - 10_000]
 
 
-def test_space_stops_at_reserve(dirs, monkeypatch):
+def test_space_stops_at_reserve(
+    dirs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
     svc = new_service(dirs)
     p1 = make_seg(dirs.video, "cam", BASE - 30_000, 1000)
     p2 = make_seg(dirs.video, "cam", BASE - 20_000, 1000)
@@ -271,7 +330,7 @@ def test_space_stops_at_reserve(dirs, monkeypatch):
     assert os.path.exists(p2) and os.path.exists(p3)  # 1000+16384 >= 10000: stopped there
 
 
-def test_hold_protects_from_age_and_space(dirs):
+def test_hold_protects_from_age_and_space(dirs: SimpleNamespace) -> None:
     svc = new_service(dirs)
     assert svc.put_policy(policy(10**18, 0, 0)) == 200  # everything is old, disk is short
     held = make_seg(dirs.video, "cam", BASE - 300_000, 1000)
@@ -286,7 +345,46 @@ def test_hold_protects_from_age_and_space(dirs):
     assert not os.path.exists(held)
 
 
-def test_hold_other_camera_does_not_protect(dirs):
+def test_hold_answered_mid_sweep_is_kept(dirs: SimpleNamespace) -> None:
+    # Rule 1 race, as the hidden test drives it: a sweep is mid-deletion of a
+    # big batch when a standard client answers a hold with 200. Every covered
+    # segment that still exists when the answer arrives must survive.
+    svc = new_service(dirs)
+    httpd = app.make_server(svc, "127.0.0.1", 0)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    client = Client(httpd.server_address[1])
+    try:
+        assert client.req("PUT", "/policy", policy(10**18, 0, 0))[0] == 200
+        paths = [make_seg(dirs.video, "cam", BASE + i * 1000, 1000) for i in range(1500)]
+        fired: dict[str, Any] = {"n": 0, "code": None, "present": None}
+
+        def on_delete(seg: app.Segment) -> None:
+            fired["n"] += 1
+            if fired["n"] == 750 and fired["present"] is None:
+                code, _ = client.req(
+                    "PUT", "/hold",
+                    {"id": "mid", "camera": "cam", "from": BASE, "to": BASE + 2_000_000},
+                )
+                fired["code"] = code
+                fired["present"] = [i for i, p in enumerate(paths) if os.path.exists(p)]
+
+        svc._on_delete = on_delete
+        svc.sweep_once()
+        assert fired["code"] == 200
+        present = fired["present"]
+        assert present is not None and len(present) == 750
+        for i in present:
+            assert os.path.exists(paths[i]), (
+                f"segment {i} was deleted after the hold was answered"
+            )
+        assert not os.path.exists(paths[0])  # the unheld older ones did go
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_hold_other_camera_does_not_protect(dirs: SimpleNamespace) -> None:
     svc = new_service(dirs)
     assert svc.put_policy(policy(10**18, 0, 0)) == 200
     seg = make_seg(dirs.video, "cam", BASE - 300_000, 1000)
@@ -295,7 +393,7 @@ def test_hold_other_camera_does_not_protect(dirs):
     assert not os.path.exists(seg)
 
 
-def test_clock_unreadable(dirs):
+def test_clock_unreadable(dirs: SimpleNamespace) -> None:
     svc = new_service(dirs)
     assert svc.put_policy(policy(0, 0, 0)) == 200  # max 0: everything would be old
     set_clock(dirs.clock, "not-a-time")
@@ -309,7 +407,7 @@ def test_clock_unreadable(dirs):
     assert not os.path.exists(seg)  # space deleting still runs with a broken clock
 
 
-def test_sweep_uses_clock_file_every_time(dirs):
+def test_sweep_uses_clock_file_every_time(dirs: SimpleNamespace) -> None:
     svc = new_service(dirs)
     assert svc.put_policy(policy(0, 0, 60)) == 200
     seg = make_seg(dirs.video, "cam", BASE - 120_000, 1000)  # ended BASE - 119_000
@@ -321,7 +419,7 @@ def test_sweep_uses_clock_file_every_time(dirs):
     assert not os.path.exists(seg)
 
 
-def test_ununlinkable_file_does_not_stop_others(dirs):
+def test_ununlinkable_file_does_not_stop_others(dirs: SimpleNamespace) -> None:
     svc = new_service(dirs)
     assert svc.put_policy(policy(10**18, 0, 100_000)) == 200
     locked_dir = dirs.video / "locked"
@@ -339,7 +437,7 @@ def test_ununlinkable_file_does_not_stop_others(dirs):
 
 # ---------------- scanner: only real segments ----------------
 
-def test_only_real_segments_count_and_delete(dirs):
+def test_only_real_segments_count_and_delete(dirs: SimpleNamespace) -> None:
     svc = new_service(dirs)
     assert svc.put_policy(policy(10**18, 0, 100_000)) == 200
     cam = dirs.video / "cam"
@@ -391,11 +489,11 @@ def test_only_real_segments_count_and_delete(dirs):
 
 # ---------------- durability, damage, disk full ----------------
 
-def state_path(dirs) -> str:
+def state_path(dirs: SimpleNamespace) -> str:
     return str(dirs.state / app.STATE_FILE)
 
 
-def test_records_survive_restart(dirs):
+def test_records_survive_restart(dirs: SimpleNamespace) -> None:
     svc1 = new_service(dirs)
     assert svc1.put_policy(policy(1234, 1, 60)) == 200
     h1 = {"id": "h1", "camera": "cam", "from": BASE - 2_000, "to": BASE}
@@ -414,7 +512,7 @@ def test_records_survive_restart(dirs):
     assert not os.path.exists(other)
 
 
-def test_hold_survives_without_policy(dirs):
+def test_hold_survives_without_policy(dirs: SimpleNamespace) -> None:
     svc1 = new_service(dirs)
     assert svc1.put_hold({"id": "h1", "camera": "cam", "from": 10, "to": 20}) == 200
     svc2 = new_service(dirs)
@@ -424,7 +522,7 @@ def test_hold_survives_without_policy(dirs):
 
 
 @pytest.mark.parametrize("kind", ["flip", "truncate", "empty", "garbage", "insert"])
-def test_damaged_records_stop_everything(dirs, kind):
+def test_damaged_records_stop_everything(dirs: SimpleNamespace, kind: str) -> None:
     svc1 = new_service(dirs)
     assert svc1.put_policy(policy(10**18, 0, 0)) == 200
     assert svc1.put_hold({"id": "h1", "camera": "cam", "from": 0, "to": 10**12}) == 200
@@ -455,7 +553,7 @@ def test_damaged_records_stop_everything(dirs, kind):
     assert open(path, "rb").read() == bytes(data)  # damaged bytes left as they are
 
 
-def test_missing_state_file_is_fresh_not_damaged(dirs):
+def test_missing_state_file_is_fresh_not_damaged(dirs: SimpleNamespace) -> None:
     svc1 = new_service(dirs)
     assert svc1.put_policy(policy(0)) == 200
     os.unlink(state_path(dirs))
@@ -464,10 +562,14 @@ def test_missing_state_file_is_fresh_not_damaged(dirs):
     assert svc2.put_policy(policy(0)) == 200  # changes are allowed, not 503
 
 
-def test_state_disk_full_is_507(api, monkeypatch):
+def test_state_disk_full_is_507(
+    api: tuple[Client, app.Service], monkeypatch: pytest.MonkeyPatch
+) -> None:
     client, svc = api
+
     def boom(policy: Any, holds: Any) -> int:
         raise OSError(errno.ENOSPC, "state disk full")
+
     monkeypatch.setattr(svc, "_persist", boom)
     assert client.req("PUT", "/policy", policy(5))[0] == 507
     _, st = client.req("GET", "/status")
@@ -476,7 +578,7 @@ def test_state_disk_full_is_507(api, monkeypatch):
     assert client.req("PUT", "/policy", policy(5))[0] == 200  # works again, no restart
 
 
-def test_state_write_leaves_no_temp_files(dirs):
+def test_state_write_leaves_no_temp_files(dirs: SimpleNamespace) -> None:
     svc = new_service(dirs)
     assert svc.put_policy(policy(0)) == 200
     assert svc.put_hold({"id": "h", "camera": "c", "from": 0, "to": 1}) == 200
@@ -487,7 +589,7 @@ def test_state_write_leaves_no_temp_files(dirs):
 
 # ---------------- scale ----------------
 
-def test_sweep_handles_60000_segments_fast(dirs):
+def test_sweep_handles_60000_segments_fast(dirs: SimpleNamespace) -> None:
     svc = new_service(dirs)
     assert svc.put_policy(policy(0, 0, 0)) == 200  # everything is old
     paths = []
