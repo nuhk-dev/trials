@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -285,29 +286,34 @@ pub fn load_state(dir: &Path) -> Loaded {
     }
 }
 
-fn write_fsync(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    Ok(())
-}
-
-/// Writes the sealed state atomically: temp file, fsync, rename, fsync dir.
+/// Writes the sealed state atomically: temp file, fsync the file, rename, fsync the
+/// dir. Every step's error propagates: a change is answered 200 only when the new
+/// file is durable (an answered change must survive a power cut), 507 when the state
+/// disk is full. The old state.json stays valid until the rename; on any failure the
+/// temp file is removed, so a later change can be stored once space returns.
 pub fn save_state(dir: &Path, s: &State) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     let payload = state_to_json(s).to_string();
     let content = format!("{}\n{}\n", sha256_hex(payload.as_bytes()), payload);
     let tmp = dir.join(".state.json.tmp");
     let r = (|| -> std::io::Result<()> {
-        write_fsync(&tmp, content.as_bytes())?;
-        fs::rename(&tmp, state_path(dir))?;
-        if let Ok(d) = fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.flush()?;
+        f.sync_all()?; // temp file's bytes durable
+        drop(f);
+        fs::rename(&tmp, state_path(dir))?; // atomic: old file or new file
+        // Durable rename: fsync the dir; a failure means the rename can be lost,
+        // so this is NOT a committed change (507), never a 200.
+        let d = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(dir)?;
+        d.sync_all()?;
         Ok(())
     })();
     if r.is_err() {
@@ -403,59 +409,80 @@ pub fn is_held(s: &Seg, holds: &BTreeMap<String, Hold>) -> bool {
         .any(|h| h.camera == s.camera && s.start < h.to && s.end() > h.from)
 }
 
-/// Paths to delete, given segments, policy, holds, the clock, free and reserve.
-pub fn plan_deletions(
+/// Space-rule candidates in deletion order: first segments ended more than their
+/// camera's min ago (oldest start first), then the rest (oldest start first).
+/// Held segments are never included.
+pub fn plan_space(
     segs: &[Seg],
     policy: &Policy,
     holds: &BTreeMap<String, Hold>,
-    clock: Option<i64>,
-    free: u64,
-    reserve: u64,
-) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let eff = eff_now(clock, segs);
-    // Space: oldest start first, first only segments that ended more than min ago.
+    eff: Option<i64>,
+) -> Vec<(PathBuf, u64)> {
     let mut cands: Vec<&Seg> = segs.iter().filter(|s| !is_held(s, holds)).collect();
     cands.sort_by_key(|s| (s.start, s.path.clone()));
+    let mut out = Vec::new();
     let mut picked = vec![false; cands.len()];
-    let mut f = free;
     if let Some(t) = eff {
         for (i, s) in cands.iter().enumerate() {
-            if f >= reserve {
-                break;
-            }
             let eligible = cam_limits(policy, &s.camera)
                 .map(|c| t.saturating_sub(s.end()) > (c.min as i64).saturating_mul(1000))
                 .unwrap_or(false);
             if eligible {
                 picked[i] = true;
-                f = f.saturating_add(s.size);
-                out.push(s.path.clone());
+                out.push((s.path.clone(), s.size));
             }
         }
     }
     for (i, s) in cands.iter().enumerate() {
-        if f >= reserve {
-            break;
+        if !picked[i] {
+            out.push((s.path.clone(), s.size));
         }
-        if picked[i] {
-            continue;
-        }
-        picked[i] = true;
-        f = f.saturating_add(s.size);
-        out.push(s.path.clone());
     }
-    // Age: ended more than max ago.
+    out
+}
+
+/// Age-rule candidates: non-held segments that ended more than max ago.
+pub fn plan_age(
+    segs: &[Seg],
+    policy: &Policy,
+    holds: &BTreeMap<String, Hold>,
+    eff: Option<i64>,
+) -> Vec<(PathBuf, u64)> {
+    let mut out = Vec::new();
     if let Some(t) = eff {
         for s in segs.iter().filter(|s| !is_held(s, holds)) {
             if let Some(c) = cam_limits(policy, &s.camera) {
                 if t.saturating_sub(s.end()) > (c.max as i64).saturating_mul(1000) {
-                    out.push(s.path.clone());
+                    out.push((s.path.clone(), s.size));
                 }
             }
         }
     }
     out
+}
+
+/// Deletes along the space plan, oldest first. Free space is credited ONLY for files
+/// the delete actually removed: a file that cannot be deleted (immutable, EPERM)
+/// never counts toward the target and never stops the others. Stops the moment the
+/// running free total reaches the reserve. Returns (new free, deleted paths).
+pub fn exec_space(
+    plan: &[(PathBuf, u64)],
+    free: u64,
+    reserve: u64,
+    del: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> (u64, Vec<PathBuf>) {
+    let mut f = free;
+    let mut gone = Vec::new();
+    for (p, sz) in plan {
+        if f >= reserve {
+            break;
+        }
+        if del(p).is_ok() {
+            f = f.saturating_add(*sz);
+            gone.push(p.clone());
+        }
+    }
+    (f, gone)
 }
 
 // ---------- server ----------
@@ -509,6 +536,14 @@ fn engine(video_dir: PathBuf, state_dir: PathBuf, clock_file: PathBuf, app: Arc<
         let v0 = app.ver.load(Ordering::SeqCst);
         let loaded = load_state(&state_dir);
         {
+            // The state lock is held from planning through the LAST delete. A handler
+            // commits its change (and answers 200) under this same lock, so a commit
+            // is serialized against the whole plan+delete:
+            //  - commit lands first  -> the plan sees the new hold, its segments are
+            //    not planned, so nothing the hold covers is deleted after the 200;
+            //  - deletes land first  -> those files are gone before the 200, so they
+            //    are not "segments that existed when the hold was answered".
+            // There is no window where a 200'ed hold's segments are deleted.
             let mut st = app.state.lock().unwrap();
             if loaded.damaged {
                 app.damaged.store(true, Ordering::SeqCst);
@@ -520,7 +555,7 @@ fn engine(video_dir: PathBuf, state_dir: PathBuf, clock_file: PathBuf, app: Arc<
             }
             let bytes: u64 = segs.iter().map(|s| s.size).sum();
             let held = segs.iter().filter(|s| is_held(s, &st.holds)).count() as u64;
-            let free = free_bytes(&video_dir).unwrap_or(0);
+            let mut free = free_bytes(&video_dir).unwrap_or(0);
             let reserve = st.policy.as_ref().map(|p| p.reserve).unwrap_or(0);
             let stopped = app.damaged.load(Ordering::SeqCst) || st.policy.is_none();
             let state_str = if stopped {
@@ -530,21 +565,30 @@ fn engine(video_dir: PathBuf, state_dir: PathBuf, clock_file: PathBuf, app: Arc<
             } else {
                 "ok"
             };
-            let mut g = app.status.write().unwrap();
-            *g = Status {
-                state: state_str,
-                free,
-                segments: segs.len() as u64,
-                bytes,
-                held,
-            };
+            {
+                let mut g = app.status.write().unwrap();
+                *g = Status {
+                    state: state_str,
+                    free,
+                    segments: segs.len() as u64,
+                    bytes,
+                    held,
+                };
+            }
             if !stopped {
-                let policy = st.policy.clone().unwrap();
-                let holds = st.holds.clone();
-                drop(st);
-                let del = plan_deletions(&segs, &policy, &holds, clock, free, reserve);
-                for p in del {
-                    let _ = fs::remove_file(&p);
+                let policy = st.policy.as_ref().unwrap();
+                let eff = eff_now(clock, &segs);
+                let mut deleted: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+                if free < reserve {
+                    let plan = plan_space(&segs, policy, &st.holds, eff);
+                    let (f2, gone) = exec_space(&plan, free, reserve, &mut |p| fs::remove_file(p));
+                    free = f2;
+                    deleted.extend(gone);
+                }
+                for (p, _sz) in plan_age(&segs, policy, &st.holds, eff) {
+                    if deleted.insert(p.clone()) {
+                        let _ = fs::remove_file(&p);
+                    }
                 }
             }
         }
@@ -828,6 +872,40 @@ mod tests {
         assert_eq!(eff_now(None, &segs), None);
     }
 
+    /// Mirrors what the engine loop does: space plan executed with real accounting,
+    /// then age. `real` = the files that exist; deleting a missing one fails, like
+    /// an immutable file that cannot be unlinked.
+    fn run_del(
+        segs: &[Seg],
+        p: &Policy,
+        holds: &BTreeMap<String, Hold>,
+        clock: Option<i64>,
+        free: u64,
+        reserve: u64,
+    ) -> Vec<String> {
+        let eff = eff_now(clock, segs);
+        let mut real: std::collections::HashSet<PathBuf> =
+            segs.iter().map(|s| s.path.clone()).collect();
+        let mut gone: Vec<PathBuf> = Vec::new();
+        if free < reserve {
+            let plan = plan_space(segs, p, holds, eff);
+            let (_f, g) = exec_space(&plan, free, reserve, &mut |pp| {
+                if real.remove(pp) {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::from_raw_os_error(1))
+                }
+            });
+            gone = g;
+        }
+        for (pp, _sz) in plan_age(segs, p, holds, eff) {
+            if !gone.contains(&pp) && real.remove(&pp) {
+                gone.push(pp);
+            }
+        }
+        names(&gone)
+    }
+
     #[test]
     fn plan_space_oldest_first() {
         let segs = vec![
@@ -836,14 +914,14 @@ mod tests {
             seg("c", 20, 1000, 10),
         ];
         let p = pol(10, 0, 1000);
-        let plan = plan_deletions(&segs, &p, &BTreeMap::new(), Some(1_000_000), 0, 10);
-        assert_eq!(names(&plan), vec!["10-1000.mp4"]);
-        let plan = plan_deletions(&segs, &p, &BTreeMap::new(), Some(1_000_000), 0, 15);
-        assert_eq!(names(&plan), vec!["10-1000.mp4", "20-1000.mp4"]);
-        let plan = plan_deletions(&segs, &p, &BTreeMap::new(), Some(1_000_000), 0, 25);
-        assert_eq!(names(&plan), vec!["10-1000.mp4", "20-1000.mp4", "30-1000.mp4"]);
+        let plan = run_del(&segs, &p, &BTreeMap::new(), Some(1_000_000), 0, 10);
+        assert_eq!(plan, vec!["10-1000.mp4"]);
+        let plan = run_del(&segs, &p, &BTreeMap::new(), Some(1_000_000), 0, 15);
+        assert_eq!(plan, vec!["10-1000.mp4", "20-1000.mp4"]);
+        let plan = run_del(&segs, &p, &BTreeMap::new(), Some(1_000_000), 0, 25);
+        assert_eq!(plan, vec!["10-1000.mp4", "20-1000.mp4", "30-1000.mp4"]);
         // never deletes more than needed
-        let plan = plan_deletions(&segs, &p, &BTreeMap::new(), Some(1_000_000), 100, 10);
+        let plan = run_del(&segs, &p, &BTreeMap::new(), Some(1_000_000), 100, 10);
         assert!(plan.is_empty());
     }
 
@@ -852,10 +930,10 @@ mod tests {
         // t = 100000. A ended 99000ms ago (min 5000 -> eligible). B ended 4000ms ago (not).
         let segs = vec![seg("c", 0, 1000, 10), seg("c", 95000, 1000, 10)];
         let p = pol(10, 5, 1000);
-        let plan = plan_deletions(&segs, &p, &BTreeMap::new(), Some(100_000), 0, 10);
-        assert_eq!(names(&plan), vec!["0-1000.mp4"]);
-        let plan = plan_deletions(&segs, &p, &BTreeMap::new(), Some(100_000), 0, 15);
-        assert_eq!(names(&plan), vec!["0-1000.mp4", "95000-1000.mp4"]);
+        let plan = run_del(&segs, &p, &BTreeMap::new(), Some(100_000), 0, 10);
+        assert_eq!(plan, vec!["0-1000.mp4"]);
+        let plan = run_del(&segs, &p, &BTreeMap::new(), Some(100_000), 0, 15);
+        assert_eq!(plan, vec!["0-1000.mp4", "95000-1000.mp4"]);
     }
 
     #[test]
@@ -863,32 +941,32 @@ mod tests {
         // no age deletes
         let segs = vec![seg("c", 0, 1000, 10)]; // ended long ago, max 1s
         let p = pol(0, 5000, 1);
-        let plan = plan_deletions(&segs, &p, &BTreeMap::new(), None, 1000, 0);
+        let plan = run_del(&segs, &p, &BTreeMap::new(), None, 1000, 0);
         assert!(plan.is_empty());
         // space still deletes: all count as inside min, so phase 2 oldest first
         let segs = vec![seg("c", 10, 1000, 10), seg("c", 20, 1000, 10)];
         let p = pol(10, 5000, 1);
-        let plan = plan_deletions(&segs, &p, &BTreeMap::new(), None, 0, 10);
-        assert_eq!(names(&plan), vec!["10-1000.mp4"]);
+        let plan = run_del(&segs, &p, &BTreeMap::new(), None, 0, 10);
+        assert_eq!(plan, vec!["10-1000.mp4"]);
     }
 
     #[test]
-    fn plan_age() {
+    fn plan_age_rule() {
         let t = 100_000;
         let segs = vec![seg("c", 94_000, 1000, 10), seg("c", 98_500, 1000, 10)];
         let p = pol(0, 0, 1); // max 1s
-        let plan = plan_deletions(&segs, &p, &BTreeMap::new(), Some(t), 1000, 0);
-        assert_eq!(names(&plan), vec!["94000-1000.mp4"]);
+        let plan = run_del(&segs, &p, &BTreeMap::new(), Some(t), 1000, 0);
+        assert_eq!(plan, vec!["94000-1000.mp4"]);
         // clock capped at newest end + 10min: eff = 100000+600000... newest end = 99500
         let p = pol(0, 0, 700); // max 700s: eff-end = 600000 <= 700000 -> not deleted
-        let plan = plan_deletions(&segs, &p, &BTreeMap::new(), Some(1e15 as i64), 1000, 0);
+        let plan = run_del(&segs, &p, &BTreeMap::new(), Some(1e15 as i64), 1000, 0);
         assert!(plan.is_empty());
         let p = pol(0, 0, 605); // eff-end: 604500/600000, both <= 605000 -> not deleted
-        let plan = plan_deletions(&segs, &p, &BTreeMap::new(), Some(1e15 as i64), 1000, 0);
+        let plan = run_del(&segs, &p, &BTreeMap::new(), Some(1e15 as i64), 1000, 0);
         assert!(plan.is_empty());
         let p = pol(0, 0, 604); // 604500 > 604000 -> the older one is deleted
-        let plan = plan_deletions(&segs, &p, &BTreeMap::new(), Some(1e15 as i64), 1000, 0);
-        assert_eq!(names(&plan), vec!["94000-1000.mp4"]);
+        let plan = run_del(&segs, &p, &BTreeMap::new(), Some(1e15 as i64), 1000, 0);
+        assert_eq!(plan, vec!["94000-1000.mp4"]);
     }
 
     #[test]
@@ -905,8 +983,38 @@ mod tests {
             },
         );
         let p = pol(10, 0, 1000);
-        let plan = plan_deletions(&segs, &p, &holds, Some(1_000_000), 0, 10);
+        let plan = run_del(&segs, &p, &holds, Some(1_000_000), 0, 10);
         assert!(plan.is_empty());
+    }
+
+    #[test]
+    fn exec_space_credits_only_real_deletes() {
+        // Five 1 MiB segments; the 3 oldest cannot be deleted (like chattr +i: EPERM).
+        let plan: Vec<(PathBuf, u64)> = (0..5u64)
+            .map(|i| (PathBuf::from(format!("/v/c/{i}-1000.mp4")), 1_048_576u64))
+            .collect();
+        let mi = 1_048_576u64;
+        let mut attempts = 0;
+        let (f, gone) = exec_space(&plan, 0, 5 * mi, &mut |p| {
+            attempts += 1;
+            let n = p.file_name().unwrap().to_string_lossy().to_string();
+            if n.starts_with('0') || n.starts_with('1') || n.starts_with('2') {
+                Err(std::io::Error::from_raw_os_error(1))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(attempts, 5, "failures must not stop the others");
+        assert_eq!(gone.len(), 2, "only the two real deletes count toward the target");
+        assert_eq!(f, 2 * mi, "the 3 failures contributed no space");
+        // stop the moment the target is reached, never overshoot
+        let (f2, gone2) = exec_space(&plan, 0, 3 * mi, &mut |_| Ok(()));
+        assert_eq!(gone2.len(), 3);
+        assert_eq!(f2, 3 * mi);
+        // delete everything if the target is unreachable
+        let (f3, gone3) = exec_space(&plan, 0, 99 * mi, &mut |_| Ok(()));
+        assert_eq!(gone3.len(), 5);
+        assert_eq!(f3, 5 * mi);
     }
 
     #[test]
