@@ -487,7 +487,6 @@ app: FastAPI = FastAPI(
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
-    lifespan=None,  # replaced below
 )
 
 
@@ -698,10 +697,18 @@ async def list_events(request: Request) -> JSONResponse:
     cameras: Optional[list[str]] = None
     if user["role"] != "admin" and not any(g["camera"] == "*" for g in user["grants"]):
         cameras = list(dict.fromkeys(g["camera"] for g in user["grants"]))
-        if not cameras:
+    camera_q: Optional[str] = params["camera"]
+    if camera_q is not None:
+        if cameras is None:
+            cameras = [camera_q]
+        elif camera_q in cameras:
+            cameras = [camera_q]
+        else:
             return J(200, {"events": [], "next": None})
+    if cameras is not None and not cameras:
+        return J(200, {"events": [], "next": None})
     rows: list[Event] = await get_db().list_events(
-        cameras, params["camera"], params["frm"], params["to"],
+        cameras, params["kind"], params["frm"], params["to"],
         params["limit"] + 1, params["cursor"],
     )
     limit: int = params["limit"]
