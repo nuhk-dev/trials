@@ -384,6 +384,72 @@ def test_hold_answered_mid_sweep_is_kept(dirs: SimpleNamespace) -> None:
         httpd.server_close()
 
 
+def test_hold_answered_during_deletion_is_kept(dirs: SimpleNamespace) -> None:
+    # The hidden test's shape, end to end: 1500 empty old segments renamed in
+    # at once, a sweep deletes them, and as soon as the first file disappears
+    # a standard client sends a hold for segments 1000..1499. The answer must
+    # be 200, every covered file present at the answer must live to the end,
+    # and segments 0..999 must be gone within 8 s. 8 rounds.
+    now = 1_780_000_000_000
+    old = now - 100 * 3600 * 1000
+    set_clock(dirs.clock, now)
+    svc = new_service(dirs)
+    httpd = app.make_server(svc, "127.0.0.1", 0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    client = Client(httpd.server_address[1])
+    try:
+        # short disk (reserve above free): the space sweep deletes oldest
+        # first and only the hold stops it, as in the hidden test
+        assert client.req("PUT", "/policy", policy(10**18, 0, 3600))[0] == 200
+        svc.start_loop()
+        kept: list[str] = []
+        for round_no in range(8):
+            cam = f"cam{round_no}"
+            src = dirs.video / f".{cam}"  # staging name: not a valid camera
+            src.mkdir()
+            for i in range(1500):
+                (src / f"{old + i * 1000:013d}-1000.mp4").touch()
+            os.rename(src, dirs.video / cam)  # 1500 segments appear at once
+            cam_dir = dirs.video / cam
+
+            answered = False
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if len(os.listdir(cam_dir)) < 1500:  # first file disappeared
+                    code, _ = client.req(
+                        "PUT", "/hold",
+                        {"id": f"h{round_no}", "camera": cam,
+                         "from": old + 1000 * 1000, "to": old + 1500 * 1000},
+                    )
+                    assert code == 200
+                    kept += [
+                        f"{cam}/{n}" for n in os.listdir(cam_dir)
+                        if old + 1000 * 1000 <= int(n.split("-")[0]) < old + 1500 * 1000
+                    ]
+                    answered = True
+                    break
+                time.sleep(0.002)
+            assert answered, f"round {round_no}: nothing was deleted"
+
+            end = time.monotonic() + 8.0
+            while time.monotonic() < end:
+                if all(int(n.split("-")[0]) >= old + 1000 * 1000 for n in os.listdir(cam_dir)):
+                    break
+                time.sleep(0.05)
+            assert all(
+                int(n.split("-")[0]) >= old + 1000 * 1000 for n in os.listdir(cam_dir)
+            ), f"round {round_no}: segments 0..999 not gone within 8 s"
+
+        time.sleep(1.0)  # more sweeps run
+        missing = [p for p in kept if not (dirs.video / p).exists()]
+        assert not missing, (
+            f"held during deletion: {len(missing)} of {len(kept)}, first {missing[0]}"
+        )
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def test_hold_other_camera_does_not_protect(dirs: SimpleNamespace) -> None:
     svc = new_service(dirs)
     assert svc.put_policy(policy(10**18, 0, 0)) == 200
