@@ -23,6 +23,7 @@ const (
 var (
 	userRe = regexp.MustCompile(`^[a-z0-9-]{1,40}$`)
 	camRe  = regexp.MustCompile(`^[a-z0-9-]{1,40}$`)
+	uintRe = regexp.MustCompile(`^[0-9]+$`)
 
 	kinds  = map[string]bool{"person": true, "vehicle": true, "animal": true, "motion": true}
 	levels = map[string]bool{"view": true, "manage": true}

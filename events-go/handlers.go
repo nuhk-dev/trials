@@ -123,7 +123,7 @@ func (a *app) auth(h authedHandler) http.HandlerFunc {
 			writeErr(w, 401, "no such user")
 			return
 		}
-		h(w, r.withContext(ctx), acc)
+		h(w, r.WithContext(ctx), acc)
 	}
 }
 
@@ -254,10 +254,10 @@ func (a *app) deleteGrant(w http.ResponseWriter, r *http.Request, acc *Access) {
 // ---- events ----
 
 type postEventBody struct {
-	Camera string      `json:"camera"`
-	At     json.Number `json:"at"`
-	Kind   string      `json:"kind"`
-	Labels *[]string   `json:"labels"`
+	Camera string          `json:"camera"`
+	At     json.RawMessage `json:"at"` // kept raw: a JSON string "1" must be 400, not 1
+	Kind   string          `json:"kind"`
+	Labels *[]string       `json:"labels"`
 }
 
 func (a *app) postEvent(w http.ResponseWriter, r *http.Request, acc *Access) {
@@ -269,11 +269,12 @@ func (a *app) postEvent(w http.ResponseWriter, r *http.Request, acc *Access) {
 		writeErr(w, 400, "bad event body")
 		return
 	}
-	if b.At == "" {
+	// at must be a bare non-negative integer literal in the JSON itself.
+	if len(b.At) == 0 || !uintRe.MatchString(string(b.At)) {
 		writeErr(w, 400, "bad event body")
 		return
 	}
-	at, err := b.At.Int64()
+	at, err := strconv.ParseInt(string(b.At), 10, 64)
 	if err != nil || at < 0 {
 		writeErr(w, 400, "bad event body")
 		return

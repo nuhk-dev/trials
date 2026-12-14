@@ -60,6 +60,10 @@ func (tt *tester) admin(method, path, body string) (int, []byte) {
 	return tt.do(method, path, "admin", body, nil)
 }
 
+func (tt *tester) adminH(method, path, body string, hdr map[string]string) (int, []byte) {
+	return tt.do(method, path, "admin", body, hdr)
+}
+
 func (tt *tester) decode(b []byte) map[string]any {
 	tt.t.Helper()
 	var out map[string]any
@@ -167,15 +171,15 @@ func TestUserAdminRules(t *testing.T) {
 		t.Errorf("admin should be gone: %d", st)
 	}
 	// admin2 is the last admin now
-	if st, _ := tt.do("DELETE", "/users/admin2", "admin2", ""); st != 409 {
+	if st, _ := tt.do("DELETE", "/users/admin2", "admin2", "", nil); st != 409 {
 		t.Errorf("delete last admin2: %d", st)
 	}
-	if st, _ := tt.do("DELETE", "/users/nobody", "admin2", ""); st != 404 {
+	if st, _ := tt.do("DELETE", "/users/nobody", "admin2", "", nil); st != 404 {
 		t.Errorf("delete unknown user: %d", st)
 	}
 	// a member cannot touch users
-	tt.do("PUT", "/users/mem", "admin2", `{"role":"member"}`)
-	if st, _ := tt.do("DELETE", "/users/mem", "mem", ""); st != 403 {
+	tt.do("PUT", "/users/mem", "admin2", `{"role":"member"}`, nil)
+	if st, _ := tt.do("DELETE", "/users/mem", "mem", "", nil); st != 403 {
 		t.Errorf("member deleting user: %d", st)
 	}
 }
@@ -281,10 +285,10 @@ func TestPatchDelete(t *testing.T) {
 	if st, _ := tt.admin("PATCH", "/events/"+ev.ID, `{"note":"hi"}`); st != 428 {
 		t.Errorf("missing If-Match: %d", st)
 	}
-	if st, _ := tt.admin("PATCH", "/events/"+ev.ID, `{"note":"hi"}`, map[string]string{"If-Match": "7"}); st != 412 {
+	if st, _ := tt.adminH("PATCH", "/events/"+ev.ID, `{"note":"hi"}`, map[string]string{"If-Match": "7"}); st != 412 {
 		t.Errorf("stale version: %d", st)
 	}
-	st, b := tt.admin("PATCH", "/events/"+ev.ID, `{"note":"hi there"}`, map[string]string{"If-Match": "1"})
+	st, b := tt.adminH("PATCH", "/events/"+ev.ID, `{"note":"hi there"}`, map[string]string{"If-Match": "1"})
 	if st != 200 {
 		t.Fatal(st)
 	}
@@ -294,10 +298,10 @@ func TestPatchDelete(t *testing.T) {
 		t.Errorf("patched: %+v", out)
 	}
 	// old version now conflicts
-	if st, _ := tt.admin("PATCH", "/events/"+ev.ID, `{"note":"x"}`, map[string]string{"If-Match": "1"}); st != 412 {
+	if st, _ := tt.adminH("PATCH", "/events/"+ev.ID, `{"note":"x"}`, map[string]string{"If-Match": "1"}); st != 412 {
 		t.Errorf("old version: %d", st)
 	}
-	if st, _ := tt.admin("PATCH", "/events/nope", `{"note":"x"}`, map[string]string{"If-Match": "1"}); st != 404 {
+	if st, _ := tt.adminH("PATCH", "/events/nope", `{"note":"x"}`, map[string]string{"If-Match": "1"}); st != 404 {
 		t.Errorf("patch missing: %d", st)
 	}
 	if st, _ := tt.admin("DELETE", "/events/"+ev.ID, ""); st != 200 {
@@ -313,8 +317,7 @@ func TestIdempotency(t *testing.T) {
 	h := map[string]string{"Idempotency-Key": "k1"}
 	body := `{"camera":"cam1","at":9,"kind":"animal","labels":["x","y"]}`
 	ev1 := tt.mkEvent("admin", body, h)
-	st, b := tt.admin("POST", "/events", body)
-	st, b = tt.do("POST", "/events", "admin", body, h)
+	st, b := tt.do("POST", "/events", "admin", body, h)
 	if st != 201 {
 		t.Fatalf("replay status %d", st)
 	}
@@ -417,7 +420,7 @@ func TestListing(t *testing.T) {
 		evs = append(evs, tt.mkEvent("admin", b, nil))
 	}
 	// newest at first
-	st, b := tt.admin("GET", "/events?limit=100", "")
+	_, b := tt.admin("GET", "/events?limit=100", "")
 	m := tt.decode(b)
 	all := m["events"].([]any)
 	if len(all) != 6 {
@@ -436,24 +439,24 @@ func TestListing(t *testing.T) {
 		}
 	}
 	// kind filter
-	st, b = tt.admin("GET", "/events?kind=person&limit=100", "")
+	_, b = tt.admin("GET", "/events?kind=person&limit=100", "")
 	if n := len(tt.decode(b)["events"].([]any)); n != 3 {
 		t.Errorf("kind filter: %d", n)
 	}
 	// camera filter
-	st, b = tt.admin("GET", "/events?camera=cam2&limit=100", "")
+	_, b = tt.admin("GET", "/events?camera=cam2&limit=100", "")
 	if n := len(tt.decode(b)["events"].([]any)); n != 2 {
 		t.Errorf("camera filter: %d", n)
 	}
 	// from inclusive, to exclusive
-	st, b = tt.admin("GET", "/events?from=10&to=20&limit=100", "")
+	_, b = tt.admin("GET", "/events?from=10&to=20&limit=100", "")
 	if n := len(tt.decode(b)["events"].([]any)); n != 2 {
 		t.Errorf("from/to: %d", n)
 	}
 	// member sees only granted cameras
 	tt.mkUser("mem", "member")
 	tt.mkGrant("mem", "cam1", "view")
-	st, b = tt.do("GET", "/events?limit=100", "mem", "", nil)
+	_, b = tt.do("GET", "/events?limit=100", "mem", "", nil)
 	if n := len(tt.decode(b)["events"].([]any)); n != 3 {
 		t.Errorf("member view: %d", n)
 	}
