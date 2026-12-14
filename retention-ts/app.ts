@@ -4,15 +4,12 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { setFlagsFromString } from 'node:v8';
 import type { AddressInfo } from 'node:net';
 
-// Rule 8: hard V8 heap cap far below the 160 MB ceiling; the real working set is a few MB.
-try {
-  setFlagsFromString('--max-old-space-size=96');
-} catch {
-  /* best effort */
-}
+// Rule 8: V8 heap caps cannot be set at runtime (probed: setFlagsFromString for
+// --max-old-space-size/--max-heap-size/--max-semi-space-size is a no-op in Node 24), so
+// memory stays low structurally: scans reuse one buffer and intern names so sweep
+// garbage never promotes, and /status caches.
 
 const CAM_RE = /^[a-z0-9-]{1,40}$/;
 const SEG_RE = /^(\d{13})-([1-9]\d{0,4})\.mp4$/;
@@ -26,8 +23,101 @@ type Policy = { reserve: number; cameras: Record<string, CamLimits> };
 type Hold = { id: string; camera: string; from: number; to: number };
 type Kind = 'missing' | 'damaged' | 'ok';
 type State = { kind: Kind; policy: Policy | null; holds: Hold[] };
-type Seg = { cam: string; start: number; end: number; name: string };
+// Segments live in ONE reused buffer of packed typed arrays: per-sweep object/array garbage
+// is what pushed RSS past 160 MB, and 60k-element plain arrays are V8 large objects.
+type SegBuf = {
+  cap: number;
+  n: number;
+  starts: Float64Array;
+  ends: Float64Array;
+  camIdx: Int32Array;
+  names: string[];
+  cams: string[]; // camera directory names, one per camera seen
+};
 type Checks = Map<string, Array<[number, number]>>;
+
+// Name strings from readdir are interned so the per-sweep copies die in the young
+// generation; the canonical set (≈60k strings) is the only permanent part.
+const interned = new Map<string, string>();
+function intern(s: string): string {
+  const c = interned.get(s);
+  if (c !== undefined) return c;
+  if (interned.size > 250_000) interned.clear();
+  interned.set(s, s);
+  return s;
+}
+
+function makeBuf(): SegBuf {
+  return { cap: 0, n: 0, starts: new Float64Array(0), ends: new Float64Array(0), camIdx: new Int32Array(0), names: [], cams: [] };
+}
+
+function growSegBuf(buf: SegBuf, need: number): void {
+  let cap = buf.cap === 0 ? 1024 : buf.cap * 2;
+  if (cap < need) cap = need;
+  const s = new Float64Array(cap);
+  s.set(buf.starts.subarray(0, buf.n));
+  const e = new Float64Array(cap);
+  e.set(buf.ends.subarray(0, buf.n));
+  const c = new Int32Array(cap);
+  c.set(buf.camIdx.subarray(0, buf.n));
+  while (buf.names.length < cap) buf.names.push('');
+  buf.starts = s;
+  buf.ends = e;
+  buf.camIdx = c;
+  buf.cap = cap;
+}
+
+// Streams one entry at a time (opendir) so no 60k Dirent array is built.
+function scanInto(videoDir: string, buf: SegBuf): void {
+  buf.n = 0;
+  buf.cams.length = 0;
+  let cams: fs.Dirent[];
+  try {
+    cams = fs.readdirSync(videoDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  let count = 0;
+  for (const d of cams) {
+    if (!d.isDirectory() || !CAM_RE.test(d.name)) continue; // camera dirs are real dirs, never links
+    let od: ReturnType<typeof fs.opendirSync>;
+    try {
+      od = fs.opendirSync(path.join(videoDir, d.name));
+    } catch {
+      continue;
+    }
+    let camIdx = -1;
+    try {
+      let ent: fs.Dirent | null;
+      while ((ent = od.readSync()) !== null) {
+        if (!ent.isFile()) continue; // never links, dirs, fifos...
+        const m = SEG_RE.exec(ent.name);
+        if (m === null) continue;
+        const length = Number(m[2]);
+        if (length > 60000) continue;
+        if (count >= buf.cap) growSegBuf(buf, count + 1);
+        if (camIdx === -1) {
+          camIdx = buf.cams.length;
+          buf.cams.push(intern(d.name));
+        }
+        const start = Number(m[1]);
+        buf.starts[count] = start;
+        buf.ends[count] = start + length;
+        buf.camIdx[count] = camIdx;
+        buf.names[count] = intern(ent.name);
+        count++;
+      }
+    } catch {
+      /* directory vanished mid-scan */
+    }
+    try {
+      od.closeSync();
+    } catch {
+      /* ignore */
+    }
+  }
+  buf.n = count;
+}
 
 export type Config = { videoDir: string; stateDir: string; clockFile: string; port?: number; sweepMs?: number };
 export type App = { port: number; sweep: () => Promise<void>; close: () => Promise<void> };
@@ -168,38 +258,6 @@ function persistSync(stateDir: string, st: State, seq: number): void {
   }
 }
 
-// ---------- video scan (synchronous, allocation-light: names only, paths built on demand) ----------
-
-function scanSegmentsSync(videoDir: string): Seg[] {
-  const out: Seg[] = [];
-  let cams: fs.Dirent[];
-  try {
-    cams = fs.readdirSync(videoDir, { withFileTypes: true });
-  } catch {
-    return out;
-  }
-  for (const d of cams) {
-    if (!d.isDirectory() || !CAM_RE.test(d.name)) continue; // camera dirs are real dirs, never links
-    const dir = path.join(videoDir, d.name);
-    let files: fs.Dirent[];
-    try {
-      files = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const f of files) {
-      if (!f.isFile()) continue; // never links, dirs, fifos...
-      const m = SEG_RE.exec(f.name);
-      if (m === null) continue;
-      const length = Number(m[2]);
-      if (length > 60000) continue;
-      const start = Number(m[1]);
-      out.push({ cam: d.name, start, end: start + length, name: f.name });
-    }
-  }
-  return out;
-}
-
 function freeSync(dir: string): number {
   try {
     // Node 24 StatFs uses POSIX statfs(2) names (bavail, bsize); older Node used available.
@@ -280,100 +338,97 @@ export async function startApp(cfg: Config): Promise<App> {
   // Fully synchronous: runs atomically with respect to HTTP handlers, so no hold answered
   // "during" a sweep can be undone by that sweep — every sweep decision re-reads live holds,
   // and a handler can only interleave between whole sweeps, never between a check and a delete.
+  const seg = makeBuf(); // shared by sweeps and status; both are synchronous, so never concurrent
+
   function sweepSync(): void {
     if (st.kind !== 'ok' || st.policy === null) return; // rule 6
     const policy = st.policy;
-    const segs = scanSegmentsSync(videoDir);
+    scanInto(videoDir, seg);
+    const n = seg.n;
+    if (n === 0) return;
     const clock = readClockSync(cfg.clockFile);
     const clockOk = clock !== null;
     let newestEnd = Number.NEGATIVE_INFINITY;
-    for (const s of segs) if (s.end > newestEnd) newestEnd = s.end;
+    for (let i = 0; i < n; i++) if (seg.ends[i] > newestEnd) newestEnd = seg.ends[i];
     let t: number = clockOk ? (clock as number) : 0;
     if (clockOk && Number.isFinite(newestEnd)) t = Math.min(t, newestEnd + CLOCK_CAP_MS); // rule 4
 
     let checks: Checks = new Map();
     let ver = -1;
-    const isHeld = (s: Seg): boolean => {
+    const isHeld = (i: number): boolean => {
       if (ver !== holdsVersion) {
         checks = buildChecks(st.holds); // live: sees every hold committed so far
         ver = holdsVersion;
       }
-      return covered(checks, s.cam, s.start, s.end);
+      return covered(checks, seg.cams[seg.camIdx[i]], seg.starts[i], seg.ends[i]);
     };
 
+    // per-camera directory paths and limits, indexed like camIdx
+    const dirs: string[] = seg.cams.map((c) => path.join(videoDir, c));
+    const limits = seg.cams.map((c) => limitsFor(policy, c));
+
     let deleted = false;
-    const dirCache = new Map<string, string>();
-    const del = (s: Seg): void => {
-      let d = dirCache.get(s.cam);
-      if (d === undefined) {
-        d = path.join(videoDir, s.cam);
-        dirCache.set(s.cam, d);
-      }
+    const del = (i: number): void => {
       try {
-        fs.unlinkSync(path.join(d, s.name)); // unlink never follows links; rule 5: failures never block others
+        fs.unlinkSync(path.join(dirs[seg.camIdx[i]], seg.names[i])); // unlink never follows links
         deleted = true;
       } catch {
-        /* gone, busy, permission... */
+        /* gone, busy, permission... rule 5: failures never block the others */
       }
     };
 
     // rule 3: age (skipped when the clock is unreadable — rule 4)
     if (clockOk) {
-      for (const s of segs) {
-        const lim = limitsFor(policy, s.cam);
-        if (t - s.end > lim.max * 1000 && !isHeld(s)) del(s);
+      for (let i = 0; i < n; i++) {
+        if (t - seg.ends[i] > limits[seg.camIdx[i]].max * 1000 && !isHeld(i)) del(i);
       }
     }
 
     // rule 2: space
     let free = freeSync(videoDir);
     if (free < policy.reserve) {
-      const cand = segs.filter((s) => !isHeld(s));
-      cand.sort((a, b) => a.start - b.start || (a.cam < b.cam ? -1 : a.cam > b.cam ? 1 : 0));
-      const phase1: Seg[] = [];
-      const phase2: Seg[] = [];
-      for (const s of cand) {
-        const lim = limitsFor(policy, s.cam);
+      const cand: number[] = [];
+      for (let i = 0; i < n; i++) if (!isHeld(i)) cand.push(i);
+      cand.sort((a, b) => seg.starts[a] - seg.starts[b] || (seg.camIdx[a] - seg.camIdx[b]));
+      const phase1: number[] = [];
+      const phase2: number[] = [];
+      for (const i of cand) {
         // clock unreadable => every segment counts as inside its min => phase1 is empty
-        if (clockOk && t - s.end > lim.min * 1000) phase1.push(s);
-        else phase2.push(s);
+        if (clockOk && t - seg.ends[i] > limits[seg.camIdx[i]].min * 1000) phase1.push(i);
+        else phase2.push(i);
       }
-      for (const s of phase1.concat(phase2)) {
-        if (isHeld(s)) continue; // re-check live right before unlinking
-        del(s);
+      for (const i of phase1.concat(phase2)) {
+        if (isHeld(i)) continue; // re-check live right before unlinking
+        del(i);
         if (freeSync(videoDir) >= policy.reserve) break; // delete until not short, stop there
       }
     }
     if (deleted) statusCache = null;
   }
 
-  const statsReused: fs.Stats = new (fs.Stats as unknown as new () => fs.Stats)();
   function statusDataSync(): Record<string, unknown> {
     if (statusCache !== null && Date.now() - statusCache.t < STATUS_CACHE_MS) return statusCache.data;
     const free = freeSync(videoDir);
-    const segs = scanSegmentsSync(videoDir);
-    const dirCache = new Map<string, string>();
+    scanInto(videoDir, seg);
+    const n = seg.n;
+    const dirs: string[] = seg.cams.map((c) => path.join(videoDir, c));
     let bytes = 0;
-    for (const s of segs) {
+    for (let i = 0; i < n; i++) {
       try {
-        let d = dirCache.get(s.cam);
-        if (d === undefined) {
-          d = path.join(videoDir, s.cam);
-          dirCache.set(s.cam, d);
-        }
-        fs.statSync(path.join(d, s.name), { stats: statsReused });
-        bytes += statsReused.size;
+        bytes += fs.statSync(path.join(dirs[seg.camIdx[i]], seg.names[i])).size;
       } catch {
         /* vanished between scan and stat */
       }
     }
     const checks = buildChecks(st.holds);
     let held = 0;
-    for (const s of segs) if (covered(checks, s.cam, s.start, s.end)) held++;
+    for (let i = 0; i < n; i++) {
+      if (covered(checks, seg.cams[seg.camIdx[i]], seg.starts[i], seg.ends[i])) held++;
+    }
     let state: string;
     if (st.kind !== 'ok' || st.policy === null) state = 'stopped';
     else state = free < st.policy.reserve ? 'short' : 'ok';
-    const data = { state, free, segments: segs.length, bytes, held };
+    const data = { state, free, segments: n, bytes, held };
     statusCache = { t: Date.now(), data };
     return data;
   }

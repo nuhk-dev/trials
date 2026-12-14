@@ -1,18 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  mkdtemp,
-  mkdir,
-  writeFile,
-  readFile,
-  chmod,
-  rm,
-  symlink,
-  truncate,
-  writeFileSync,
-  readdirSync,
-  readFileSync,
-} from 'node:fs';
+import { mkdtemp, mkdir, writeFile, readFile, chmod, rm, symlink, truncate } from 'node:fs/promises';
+import { writeFileSync, readdirSync, readFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { startApp } from './app.ts';
@@ -487,28 +477,51 @@ test('state disk short: reserve makes state "short"', async (t) => {
 });
 
 test('stays small with 60,000 segments (rule 8)', async (t) => {
+  // The scorer measures the SERVICE process, so run app.ts as a child process
+  // exactly as the scorer runs it (node app.ts + env) and sample its peak RSS (VmHWM).
   const base = await mkdtemp(path.join(tmpdir(), 'retention-big-'));
   t.after(() => rm(base, { recursive: true, force: true }));
-  const cfg: Config = {
-    videoDir: path.join(base, 'video'),
-    stateDir: path.join(base, 'state'),
-    clockFile: path.join(base, 'clock'),
-    port: 0,
-    sweepMs: 250,
-  };
-  await mkdir(cfg.videoDir, { recursive: true });
-  writeFileSync(cfg.clockFile, String(NOW));
+  const videoDir = path.join(base, 'video');
+  const clockFile = path.join(base, 'clock');
+  await mkdir(videoDir, { recursive: true });
+  writeFileSync(clockFile, String(NOW));
   const cams = ['cam1', 'cam2', 'cam3', 'cam4', 'cam5', 'cam6'];
   for (const cam of cams) {
-    const dir = path.join(cfg.videoDir, cam);
+    const dir = path.join(videoDir, cam);
     await mkdir(dir, { recursive: true });
     for (let i = 0; i < 10_000; i++) {
       writeFileSync(path.join(dir, `${String(OLD + i * 1000).padStart(13, '0')}-1000.mp4`), '');
     }
   }
-  const app = await startApp(cfg);
-  t.after(() => app.close());
-  const url = (p: string) => `http://127.0.0.1:${app.port}${p}`;
+  const port = 20_000 + (process.pid % 20_000);
+  const child = spawn('node', [path.join(import.meta.dirname, 'app.ts')], {
+    env: { ...process.env, PORT: String(port), VIDEO_DIR: videoDir, STATE_DIR: path.join(base, 'state'), CLOCK_FILE: clockFile },
+    stdio: 'ignore',
+  });
+  t.after(() => {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      /* gone */
+    }
+  });
+  const url = (p: string) => `http://127.0.0.1:${port}${p}`;
+  // wait for the listener (must be up within 10 s per the brief)
+  let up = false;
+  const upDeadline = Date.now() + 10_000;
+  while (Date.now() < upDeadline) {
+    try {
+      const r = await fetch(url('/status'));
+      if (r.status === 200) {
+        up = true;
+        break;
+      }
+    } catch {
+      /* not yet */
+    }
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  assert.ok(up, 'child app did not listen within 10 s');
   const putRes = await fetch(url('/policy'), {
     method: 'PUT',
     body: JSON.stringify({ reserve: 10 * 1024 * 1024, cameras: { '*': { min: 0, max: 10_000_000 } } }),
@@ -520,20 +533,20 @@ test('stays small with 60,000 segments (rule 8)', async (t) => {
   while (Date.now() < deadline) {
     const s = (await (await fetch(url('/status'))).json()) as { segments: number };
     reached = s.segments;
-    if (reached >= 60_001) break;
+    if (reached >= 60_000) break;
     await new Promise((r) => setTimeout(r, 1000));
   }
   assert.equal(reached, 60_000);
-  // sample peak rss over 5 s while sweeping
-  const rssBytes = () => {
-    const statm = readFileSync('/proc/self/statm', 'utf8').split(' ');
-    return Number(statm[1]) * 4096;
+  // peak resident memory over the next 5 s (VmHWM high-water mark, the scorer's measure)
+  const vmhwmMB = () => {
+    const m = /VmHWM:\s+(\d+) kB/.exec(readFileSync(`/proc/${child.pid}/status`, 'utf8'));
+    return m === null ? 0 : Math.round(Number(m[1]) / 1024);
   };
   let peak = 0;
   for (let i = 0; i < 10; i++) {
-    peak = Math.max(peak, rssBytes());
+    peak = Math.max(peak, vmhwmMB());
     await new Promise((r) => setTimeout(r, 500));
   }
-  const peakMB = Math.round(peak / (1024 * 1024));
-  assert.ok(peakMB < 160, `memory ${peakMB} MB`);
+  console.log(`(60k segments: service peak RSS ${peak} MB)`);
+  assert.ok(peak < 160, `memory ${peak} MB`);
 });
