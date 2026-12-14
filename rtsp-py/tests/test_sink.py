@@ -120,8 +120,10 @@ def test_sink_recorder_gone_mid_session_reconnects() -> None:
     cap1, cap2 = asyncio.run(main())
     assert cap1, "recorder should have seen some bytes"
     msgs2 = parse_sink_messages(bytes(cap2))
-    assert [t for t, _ in msgs2] == [b"H", b"C", b"F", b"F"]  # H, C, keyframe, next
-    assert [parse_f(msgs2[2][1])[1], parse_f(msgs2[3][1])[1]] == [1, 2]
+    # new connection starts again with H, C and a keyframe
+    assert [t for t, _ in msgs2] == [b"H", b"C", b"F"]
+    assert parse_f(msgs2[2][1])[0] & 1 == 1
+    assert parse_f(msgs2[2][1])[1] in (1, 2)  # frames written into the dead socket are lost
 
 
 def test_sink_close_when_recorder_absent_is_fast() -> None:

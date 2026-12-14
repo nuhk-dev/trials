@@ -118,11 +118,11 @@ async def camera_handler(
                 return b"$" + bytes([ch]) + len(data).to_bytes(2, "big") + data
 
             writer.write(il(1, rtcp_sr(0x1234, NTP64, TS0)))
-            writer.write(il(0, rtp_packet(stap_a([sps, pps, nalu(5)]), seq=0, ts=TS0, marker=True)))
-            writer.write(il(0, rtp_packet(nalu(1), seq=1, ts=TS0 + 900, marker=True)))
-            writer.write(il(0, rtp_packet(nalu(1), seq=3, ts=TS0 + 1800, marker=True)))  # gap
-            writer.write(il(0, rtp_packet(nalu(1), seq=4, ts=TS0 + 2700, marker=True)))  # chain-lost
-            writer.write(il(0, rtp_packet(stap_a([nalu(5)]), seq=5, ts=TS0 + 3600, marker=True)))
+            writer.write(il(0, rtp_packet(stap_a([sps, pps, nalu(5)]), seq=0, timestamp=TS0, marker=True)))
+            writer.write(il(0, rtp_packet(nalu(1), seq=1, timestamp=TS0 + 900, marker=True)))
+            writer.write(il(0, rtp_packet(nalu(1), seq=3, timestamp=TS0 + 1800, marker=True)))  # gap
+            writer.write(il(0, rtp_packet(nalu(1), seq=4, timestamp=TS0 + 2700, marker=True)))  # chain-lost
+            writer.write(il(0, rtp_packet(stap_a([nalu(5)]), seq=5, timestamp=TS0 + 3600, marker=True)))
             # a request from the camera, answered by the client
             writer.write(b"GETPT rtsp://127.0.0.1/live RTSP/1.0\r\nCSeq: 7\r\n\r\n")
         elif method == "GET_PARAMETER":
