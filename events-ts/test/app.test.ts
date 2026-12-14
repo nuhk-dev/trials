@@ -84,10 +84,10 @@ if (!DB) {
 
     assert.equal((await admin('PUT', '/grants', { user: mem, camera: cam, level: 'view' })).status, 200);
     // users/grants endpoints are admin only
-    assert.equal((await call('PUT', `/users/${mem}`, { role: 'member' }, mem)).status, 403);
+    assert.equal((await call('PUT', `/users/${mem}`, mem, { role: 'member' })).status, 403);
     assert.equal((await call('DELETE', `/users/${mem}`, mem)).status, 403);
-    assert.equal((await call('PUT', '/grants', { user: mem, camera: cam, level: 'view' }, mem)).status, 403);
-    assert.equal((await call('DELETE', '/grants', { user: mem, camera: cam }, mem)).status, 403);
+    assert.equal((await call('PUT', '/grants', mem, { user: mem, camera: cam, level: 'view' })).status, 403);
+    assert.equal((await call('DELETE', '/grants', mem, { user: mem, camera: cam })).status, 403);
     // view-only member cannot create
     assert.equal((await call('POST', '/events', mem, { camera: cam, at: 1, kind: 'motion', labels: [] })).status, 403);
 
