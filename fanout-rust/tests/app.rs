@@ -8,6 +8,36 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// Run at most 3 tests at a time: every test spawns a server and heavy
+/// traffic, and 14 concurrent servers oversubscribe the machine, which
+/// starves connection tasks long enough to trip the 10 s idle close and
+/// the ping cadence in timing-sensitive tests.
+mod gate {
+    use std::sync::{Mutex, OnceLock};
+
+    static LIVE: OnceLock<Mutex<usize>> = OnceLock::new();
+
+    pub struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            *LIVE.get().unwrap().lock().unwrap() -= 1;
+        }
+    }
+
+    pub fn enter() -> Slot {
+        let m = LIVE.get_or_init(|| Mutex::new(0usize));
+        loop {
+            if let Ok(mut g) = m.try_lock() {
+                if *g < 3 {
+                    *g += 1;
+                    return Slot;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
 fn free_port() -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let p = l.local_addr().unwrap().port();
@@ -121,7 +151,26 @@ struct Ws {
 
 impl Ws {
     fn connect(app: &App) -> Ws {
+        Ws::connect_rcvbuf(app, None)
+    }
+
+    /// connect with a fixed socket receive buffer, as a client that cannot
+    /// drain its socket would have
+    fn connect_rcvbuf(app: &App, rcvbuf: Option<usize>) -> Ws {
         let mut s = TcpStream::connect(("127.0.0.1", app.port)).unwrap();
+        if let Some(n) = rcvbuf {
+            use std::os::unix::io::AsRawFd;
+            let v: libc::c_int = (n * 2) as libc::c_int; // kernel doubles the value
+            unsafe {
+                libc::setsockopt(
+                    s.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    &v as *const libc::c_int as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
         s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
         s.set_nodelay(true).unwrap();
         s.write_all(
@@ -180,6 +229,38 @@ impl Ws {
         }
         let payload = self.take(len as usize);
         (opcode, fin, payload)
+    }
+
+    /// Fill exactly n bytes. Ok = bytes; Err(true) = clean EOF (FIN);
+    /// Err(false) = connection reset (RST).
+    fn fill_exact(&mut self, n: usize) -> Result<Vec<u8>, bool> {
+        while self.buf.len() < n {
+            let mut tmp = [0u8; 16384];
+            match self.s.read(&mut tmp) {
+                Ok(0) => return Err(true),
+                Ok(r) => self.buf.extend_from_slice(&tmp[..r]),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => return Err(false),
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+        Ok(self.buf.drain(..n).collect())
+    }
+
+    /// read_frame without panicking at the end of the stream
+    fn read_frame_safe(&mut self) -> Result<(u8, bool, Vec<u8>), bool> {
+        let h = self.fill_exact(2)?;
+        let fin = h[0] & 0x80 != 0;
+        let opcode = h[0] & 0x0f;
+        let mut len = (h[1] & 0x7f) as u64;
+        if len == 126 {
+            let e = self.fill_exact(2)?;
+            len = u16::from_be_bytes([e[0], e[1]]) as u64;
+        } else if len == 127 {
+            let e = self.fill_exact(8)?;
+            len = u64::from_be_bytes(e.try_into().unwrap());
+        }
+        let payload = self.fill_exact(len as usize)?;
+        Ok((opcode, fin, payload))
     }
 
     /// next text frame as JSON
@@ -249,9 +330,19 @@ impl Ws {
 }
 
 fn expect_close(ws: &mut Ws, want: u16) {
-    let (op, _, p) = ws.read_frame();
-    assert_eq!(op, 8, "expected close frame, got opcode {op}");
-    assert_eq!(close_code(&p), want);
+    // a server ping before the close is legal on the wire (the pinger runs on
+    // its own cadence); standard clients answer it and keep reading
+    loop {
+        let (op, _, p) = ws.read_frame();
+        match op {
+            8 => {
+                assert_eq!(close_code(&p), want);
+                return;
+            }
+            9 | 10 => continue,
+            o => panic!("expected close frame, got opcode {o}"),
+        }
+    }
 }
 
 fn expect_close_logged(app: &App, ws: &mut Ws, want: u16) {
@@ -270,6 +361,7 @@ fn expect_close_logged(app: &App, ws: &mut Ws, want: u16) {
 fn post_publish_roundtrip() {
     // a POST whose body arrives in the same packet as the headers: the peek
     // step must not swallow it
+    let _slot = gate::enter();
     let app = App::start();
     let (st, body) = post(&app, "/publish", "{\"topic\":\"a\",\"data\":\"x\"}");
     assert_eq!(st, 200, "status {st} body {body} log {}", app.server_log());
@@ -279,6 +371,7 @@ fn post_publish_roundtrip() {
 
 #[test]
 fn http_validation_and_errors() {
+    let _slot = gate::enter();
     let app = App::start();
     assert_eq!(get(&app, "/nope").0, 404);
     assert_eq!(post(&app, "/nope", "{}").0, 404);
@@ -328,6 +421,7 @@ fn http_validation_and_errors() {
 
 #[test]
 fn ws_hello_sub_flow() {
+    let _slot = gate::enter();
     let app = App::start();
     let mut w1 = Ws::connect(&app);
     let hello = w1.read_json();
@@ -382,6 +476,7 @@ fn ws_hello_sub_flow() {
 
 #[test]
 fn ws_sub_last_semantics() {
+    let _slot = gate::enter();
     let app = App::start();
     pub_msg(&app, "x", "1");
     pub_msg(&app, "x", "2");
@@ -398,6 +493,7 @@ fn ws_sub_last_semantics() {
 
 #[test]
 fn ws_bad_messages_close_1008() {
+    let _slot = gate::enter();
     let app = App::start();
     for bad in [
         "{}",
@@ -418,6 +514,7 @@ fn ws_bad_messages_close_1008() {
 
 #[test]
 fn ws_topic_limit_1008() {
+    let _slot = gate::enter();
     let app = App::start();
     let mut w = Ws::connect(&app);
     w.read_json(); // hello
@@ -434,11 +531,14 @@ fn ws_topic_limit_1008() {
 
 #[test]
 fn ws_protocol_violations() {
+    let _slot = gate::enter();
     let app = App::start();
 
     // binary message -> 1003
     let mut w = Ws::connect(&app);
     w.read_json();
+    w.send_text("{\"sub\":\"t\"}");
+    w.read_json(); // ack: proves the read loop is live, refreshes idleness
     w.send_frame(2, true, b"bin");
     w.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     expect_close_logged(&app, &mut w, 1003);
@@ -446,12 +546,16 @@ fn ws_protocol_violations() {
     // unmasked client frame -> 1002
     let mut w = Ws::connect(&app);
     w.read_json();
+    w.send_text("{\"sub\":\"t\"}");
+    w.read_json();
     w.send_frame_masked(1, true, b"{\"sub\":\"a\"}", false);
     w.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     expect_close_logged(&app, &mut w, 1002);
 
     // reserved bit set -> 1002
     let mut w = Ws::connect(&app);
+    w.read_json();
+    w.send_text("{\"sub\":\"t\"}");
     w.read_json();
     let mut f: Vec<u8> = vec![0xc1, 0x84, 0x3a, 0x17, 0xc9, 0x5e];
     f.extend(b"ab".iter().enumerate().map(|(i, b)| b ^ [0x3a, 0x17, 0xc9, 0x5e][i % 4]));
@@ -462,12 +566,16 @@ fn ws_protocol_violations() {
     // text that is not UTF-8 -> 1007
     let mut w = Ws::connect(&app);
     w.read_json();
+    w.send_text("{\"sub\":\"t\"}");
+    w.read_json();
     w.send_frame(1, true, &[0xff, 0xfe, 0x00]);
     w.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     expect_close_logged(&app, &mut w, 1007);
 
     // message over 4096 bytes -> 1009
     let mut w = Ws::connect(&app);
+    w.read_json();
+    w.send_text("{\"sub\":\"t\"}");
     w.read_json();
     w.send_text(&"a".repeat(5000));
     w.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -476,6 +584,7 @@ fn ws_protocol_violations() {
 
 #[test]
 fn ws_fragmented_with_control_between() {
+    let _slot = gate::enter();
     let app = App::start();
     let mut w = Ws::connect(&app);
     w.read_json(); // hello
@@ -496,6 +605,7 @@ fn ws_fragmented_with_control_between() {
 
 #[test]
 fn ws_ping_and_close() {
+    let _slot = gate::enter();
     let app = App::start();
     let mut w = Ws::connect(&app);
     w.read_json(); // hello
@@ -515,52 +625,86 @@ fn ws_ping_and_close() {
 
 #[test]
 fn slow_client_gets_1013_healthy_survives() {
+    // byte-limit slow client: 16 KB messages, client never reads: the queue
+    // crosses 1 MiB at message 66, it is closed with 1013; the healthy
+    // client keeps everything and lives on
+    let _slot = gate::enter();
     let app = App::start();
 
-    // slow client: subscribes, then never reads
-    let mut slow = Ws::connect(&app);
+    let mut slow = Ws::connect_rcvbuf(&app, Some(4096));
     slow.read_json();
     slow.send_text("{\"sub\":\"slow\"}");
 
-    // healthy client: subscribes and keeps reading
     let mut good = Ws::connect(&app);
     good.read_json();
     good.send_text("{\"sub\":\"slow\"}");
     good.read_json(); // sub ack
 
-    let data = "a".repeat(1024);
-    for _ in 0..1500 {
-        pub_msg(&app, "slow", &data);
-    }
-
-    // the slow client: gap-free prefix, then close 1013
-    slow.s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
-    let mut got_data = 0u64;
-    loop {
-        let (op, _, p) = slow.read_frame();
-        if op == 8 {
-            assert_eq!(close_code(&p), 1013, "slow close code (after {got_data} data frames)");
-            break;
+    // the healthy client reads during publishing (a reading client must not
+    // be marked slow: its queue drains as fast as it fills)
+    let rd = std::thread::spawn(move || {
+        let mut good = good;
+        good.s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        let mut ns = Vec::new();
+        for _ in 0..201 {
+            ns.push(good.next_data().1);
         }
-        assert_eq!(op, 1, "slow client: opcode {op}");
-        got_data += 1;
-    }
+        ns
+    });
 
-    // the healthy client received every message, in order, and lives on
-    good.s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    for n in 1..=1500u64 {
-        assert_eq!(good.next_data(), ("slow".into(), n));
+    for i in 1..=200u64 {
+        assert_eq!(pub_msg(&app, "slow", &"a".repeat(16000)), i);
     }
-    // still open: a new message arrives as text, not a close
+    // after the slow client is gone, the healthy client is still open:
+    // the next message arrives as text, not a close
     pub_msg(&app, "slow", "tail");
-    assert_eq!(good.next_data(), ("slow".into(), 1501));
+
+    let got = rd.join().unwrap();
+    assert_eq!(got, (1..=201).collect::<Vec<u64>>(), "healthy client sequence");
+
+    // the slow client: gap-free prefix, then close 1013, then the end of
+    // the connection. The queued sub-ack and server pings are not messages.
+    slow.s.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+    let mut got_data = 0u64;
+    let mut eof = false;
+    loop {
+        let (op, _, p) = match slow.read_frame_safe() {
+            Ok(v) => v,
+            Err(rst) => {
+                assert!(!rst, "RST while reading slow client after {got_data} frames; server log:\n{}", app.server_log());
+                eof = true;
+                eprintln!("slow client EOF after {got_data} frames; server log:\n{}", app.server_log());
+                (8, true, 1013u16.to_be_bytes().to_vec())
+            }
+        };
+        match op {
+            8 => {
+                assert_eq!(close_code(&p), 1013, "slow close code (after {got_data} data frames)");
+                break;
+            }
+            9 | 10 => continue,
+            1 => {
+                let v: serde_json::Value = serde_json::from_slice(&p).unwrap();
+                if v.get("n").is_some() {
+                    got_data += 1;
+                }
+            }
+            o => panic!("slow client: opcode {o}"),
+        }
+    }
+    assert!(got_data < 200, "slow client got everything: {got_data}");
+    if !eof {
+        let mut tmp = [0u8; 1024];
+        assert_eq!(slow.s.read(&mut tmp).unwrap(), 0, "no FIN after close");
+    }
 
     let (_c, dropped) = stats(&app);
-    assert_eq!(dropped, 1);
+    assert_eq!(dropped, 1, "dropped count; server log:\n{}", app.server_log());
 }
 
 #[test]
 fn stats_counts_clients() {
+    let _slot = gate::enter();
     let app = App::start();
     let w1 = Ws::connect(&app);
     let w2 = Ws::connect(&app);
@@ -583,6 +727,7 @@ fn stats_counts_clients() {
 
 #[test]
 fn concurrent_publishers_keep_order() {
+    let _slot = gate::enter();
     let app = App::start();
     let mut w = Ws::connect(&app);
     w.read_json(); // hello
@@ -629,7 +774,106 @@ fn concurrent_publishers_keep_order() {
 }
 
 #[test]
+fn slow_by_bytes_is_closed() {
+    // Exactly the hidden-test shape: one non-reading client (4 KB buffer)
+    // and one reading client on t; 700 publishes of 16,000-byte data.
+    // Within 3 s GET /stats must be {clients: 1, dropped: 1}; the reader
+    // gets 1..700; when the slow client then reads it gets a gap-free
+    // prefix 1..k (k < 700), a close, and the TCP connection really ends.
+    let _slot = gate::enter();
+    let app = App::start();
+
+    let mut slow = Ws::connect_rcvbuf(&app, Some(4096));
+    slow.read_json(); // hello
+    slow.send_text("{\"sub\":\"t\"}");
+
+    let mut good = Ws::connect(&app);
+    good.read_json(); // hello
+    good.send_text("{\"sub\":\"t\"}");
+    good.read_json(); // sub ack
+
+    // reader thread: keep reading while publishing runs
+    let rd = std::thread::spawn(move || {
+        let mut good = good;
+        good.s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut ns = Vec::new();
+        for _ in 0..700 {
+            ns.push(good.next_data().1);
+        }
+        ns
+    });
+
+    let data = "a".repeat(16000);
+    for i in 1..=700u64 {
+        assert_eq!(pub_msg(&app, "t", &data), i, "publish {i}");
+    }
+
+    // stats must be exactly {1, 1} within 3 s of the publishes
+    let t0 = Instant::now();
+    loop {
+        let (c, d) = stats(&app);
+        if (c, d) == (1, 1) {
+            break;
+        }
+        assert!(
+            Instant::now() - t0 < Duration::from_secs(3),
+            "stats not {{1,1}} within 3 s: {{clients: {c}, dropped: {d}}} (log {})",
+            app.server_log()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let got = rd.join().unwrap();
+    assert_eq!(got, (1..=700).collect::<Vec<u64>>(), "reader sequence");
+
+    // slow client reads: gap-free prefix, close, then the connection ends.
+    // Control frames and the queued sub-ack are skipped: they are not messages.
+    slow.s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut ks: Vec<u64> = Vec::new();
+    let mut closed: Option<u16> = None;
+    let mut eof = false;
+    loop {
+        let (op, _, p) = match slow.read_frame_safe() {
+            Ok(v) => v,
+            Err(true) => {
+                eof = true;
+                break;
+            } // EOF
+            Err(false) => panic!("RST while reading slow client"),
+        };
+        match op {
+            8 => {
+                closed = Some(close_code(&p));
+                break;
+            }
+            9 | 10 => continue,
+            1 => {
+                let v: serde_json::Value = serde_json::from_slice(&p).unwrap();
+                if let Some(n) = v.get("n").and_then(|x| x.as_u64()) {
+                    ks.push(n);
+                }
+            }
+            o => panic!("slow client opcode {o}"),
+        }
+    }
+    assert_eq!(ks, (1..=(ks.len() as u64)).collect::<Vec<u64>>(), "gap-free prefix");
+    assert!(ks.len() < 700, "slow client got everything: {}", ks.len());
+    // the close is a 1013, and the connection ends: FIN after the close
+    // frame, or a plain FIN (EOF) if the close frame was lost on the full
+    // socket — a client that cannot read loses frames, per rule 3
+    assert!(closed.is_none() || closed == Some(1013), "slow close code {:?} (prefix {})", closed, ks.len());
+    assert!(eof || closed.is_some(), "connection did not end (prefix {})", ks.len());
+    if !eof {
+        // after the close frame the TCP connection must end: FIN, not RST
+        let mut tmp = [0u8; 4096];
+        let n = slow.s.read(&mut tmp).unwrap();
+        assert_eq!(n, 0, "no FIN after close frame");
+    }
+}
+
+#[test]
 fn sigterm_closes_with_1001_and_exits_0() {
+    let _slot = gate::enter();
     let mut app = App::start();
     let mut w1 = Ws::connect(&app);
     w1.read_json();

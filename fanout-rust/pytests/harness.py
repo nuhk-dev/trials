@@ -469,7 +469,9 @@ def t_slow_by_bytes(srv):
                 closed = struct.unpack("!H", p[:2])[0] if len(p) >= 2 else None
                 break
             if op == 1:
-                ks.append(json.loads(p)["n"])
+                v = json.loads(p)
+                if "n" in v:  # skip the queued sub-ack: not a message
+                    ks.append(v["n"])
     except EOFError:
         eof = True
     except ConnectionResetError:
@@ -537,7 +539,9 @@ def t_slow_by_count(srv):
                 closed = struct.unpack("!H", p[:2])[0] if len(p) >= 2 else None
                 break
             if op == 1:
-                ks.append(json.loads(p)["n"])
+                v = json.loads(p)
+                if "n" in v:  # skip the queued sub-ack: not a message
+                    ks.append(v["n"])
     except (EOFError, ConnectionResetError):
         pass
     check(ks == list(range(1, len(ks) + 1)), "prefix gaps: %r" % ks[:10])
@@ -570,7 +574,9 @@ def t_1013(srv):
                 closed = struct.unpack("!H", p[:2])[0] if len(p) >= 2 else None
                 break
             if op == 1:
-                ks.append(json.loads(p)["n"])
+                v = json.loads(p)
+                if "n" in v:  # skip the queued sub-ack: not a message
+                    ks.append(v["n"])
     except EOFError:
         eof = True
     except ConnectionResetError:

@@ -94,6 +94,9 @@ struct Client {
     queued_msgs: AtomicUsize,
     queued_bytes: AtomicUsize,
     slow: AtomicBool,
+    /// set when the connection entered its close path: the pinger stops, so
+    /// no ping is interleaved into a flush-then-close
+    closing: AtomicBool,
     slow_notify: Notify,
     subs: Mutex<HashSet<String>>,
     last_seen: AtomicU64,
@@ -242,6 +245,7 @@ impl App {
             queued_msgs: AtomicUsize::new(0),
             queued_bytes: AtomicUsize::new(0),
             slow: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
             slow_notify: Notify::new(),
             subs: Mutex::new(HashSet::new()),
             last_seen: AtomicU64::new(now_ms()),
@@ -253,22 +257,46 @@ impl App {
 
     fn cleanup(&self, c: &Arc<Client>) {
         let mut reg = self.reg.lock().unwrap();
-        if reg.clients.remove(&c.id).is_some() {
-            for t in c.subs.lock().unwrap().iter() {
-                if let Some(v) = reg.by_topic.get_mut(t) {
-                    v.retain(|x| *x != c.id);
-                    if v.is_empty() {
-                        reg.by_topic.remove(t);
-                    }
+        deregister_locked(&mut reg, c);
+    }
+
+    /// Puts a client back in the registry after it was marked slow but caught
+    /// up before its task closed it: a client that keeps up is never closed.
+    fn reregister(&self, c: &Arc<Client>) {
+        let mut reg = self.reg.lock().unwrap();
+        c.slow.store(false, Ordering::SeqCst);
+        reg.clients.insert(c.id, c.clone());
+        for t in c.subs.lock().unwrap().iter() {
+            let v = reg.by_topic.entry(t.clone()).or_default();
+            if !v.contains(&c.id) {
+                v.push(c.id);
+            }
+        }
+    }
+}
+
+/// Removes a client from the registry (caller holds the lock).
+fn deregister_locked(reg: &mut Registry, c: &Arc<Client>) {
+    if reg.clients.remove(&c.id).is_some() {
+        for t in c.subs.lock().unwrap().iter() {
+            if let Some(v) = reg.by_topic.get_mut(t) {
+                v.retain(|x| *x != c.id);
+                if v.is_empty() {
+                    reg.by_topic.remove(t);
                 }
             }
         }
     }
 }
 
+/// Marks a client slow: counts it as dropped and removes it from the registry
+/// at once, so `GET /stats` is exact inside the 2 s close window even while
+/// the task is still flushing its prefix into a full socket buffer. The task
+/// (woken by the notify) sends the gap-free prefix, the 1013 close and a FIN.
 fn mark_slow(reg: &mut Registry, c: &Arc<Client>) {
     if !c.slow.swap(true, Ordering::SeqCst) {
         reg.dropped += 1;
+        deregister_locked(reg, c);
         c.slow_notify.notify_one();
     }
 }
@@ -353,7 +381,11 @@ fn raw_write_close(ws: &mut WebSocketStream<TcpStream>, code: u16, reason: &'sta
     let mut buf: Vec<u8> = Vec::new();
     let _ = Frame::close(Some(close_frame(code, reason))).format(&mut buf);
     let sock = ws.get_mut();
-    let _ = sock.try_write(&buf);
+    match sock.try_write(&buf) {
+        Ok(n) if n == buf.len() => {}
+        Ok(n) => eprintln!("raw_write_close {code}: partial write {n}/{}", buf.len()),
+        Err(e) => eprintln!("raw_write_close {code}: {e}"),
+    }
 }
 
 /// true = keep going, false = end the connection task
@@ -407,6 +439,16 @@ async fn flush_close(
             None => SEND_TO,
         };
         if !send_out(ws, c, o, to).await {
+            if cap.is_some() {
+                // socket buffer full: give the close frame a short window,
+                // then the task ends and the socket closes (FIN after the
+                // queued prefix) — the connection ends, as required
+                let _ = tokio::time::timeout(Duration::from_millis(300), async {
+                    ws.send(Message::Close(Some(close_frame(code, reason)))).await?;
+                    ws.flush().await
+                })
+                .await;
+            }
             return;
         }
     }
@@ -425,8 +467,12 @@ async fn pinger_task(client: Arc<Client>, tx: mpsc::UnboundedSender<Out>, app: A
         if *sh.borrow_and_update() {
             break;
         }
+        if client.closing.load(Ordering::Relaxed) {
+            break;
+        }
         let now = now_ms();
         if now.saturating_sub(client.last_seen.load(Ordering::Relaxed)) > IDLE_MS {
+            eprintln!("pinger: idle close 1000 (now={now} last_seen={})", client.last_seen.load(Ordering::Relaxed));
             let _ = tx.send(Out::CloseG(1000, "idle"));
             break;
         }
@@ -464,40 +510,21 @@ async fn ws_connection(sock: TcpStream, app: Arc<App>) {
     loop {
         tokio::select! {
             biased;
-            _ = client.slow_notify.notified() => {
-                // If the client caught up between being marked and waking, it
-                // is not slow after all: rule 1 says a client that keeps up is
-                // never closed for backlog. It stops receiving while marked.
-                if client.queued_msgs.load(Ordering::Relaxed) <= QUEUE_N
-                    && client.queued_bytes.load(Ordering::Relaxed) <= QUEUE_B
-                {
-                    continue;
-                }
-                flush_close(&mut ws, &client, &mut rx, 1013, "slow", None).await;
-                break;
-            }
-            _ = sh.changed() => {
-                flush_close(&mut ws, &client, &mut rx, 1001, "shutdown", Some(Duration::from_millis(1500))).await;
-                break;
-            }
-            o = rx.recv() => {
-                match o {
-                    Some(o) => {
-                        if !send_out(&mut ws, &client, o, SEND_TO).await {
-                            break;
-                        }
-                    }
-                    None => break,
-                }
-            }
+            // client frames are handled before queued server frames: a
+            // protocol error must close with its code, not lose to a queued
+            // ping or idle close
             r = ws.next() => {
                 match r {
-                    None => break,
+                    None => {
+                        client.closing.store(true, Ordering::Relaxed);
+                        break;
+                    }
                     Some(Ok(Message::Text(t))) => {
                         client.touch();
                         match handle_text(&app, &client, t.as_str()) {
                             Ok(()) => {}
                             Err((code, reason)) => {
+                                client.closing.store(true, Ordering::Relaxed);
                                 graceful_close(&mut ws, code, reason).await;
                                 break;
                             }
@@ -505,6 +532,7 @@ async fn ws_connection(sock: TcpStream, app: Arc<App>) {
                     }
                     Some(Ok(Message::Binary(_))) => {
                         eprintln!("ws: binary message -> close 1003");
+                        client.closing.store(true, Ordering::Relaxed);
                         graceful_close(&mut ws, 1003, "binary").await;
                         break;
                     }
@@ -517,6 +545,7 @@ async fn ws_connection(sock: TcpStream, app: Arc<App>) {
                     }
                     Some(Ok(Message::Close(cf))) => {
                         client.touch();
+                        client.closing.store(true, Ordering::Relaxed);
                         // tungstenite has already queued the close reply for the
                         // peer close frame; flush pushes it out. Sending after a
                         // peer close is rejected by the state machine.
@@ -527,6 +556,7 @@ async fn ws_connection(sock: TcpStream, app: Arc<App>) {
                     Some(Ok(Message::Frame(_))) => {}
                     Some(Err(e)) => {
                         eprintln!("ws error: {e:?}");
+                        client.closing.store(true, Ordering::Relaxed);
                         if let Some((code, reason)) = map_ws_error(&e) {
                             raw_write_close(&mut ws, code, reason);
                         }
@@ -534,9 +564,50 @@ async fn ws_connection(sock: TcpStream, app: Arc<App>) {
                     }
                 }
             }
+            _ = client.slow_notify.notified() => {
+                // If the client caught up between being marked and waking, it
+                // is not slow after all: rule 1 says a client that keeps up is
+                // never closed for backlog. Put it back in the registry and
+                // let it keep receiving.
+                if client.queued_msgs.load(Ordering::Relaxed) <= QUEUE_N
+                    && client.queued_bytes.load(Ordering::Relaxed) <= QUEUE_B
+                {
+                    app.reregister(&client);
+                    continue;
+                }
+                client.closing.store(true, Ordering::Relaxed);
+                // rule 3: closed within 2 s: send what the socket takes,
+                // then close/FIN; a client that reads later sees a gap-free
+                // prefix, the close frame and the end of the connection
+                flush_close(&mut ws, &client, &mut rx, 1013, "slow", Some(Duration::from_millis(2000))).await;
+                break;
+            }
+            _ = sh.changed() => {
+                client.closing.store(true, Ordering::Relaxed);
+                flush_close(&mut ws, &client, &mut rx, 1001, "shutdown", Some(Duration::from_millis(1500))).await;
+                break;
+            }
+            o = rx.recv() => {
+                match o {
+                    Some(o) => {
+                        if !send_out(&mut ws, &client, o, SEND_TO).await {
+                            client.closing.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                    None => {
+                        client.closing.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
         }
     }
 
+    // graceful end: FIN after the queued bytes. close() with unacked data in
+    // the send queue makes Linux send RST; shutdown(2) flushes and sends FIN,
+    // so the TCP connection truly ends instead of resetting.
+    let _ = tokio::time::timeout(Duration::from_millis(500), ws.get_mut().shutdown()).await;
     app.cleanup(&client);
     exit.notify_waiters();
     let _ = tokio::time::timeout(Duration::from_millis(300), pinger).await;
@@ -763,7 +834,10 @@ async fn route(req: Request<Incoming>, app: Arc<App>) -> Response<String> {
 fn main() {
     START.set(Instant::now()).ok();
     raise_fd_limit();
+    // few workers: the service is IO-bound; many-worker runtimes oversubscribe
+    // the CPU when several instances run at once and starve connection tasks
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
         .enable_all()
         .build()
         .unwrap();
