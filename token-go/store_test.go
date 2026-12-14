@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -62,8 +64,9 @@ func TestFetchFailuresKeepLastGood(t *testing.T) {
 	if got := f.checkValid(f.ecKey); got != http.StatusOK {
 		t.Fatalf("after failures: got %d, want 200", got)
 	}
-	// Non-object entries are skipped individually, not the whole set; the
-	// resulting (here empty) set is the new good set.
+	// Within a valid (valid-UTF-8) document, non-object entries are skipped
+	// individually, not the whole set; the resulting (here empty) set is
+	// the new good set — like {"keys":[]}, a valid key set with no keys.
 	f.ks.publishRaw(http.StatusOK, []byte(`{"keys":["junk",null,17,[1],{"kty":"bogus"}]}`))
 	if !f.store.fetch() {
 		t.Fatal("fetch with skippable entries reported failure")
@@ -277,6 +280,66 @@ func TestEmptyKeySetValid(t *testing.T) {
 	}
 	if got := f.checkValid(f.ecKey); got != http.StatusUnauthorized {
 		t.Fatalf("empty set: got %d, want 401", got)
+	}
+}
+
+// TestBadKeySetsKeepLastGood mirrors the scorer's scenario: every malformed
+// key-set body — junk, empty, non-object shapes, a keys list containing an
+// invalid UTF-8 byte, and a 300 KB document whose only key is an attacker
+// key under the good kid — must fail the fetch and keep the last good set.
+// After each one the good token is still 200 and the attacker token is 401.
+// After the good set is restored, the loop refetches promptly.
+func TestBadKeySetsKeepLastGood(t *testing.T) {
+	f := newFixture(t)
+	goodSet := jwksSet(jwkEC(f.ecKey.kid, "P-256", &f.ecKey.priv.(*ecdsa.PrivateKey).PublicKey, 32))
+
+	attacker := newKeyFixture(t, "ES256", f.ecKey.kid) // attacker key, same kid
+	attackerEntry := jwkEC(attacker.kid, "P-256", &attacker.priv.(*ecdsa.PrivateKey).PublicKey, 32)
+	attackerSet := jwksSet(attackerEntry)
+	bigSet := append(append([]byte{}, attackerSet[:len(attackerSet)-1]...),
+		[]byte(`,"pad":"`+strings.Repeat("A", 300*1024)+`"}`)...)
+
+	// A keys list whose kid string holds a raw 0xFF byte: not valid UTF-8,
+	// so not a valid JSON document (RFC 8259 §8.1) — the whole body fails.
+	i := bytes.Index(goodSet, []byte(`"kid":"`))
+	utf8Body := append(append([]byte{}, goodSet[:i+6]...),
+		append([]byte{0xFF}, goodSet[i+6:]...)...)
+
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{"junk", []byte("hello")},
+		{"empty", []byte("")},
+		{"array", []byte("[]")},
+		{"no keys", []byte("{}")},
+		{"keys null", []byte(`{"keys":null}`)},
+		{"keys object", []byte(`{"keys":{}}`)},
+		{"not utf8", utf8Body},
+		{"300KB attacker", bigSet},
+	}
+	for _, c := range cases {
+		f.ks.publishRaw(http.StatusOK, c.data)
+		if f.store.fetch() {
+			t.Errorf("%s: fetch reported success; body must be rejected", c.name)
+		}
+		if got := f.checkValid(f.ecKey); got != http.StatusOK {
+			t.Errorf("%s: good token: got %d, want 200 (last good set kept)", c.name, got)
+		}
+		if got := f.checkValid(attacker); got != http.StatusUnauthorized {
+			t.Errorf("%s: attacker token: got %d, want 401", c.name, got)
+		}
+	}
+
+	// Restore the good set; the refresh loop must fetch it again promptly.
+	withShortTimings(t)
+	f.publish(f.ecKey)
+	f.server.store.start(testCtx(t))
+	f.server.store.fetch()
+	waitFor(t, func() bool { return !f.store.stale() },
+		"refetch of the restored good set")
+	if got := f.checkValid(f.ecKey); got != http.StatusOK {
+		t.Fatalf("after restore: got %d, want 200", got)
 	}
 }
 

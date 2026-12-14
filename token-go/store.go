@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lestrrat-go/jwx/v2/jwk"
 )
@@ -122,12 +123,19 @@ func (s *store) fetch() bool {
 	return true
 }
 
-// parseJWKSet parses a JSON Web Key Set: one JSON object with no repeated
-// names and a "keys" array. Each entry is screened on its own; an entry that
-// is not an object, breaks the basic key rules, or cannot be parsed is
-// skipped — it never stops the others from being used. Duplicate kids are
-// kept (the kid becomes unusable).
+// parseJWKSet parses a JSON Web Key Set: the whole body must be one valid
+// UTF-8 (RFC 8259 §8.1) JSON object with no repeated names and a "keys"
+// array. Go's decoder silently maps invalid UTF-8 bytes to U+FFFD, so the
+// raw bytes are checked first: a body that is not valid UTF-8 is not a
+// valid key set at all and the last good set must be kept. Within an
+// otherwise valid document, each entry is screened on its own; an entry
+// that is not an object, breaks the basic key rules, or cannot be parsed
+// is skipped — it never stops the others from being used. Duplicate kids
+// are kept (the kid becomes unusable).
 func parseJWKSet(data []byte) ([]storedKey, bool) {
+	if !utf8.Valid(data) {
+		return nil, false
+	}
 	v, err := parseJSONStrict(data)
 	if err != nil {
 		return nil, false

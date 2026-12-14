@@ -218,6 +218,12 @@ func TestParseJWKSetSkipsBadEntries(t *testing.T) {
 	if len(keys) != 1 || keys[0].kid != "e" {
 		t.Fatalf("kept %d keys, want only kid e", len(keys))
 	}
+	// A body that is not valid UTF-8 is not a valid key set: the whole
+	// document fails, it is not the "skip one entry" case.
+	notUTF8 := strings.Replace(string(data), `"kid":"e"`, "\"kid\":\"\xffe\"", 1)
+	if _, ok := parseJWKSet([]byte(notUTF8)); ok {
+		t.Fatal("set with an invalid UTF-8 byte accepted")
+	}
 }
 
 // TestSerializeKeysSanity keeps the test-side jwk.Set usage honest with the
