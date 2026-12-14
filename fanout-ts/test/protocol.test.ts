@@ -178,7 +178,7 @@ test('fragmented messages with control frames between the pieces are accepted', 
     };
     // Plain fragmentation first: the message must be assembled and answered.
     r.text('{"sub":"fr', { fin: false });
-    r.send(OP.CONT, Buffer.from('ag2">}'));
+    r.send(OP.CONT, Buffer.from('ag2"}'));
     await collect(3000);
     assert.ok(
       json.some((m) => m.sub === 'frag2' && m.last === 0),
@@ -188,7 +188,7 @@ test('fragmented messages with control frames between the pieces are accepted', 
     // accepted and the ping is answered.
     r.text('{"sub":"fr', { fin: false });
     r.ping('mid');
-    r.send(OP.CONT, Buffer.from('ag">}', 'utf8'));
+    r.send(OP.CONT, Buffer.from('ag"}', 'utf8'));
     await collect(4000);
     assert.ok(pongs.includes('mid'), `ping between fragments was answered (frames=${JSON.stringify(log)})`);
     assert.ok(

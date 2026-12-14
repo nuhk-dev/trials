@@ -213,13 +213,17 @@ export class RawWS {
     });
   }
 
-  static async connect(port: number, opts: { path?: string; headers?: string[] } = {}): Promise<RawWS> {
+  static async connect(
+    port: number,
+    opts: { path?: string; headers?: string[]; key?: string; connection?: string } = {},
+  ): Promise<RawWS> {
     const sock = await connectSocket(port);
-    const key = randomBytes(16).toString('base64');
+    const key = opts.key ?? randomBytes(16).toString('base64');
+    const connection = opts.connection ?? 'Upgrade';
     const path = opts.path ?? '/ws';
     let req =
       `GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n` +
-      `Connection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n`;
+      `Connection: ${connection}\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n`;
     for (const h of opts.headers ?? []) req += `${h}\r\n`;
     req += '\r\n';
     return new Promise<RawWS>((res, rej) => {
