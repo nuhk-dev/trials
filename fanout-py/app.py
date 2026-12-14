@@ -59,6 +59,15 @@ def _now() -> float:
     return time.monotonic()
 
 
+DEBUG = os.environ.get("FANOUT_DEBUG") == "1"
+_T0 = _now()
+
+
+def _dbg(*a: object) -> None:
+    if DEBUG:
+        print("DBG", round(_now() - _T0, 2), *a, file=sys.stderr, flush=True)
+
+
 # --------------------------------------------------------------------- HTTP
 
 
@@ -319,6 +328,7 @@ class Client:
 
     def send_close(self, code: int, reason: str, grace: float = SLOW_CLOSE_GRACE) -> None:
         """Tell the client it is being closed, or break the connection."""
+        _dbg("send_close", code, reason, self.proto.state)
         if self.proto.state is State.OPEN:
             self.proto.send_close(code, reason)
             self._write(self._drain_proto())
@@ -345,6 +355,7 @@ class Client:
 
     def enqueue(self, msg_json: str, data_len: int) -> None:
         if self.proto.state is not State.OPEN:
+            _dbg("enqueue-skipped", self.proto.state)
             return
         self.outbox.append((msg_json, data_len))
         self.q_dlen += data_len
@@ -353,6 +364,8 @@ class Client:
         if (len(self.outbox) + self.buf_n > SLOW_MAX_MSGS
                 or self.q_dlen + self.buf_dlen > SLOW_MAX_BYTES):
             self.shed_slow()
+        elif DEBUG and len(self.outbox) % 100 == 0:
+            _dbg("q", len(self.outbox), self.buf_n, self.buf_total)
 
     def shed_slow(self) -> None:
         global DROPPED
@@ -360,6 +373,7 @@ class Client:
             return
         self.shedding = True
         DROPPED += 1
+        _dbg("SHED", len(self.outbox), self.buf_n, self.q_dlen, self.buf_dlen)
         self.send_close(1013, "slow consumer")
 
     def graceful_close(self, code: int, reason: str) -> None:
@@ -383,9 +397,14 @@ class Client:
                     # gate user-space buffering at HIGH_WATER: messages the
                     # kernel has taken are no longer "waiting"
                     if self._sync_buffer() >= HIGH_WATER:
+                        self.nblocks = getattr(self, "nblocks", 0) + 1
+                        if DEBUG and self.nblocks % 10 == 1:
+                            _dbg("drain-block", self.nblocks, self.buf_n,
+                                 self.buf_total, len(self.outbox))
                         try:
                             await self.writer.drain()
-                        except (ConnectionError, OSError, RuntimeError):
+                        except (ConnectionError, OSError, RuntimeError) as e:
+                            _dbg("drain-err", type(e).__name__)
                             return
                         self._sync_buffer()
             if self.stopping:
@@ -499,6 +518,7 @@ class Client:
     # ---- cleanup ----
 
     def cleanup(self) -> None:
+        _dbg("client-gone")
         CLIENTS.discard(self)
         self.stopping = True
         self.wake.set()
@@ -547,6 +567,7 @@ async def _run_ws(
     client._write(out)  # flush the 101 response immediately
     async with PUB_LOCK:
         CLIENTS.add(client)
+        _dbg("client-add")
         client.enqueue(
             json.dumps({"hello": PROC_ID}, separators=(",", ":")), 0
         )

@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-import http.client
+from http.client import HTTPConnection
 import json
 import os
 import signal
@@ -23,6 +23,7 @@ import pytest
 import websockets
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+os.environ.setdefault("FANOUT_DEBUG", "1")  # temporary: diagnose hidden-test parity
 
 
 def _free_port() -> int:
@@ -617,15 +618,29 @@ def test_slow_client_shed_1013(app: App) -> None:
 
 
 def scan_sendq(port: int) -> int:
-    """Sum of tx_queue (kernel send-queue bytes) for sockets on `port`."""
+    """Sum of tx_queue (kernel send-queue bytes) for sockets with local
+    `port`. /proc/net/tcp fields: sl local rem st tx_queue:rx_queue ..."""
     total = 0
     with open("/proc/net/tcp") as f:
         next(f)
         for line in f:
             parts = line.split()
             if int(parts[1].split(":")[1], 16) == port:
-                total += int(parts[3].split(":")[0], 16)
+                total += int(parts[4].split(":")[0], 16)
     return total
+
+
+def dump_sockets(port: int) -> None:
+    with open("/proc/net/tcp") as f:
+        next(f)
+        for line in f:
+            parts = line.split()
+            lp = int(parts[1].split(":")[1], 16)
+            rp = int(parts[2].split(":")[1], 16)
+            if lp == port or rp == port:
+                tx, rx = parts[4].split(":")
+                print(f"sock local={parts[1]} remote={parts[2]} st={parts[3]} "
+                      f"tx={int(tx,16)} rx={int(rx,16)}")
 
 
 def test_slow_by_count_is_closed(app: App) -> None:
@@ -653,7 +668,7 @@ def test_slow_by_count_is_closed(app: App) -> None:
     assert b"101" in head.split(b"\r\n", 1)[0]
     send_json(s, {"sub": "t"})
 
-    conn = http.client.HTTPConnection("127.0.0.1", app.port, timeout=10)
+    conn = HTTPConnection("127.0.0.1", app.port, timeout=10)
 
     def pub200() -> None:
         body = json.dumps({"topic": "t", "data": "x" * 200})
@@ -679,6 +694,8 @@ def test_slow_by_count_is_closed(app: App) -> None:
             pub200()
             published += 1
         q = scan_sendq(app.port)
+        if published % 2000 == 0:
+            print(f"phase1: published={published} sendq={q} dropped={dropped()}")
         if q <= prev:
             plateau += 1
             if plateau >= 2:
@@ -686,6 +703,8 @@ def test_slow_by_count_is_closed(app: App) -> None:
         else:
             plateau = 0
         prev = q
+    print(f"phase1 end: published={published} sendq={q}")
+    dump_sockets(app.port)
     assert dropped() == 0, "closed while kernel queue was still growing"
 
     # phase 2: 1500 more; closed by the message-count limit within 3 s
@@ -693,6 +712,9 @@ def test_slow_by_count_is_closed(app: App) -> None:
     closed = False
     for i in range(1500):
         pub200()
+        if (i + 1) % 250 == 0:
+            print(f"phase2: i={i+1} sendq={scan_sendq(app.port)} "
+                  f"dropped={dropped()}")
         if (i + 1) % 25 == 0 and dropped():
             closed = True
             break
@@ -700,6 +722,8 @@ def test_slow_by_count_is_closed(app: App) -> None:
         closed = dropped() > 0
         if not closed:
             time.sleep(0.05)
+    print(f"phase2 end: closed={closed} t={time.time()-t0:.2f} "
+          f"sendq={scan_sendq(app.port)}")
     assert closed, "never closed"
     assert time.time() - t0 <= 3.5, "not closed within 3 s"
 
@@ -736,6 +760,7 @@ def test_slow_by_count_is_closed(app: App) -> None:
             if isinstance(obj, dict) and "topic" in obj and "n" in obj:
                 ns.append(int(obj["n"]))
         i = j + ln
+    print(f"client read {len(ns)} msgs, bytes={len(buf)}")
     assert ns == list(range(1, len(ns) + 1)), (len(ns), ns[:5], ns[-5:])
     s.close()
     conn.close()
