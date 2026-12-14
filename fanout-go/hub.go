@@ -46,20 +46,22 @@ func (h *hub) publish(topic, data string) int64 {
 	return n
 }
 
-// deliver appends to the client queue. Called with h.mu held. Passing the
-// limits closes the client as slow (1013) and removes it, so a publisher
-// never blocks on a slow client. Bytes and messages the server has
-// written since the client last sent anything count against the limits
-// too: a client that stops reading stalls its writer in the socket and
-// is closed within 2 s.
+// deliver appends to the client queue. Called with h.mu held. A client
+// trips the limits when this message would leave it with more than
+// maxQueueMsgs outstanding (queued + the one being written) or more than
+// maxQueueBytes of data queued: it is closed as slow (1013) and removed,
+// so a publisher never blocks and the publisher that triggered the
+// limit is answered immediately. A reading client's queue drains as fast
+// as it fills, so it never trips the limits.
 func (h *hub) deliver(c *client, m []byte, topic string, d int) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return
 	}
-	if int64(len(c.q))+1+c.outMsgs > maxQueueMsgs ||
-		int64(c.qb)+int64(d)+c.outBytes > maxQueueBytes {
+	if c.inflMsg+int64(len(c.q))+1 > maxQueueMsgs ||
+		c.inflBytes+c.qb+int64(d) > maxQueueBytes {
+		dbgPrintf("slowclose q=%d qb=%d infl=%d/%d", len(c.q), c.qb, c.inflMsg, c.inflBytes)
 		c.closed = true
 		c.code = websocket.CloseTryAgainLater
 		c.reason = "slow consumer"
@@ -69,13 +71,17 @@ func (h *hub) deliver(c *client, m []byte, topic string, d int) {
 		h.removeLocked(c)
 		c.mu.Unlock()
 		c.notify()
-		// The writer sends close 1013 if it can; if it is wedged in a
-		// full socket, break the connection by force.
+		// The writer sends close 1013 as soon as it is unblocked (the
+		// client reading its socket unblocks it); if the client stays
+		// unreachable, break the connection by force within 2 s.
 		time.AfterFunc(2*time.Second, func() { c.conn.Close() })
 		return
 	}
 	c.q = append(c.q, entry{m: m, topic: topic, d: d})
-	c.qb += d
+	c.qb += int64(d)
+	if len(c.q)%50 == 0 {
+		dbgPrintf("depth q=%d qb=%d infl=%d/%d", len(c.q), c.qb, c.inflMsg, c.inflBytes)
+	}
 	c.mu.Unlock()
 	c.notify()
 }
@@ -129,12 +135,12 @@ func (h *hub) unsub(c *client, topic string) {
 	delete(c.subs, topic)
 	if !c.closed {
 		keep := c.q[:0]
-		qb := 0
+		qb := int64(0)
 		for _, e := range c.q {
 			if e.topic == topic {
 				continue
 			}
-			qb += e.d
+			qb += int64(e.d)
 			keep = append(keep, e)
 		}
 		c.q = append(keep, entry{m: encodeUnsubReply(topic)})

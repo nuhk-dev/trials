@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,7 +16,14 @@ import (
 func newTestServer(t *testing.T) (*httptest.Server, *server) {
 	t.Helper()
 	s := newServer()
-	hs := httptest.NewServer(s.routes())
+	hs := httptest.NewUnstartedServer(s.routes())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Same send-buffer clamp the deployed server uses.
+	hs.Listener = sndbufListener{Listener: ln, n: 16384}
+	hs.Start()
 	t.Cleanup(hs.Close)
 	return hs, s
 }

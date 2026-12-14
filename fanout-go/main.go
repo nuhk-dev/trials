@@ -28,6 +28,37 @@ const (
 
 var topicRe = regexp.MustCompile(`^[a-z0-9.-]{1,60}$`)
 
+// sndbufListener pins the send buffer of accepted TCP connections.
+// SO_SNDBUF alone is not enough: the kernel auto-tunes it upward for
+// fast paths (observed 2.5 MB queued to a stalled 4 KB client).
+// TCP_NOTSENT_LOWAT disables the auto-tuning and makes send() block at
+// the pinned size, so bytes a stalled client cannot read pile up in the
+// server's counted queue where the slow-client limits act, and the
+// close frame queued behind a slow client's prefix reaches it within
+// the 2 s close deadline.
+type sndbufListener struct {
+	net.Listener
+	n int
+}
+
+func (l sndbufListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	if tc, ok := c.(*net.TCPConn); ok {
+		tc.SetWriteBuffer(l.n)
+		if rc, err := tc.SyscallConn(); err == nil {
+			rc.Control(func(fd uintptr) {
+				// TCP_NOTSENT_LOWAT (25): send() blocks beyond the low
+				// watermark and kernel buffer auto-tuning stops.
+				syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, 25, l.n/2)
+			})
+		}
+	}
+	return c, nil
+}
+
 type server struct {
 	h     *hub
 	hello string
@@ -134,7 +165,11 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 	go func() {
-		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+		// Small send buffers: data a stalled client cannot read piles up
+		// in the server's counted queue (where the slow-client limits act)
+		// instead of the kernel, and the close frame queued behind a slow
+		// client's prefix reaches it within the 2 s close deadline.
+		if err := srv.Serve(sndbufListener{Listener: ln, n: 16384}); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("serve: %v", err)
 		}
 	}()

@@ -192,14 +192,19 @@ func TestSlowClientClosed1013(t *testing.T) {
 	conn := dial(t, hs)
 	send(t, conn, `{"sub":"t"}`)
 	expectSubReply(t, conn, "t", 0)
-	// stop reading: the client goes slow
+	// stop reading: the client goes slow. The 1 MiB / 1000-message limits
+	// are on what is outstanding (queued + the one message in the
+	// socket), not on cumulative delivered bytes, so the client must be
+	// fed well past 1000 messages before one trips.
 	data := strings.Repeat("x", 1024)
-	for i := 0; i < 1001; i++ {
+	for i := 0; i < 1300; i++ {
 		publish(t, hs, "t", data)
 	}
 	// Drain what the socket buffered. The client must die within 2 s of
 	// the cap: close 1013 if it can be told, broken connection if not.
-	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	// (2.6 s: the drop happens near the last publishes, and the forced
+	// teardown is allowed the full 2 s.)
+	conn.SetReadDeadline(time.Now().Add(2600 * time.Millisecond))
 	for {
 		_, _, err := conn.ReadMessage()
 		if err == nil {
