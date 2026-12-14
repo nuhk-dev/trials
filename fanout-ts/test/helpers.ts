@@ -3,7 +3,7 @@
 
 import net from 'node:net';
 import type { AddressInfo } from 'node:net';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { WebSocket, type RawData } from 'ws';
@@ -239,6 +239,16 @@ export class RawWS {
         if (!head.startsWith('HTTP/1.1 101') && !head.startsWith('HTTP/1.0 101')) {
           sock.destroy();
           rej(new Error(`handshake failed: ${head.split('\r\n')[0]}`));
+          return;
+        }
+        // A standard client verifies Sec-WebSocket-Accept (RFC 6455 1.3).
+        const want = createHash('sha1')
+          .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11', 'utf8')
+          .digest('base64');
+        const got = /sec-websocket-accept:\s*(\S*)/i.exec(head);
+        if (got === null || got[1] !== want) {
+          sock.destroy();
+          rej(new Error(`wrong accept key: got ${got?.[1] ?? 'none'}, want ${want}`));
           return;
         }
         const ws = new RawWS(sock);

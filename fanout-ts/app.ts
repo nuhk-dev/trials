@@ -9,6 +9,8 @@ import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Duplex } from 'node:stream';
+import type { Socket as NetSocket } from 'node:net';
+import type { EventEmitter } from 'node:events';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
 
 type WSConn = WebSocket;
@@ -186,6 +188,10 @@ function fail(c: Client, code: number, reason: string): void {
 
 function onMessage(c: Client, data: RawData, isBinary: boolean): void {
   c.lastSeen = Date.now();
+  if (process.env.DEBUG_WS) {
+    const b = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.alloc(0);
+    console.log(`[ws-msg] bin=${isBinary} len=${b.length} text=${b.toString('utf8').slice(0, 80)}`);
+  }
   if (c.closing) return;
   if (isBinary) {
     fail(c, 1003, 'binary messages are not accepted');
@@ -245,6 +251,26 @@ function onMessage(c: Client, data: RawData, isBinary: boolean): void {
   c.ws.send(JSON.stringify({ unsub: topic }));
 }
 
+// A peer that sends a close frame gets its answer (ws echoes it), then the
+// socket must be finished off even if the peer keeps it open: 'close' on the
+// ws object fires only once the socket is fully destroyed, and the client must
+// leave /stats within the 2 s window.
+function attachCloseFinish(ws: WSConn): void {
+  const w = ws as unknown as { _socket?: NetSocket; _receiver?: EventEmitter };
+  const sock = w._socket;
+  if (sock === undefined) return;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const finish = (): void => {
+    if (!sock.writableEnded && !sock.destroyed) sock.end(); // flush the close answer, send FIN
+    if (timer === null) {
+      timer = setTimeout(() => sock.destroy(), 500);
+      timer.unref();
+    }
+  };
+  w._receiver?.on('close', finish); // peer sent a close frame
+  sock.on('end', finish); // peer sent FIN
+}
+
 function onConnection(ws: WSConn): void {
   const c: Client = {
     ws,
@@ -259,6 +285,7 @@ function onConnection(ws: WSConn): void {
     closed: false,
   };
   clients.add(c);
+  attachCloseFinish(ws);
   ws.send(JSON.stringify({ hello: EPOCH }));
   ws.on('message', (data: RawData, isBinary: boolean) => onMessage(c, data, isBinary));
   ws.on('pong', () => {
@@ -342,6 +369,33 @@ function parsePublish(buf: Buffer): { ok: true; topic: string; data: string } | 
   return { ok: true, topic: o.topic, data: o.data };
 }
 
+// Connection-header values are comma-separated token lists (a proxy appends
+// its own token); compare case-insensitively.
+function headerTokens(v: string | string[] | undefined): string[] {
+  const parts = v === undefined ? [] : Array.isArray(v) ? v : [v];
+  const out: string[] = [];
+  for (const p of parts) {
+    for (const tok of p.split(',')) out.push(tok.trim().toLowerCase());
+  }
+  return out;
+}
+
+function rejectSocket(socket: Duplex, code: number, text: string): void {
+  const sock = socket as NetSocket;
+  if (!sock.destroyed && !sock.writableEnded) {
+    sock.write(`HTTP/1.1 ${code} ${text}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`);
+  }
+  sock.destroy();
+}
+
+function markStallTimer(sock: NetSocket): void {
+  (sock as unknown as { __wsUpgraded?: boolean }).__wsUpgraded = false;
+  sock.setTimeout(REQ_TIMEOUT_MS);
+  sock.on('timeout', () => {
+    if ((sock as unknown as { __wsUpgraded?: boolean }).__wsUpgraded !== true) sock.destroy();
+  });
+}
+
 function onRequest(req: IncomingMessage, res: ServerResponse): void {
   let path: string;
   try {
@@ -374,7 +428,12 @@ function onRequest(req: IncomingMessage, res: ServerResponse): void {
     return;
   }
   if (path === '/ws') {
-    // Reached only by requests without upgrade headers: not a valid upgrade.
+    // A WebSocket endpoint only exists over GET: a different method is a
+    // method error (405); a GET without upgrade headers is not an upgrade.
+    if (req.method !== 'GET') {
+      sendJSON(res, 405, { error: 'method not allowed' }, { allow: 'GET' });
+      return;
+    }
     sendJSON(res, 400, { error: 'not a websocket upgrade' });
     return;
   }
@@ -402,19 +461,47 @@ export function startServer(port: number): Promise<AppHandle> {
   server.keepAliveTimeout = 5000;
   serverRef = server;
 
-  // ws validates method / Upgrade / Sec-WebSocket-Key / Sec-WebSocket-Version
-  // and answers 400 (405 for a non-GET) when they are not right.
+  // A connection that sends no request, or stalls mid-request, is killed at
+  // 10 s. socket.setTimeout is an inactivity timer: it covers the connection
+  // that never sends a byte, the half-written request line and the request
+  // whose body stops arriving — Node's requestTimeout alone leaves these open.
+  server.on('connection', (sock: NetSocket) => {
+    markStallTimer(sock);
+  });
+
+  // RFC 6455 5.2.1: the handshake is validated by hand before ws sees it —
+  // Node fires 'upgrade' from the Upgrade header alone, and ws only checks the
+  // key and version, so a missing Connection/Upgrade token would sail through.
   server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
-    let path: string;
+    const sock = socket as NetSocket;
+    (sock as unknown as { __wsUpgraded?: boolean }).__wsUpgraded = true;
+    sock.setTimeout(0); // the WebSocket idle rules (ping/pong) take over
+    let path: string | null;
     try {
       path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
     } catch {
-      socket.destroy();
+      path = null;
+    }
+    if (req.method !== 'GET') {
+      rejectSocket(socket, 405, 'Method Not Allowed');
       return;
     }
     if (path !== '/ws') {
-      socket.write('HTTP/1.1 404 Not Found\r\nconnection: close\r\n\r\n');
-      socket.destroy();
+      rejectSocket(socket, 404, 'Not Found');
+      return;
+    }
+    const h = req.headers;
+    const key = h['sec-websocket-key'];
+    const version = h['sec-websocket-version'];
+    const ok =
+      headerTokens(h['connection']).includes('upgrade') &&
+      headerTokens(h['upgrade']).includes('websocket') &&
+      typeof key === 'string' &&
+      key.trim() !== '' &&
+      typeof version === 'string' &&
+      version.trim() === '13';
+    if (!ok) {
+      rejectSocket(socket, 400, 'Bad Request');
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws: WSConn) => {
