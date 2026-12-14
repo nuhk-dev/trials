@@ -243,7 +243,12 @@ class Feed:
                     break
                 batch = self.queue
                 self.queue = []
-            self._commit_batch(batch)
+            try:
+                self._commit_batch(batch)
+            except Exception:  # never strand followers: answer, keep leading
+                for req in batch:
+                    if not req[5]:
+                        req[5].append((500, {}))
             with self.cond:
                 self.cond.notify_all()  # this batch's followers + long-pollers
         return out[0]
@@ -301,6 +306,7 @@ class Feed:
                     )
                 else:
                     conn.execute("DELETE FROM ids WHERE id = ?", (id_,))
+                out.append((200, {"n": n}))
             if n > self.last_n(conn):
                 conn.execute(
                     "INSERT INTO meta (k, v) VALUES ('last', ?) "
