@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { after } from 'node:test';
 import { startServer } from '../app.ts';
 
 export const EPOCH = 1_700_000_000_000;
@@ -22,7 +23,7 @@ export function H(camera: string, epoch = EPOCH, width = 640, height = 480): Buf
   return msg('H', Buffer.from(JSON.stringify({ camera, epoch, width, height })));
 }
 
-export function C(sps = SPS, pps = PPS): Buffer {
+export function C(sps: Buffer = SPS, pps: Buffer = PPS): Buffer {
   const b = Buffer.alloc(2 + sps.length + 2 + pps.length);
   b.writeUInt16BE(sps.length, 0);
   sps.copy(b, 2);
@@ -58,16 +59,40 @@ export function tmpDir(): string {
 
 export interface TestServer { server: net.Server; port: number; dir: string; close(): Promise<void> }
 
+function closeSockets(s: net.Server): void {
+  const f = (s as unknown as { closeAllConnections?: () => void }).closeAllConnections;
+  if (f) f.call(s);
+}
+
+const openServers: net.Server[] = [];
+
 export async function serve(): Promise<TestServer> {
   const dir = tmpDir();
   const server = await startServer(0, dir);
   const port = (server.address() as net.AddressInfo).port;
+  openServers.push(server);
   return {
     server,
     port,
     dir,
-    close: () => new Promise<void>((res) => { server.close(() => res()); }),
+    close: () => new Promise<void>((res) => {
+      const idx = openServers.indexOf(server);
+      if (idx >= 0) openServers.splice(idx, 1);
+      closeSockets(server);
+      server.close(() => res());
+    }),
   };
+}
+
+// Closes every server at the end of the file, so a failing assertion (which
+// skips its own s.close()) cannot wedge the test process.
+export function installServerCleanup(): void {
+  after(async () => {
+    for (const s of openServers.splice(0)) {
+      closeSockets(s);
+      await new Promise<void>((res) => s.close(() => res()));
+    }
+  });
 }
 
 export function connect(port: number): Promise<net.Socket> {

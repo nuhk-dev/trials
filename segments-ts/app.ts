@@ -73,9 +73,10 @@ function buildMoov(width: number, height: number, sps: Buffer, pps: Buffer): Buf
     .zeros(12)                  // pre_defined x3
     .u16(width).u16(height)
     .u32(0x00480000).u32(0x00480000) // 72 dpi
-    .u32(0).u32(1)              // reserved, frame_count
+    .u32(0).u16(1)              // reserved, frame_count
     .zeros(32)                  // compressor name
     .u16(0x0018).u16(0xffff)    // depth 24, pre_defined -1
+    // fixed part ends here: 78 bytes before the first child box (ISO 14496-15)
     .bytes(mkbox('avcC', buildAvcC(sps, pps)))
     .toBuffer());
 
@@ -114,8 +115,9 @@ function buildMoov(width: number, height: number, sps: Buffer, pps: Buffer): Buf
   return mkbox('moov', Buffer.concat([mvhd, trak, mkbox('mvex', trex)]));
 }
 
+// ISO 14496-12 sample flags: bit 16 = sample_is_non_sync_sample.
 const KEY_FLAGS = 0x02000000;   // sample_depends_on=2, sync sample
-const NONKEY_FLAGS = 0x09000000; // sample_depends_on=1, non-sync
+const NONKEY_FLAGS = 0x01010000; // sample_depends_on=1, sample_is_non_sync_sample=1
 
 // moof for exactly one sample; fixed size, so sample 0's duration sits at
 // moofOffset + SAMPLE0_DUR_OFF.
@@ -203,6 +205,22 @@ function fsyncDir(dir: string): void {
   if (fd >= 0) try { fs.closeSync(fd); } catch { /* ignore */ }
 }
 
+// Writes all bytes; ENOSPC can return a short count. False when incomplete.
+function writeAll(fd: number, buf: Buffer, offset: number): boolean {
+  let done = 0;
+  while (done < buf.length) {
+    let n: number;
+    try {
+      n = fs.writeSync(fd, buf, done, buf.length - done, offset + done);
+    } catch {
+      return false;
+    }
+    if (n <= 0) return false;
+    done += n;
+  }
+  return true;
+}
+
 // Atomically give the temp file its segment name; never overwrite.
 // Returns false when the publish must be retried later.
 function publish(tempPath: string, target: string, dir: string): boolean {
@@ -262,7 +280,7 @@ export class SegmentWriter {
     const fd = fs.openSync(p, 'wx');
     try {
       const head = Buffer.concat([buildFtyp(), buildMoov(this.width, this.height, this.sps, this.pps)]);
-      fs.writeSync(fd, head, 0, head.length, 0);
+      if (!writeAll(fd, head, 0)) throw new Error('short write');
     } catch (e) {
       fs.closeSync(fd);
       try { fs.unlinkSync(p); } catch { /* ignore */ }
@@ -286,25 +304,33 @@ export class SegmentWriter {
     const fd = this.fd;
     if (fd === null) return;
     const dur = this.seq === 0 ? LONE_DUR : pts - this.lastPts;
-    try {
-      if (this.lastDurOffset >= 0) {
-        fs.writeSync(fd, u32buf(pts - this.lastPts), 0, 4, this.lastDurOffset);
-      }
-      const moof = buildMoof(this.seq + 1, pts - this.firstPts, dur, data.length, key);
-      const frag = Buffer.concat([moof, mkbox('mdat', data)]);
-      fs.writeSync(fd, frag, 0, frag.length, this.goodOffset);
+    // The arriving frame fixes the previous sample's duration in place.
+    if (this.lastDurOffset >= 0) writeAll(fd, u32buf(pts - this.lastPts), this.lastDurOffset);
+    const moof = buildMoof(this.seq + 1, pts - this.firstPts, dur, data.length, key);
+    const frag = Buffer.concat([moof, mkbox('mdat', data)]);
+    if (writeAll(fd, frag, this.goodOffset)) {
       this.lastDurOffset = this.goodOffset + SAMPLE0_DUR_OFF;
       this.goodOffset += frag.length;
       this.seq += 1;
       this.lastPts = pts;
       this.lastDur = dur;
       this.dirty = true;
-    } catch {
-      try {
-        fs.ftruncateSync(fd, this.goodOffset);
-        fs.fsyncSync(fd);
-        this.dirty = false;
-      } catch { /* disk still full; frame stays lost, retry next frame */ }
+      return;
+    }
+    try {
+      fs.ftruncateSync(fd, this.goodOffset);
+      fs.fsyncSync(fd);
+      this.dirty = false;
+    } catch { /* disk still full; frame stays lost, retry next frame */ }
+  }
+
+  // Ends the segment at a frame-arrival cut: the last sample's duration is
+  // the gap to that arriving frame (pts diff to the next sent frame).
+  patchLastDur(gap: number): void {
+    if (this.fd === null || this.lastDurOffset < 0 || gap <= 0) return;
+    if (writeAll(this.fd, u32buf(gap), this.lastDurOffset)) {
+      this.lastDur = gap;
+      this.dirty = true;
     }
   }
 
@@ -493,7 +519,7 @@ function parseConfig(body: Buffer): Config | null {
   const sps = body.subarray(2, 2 + l1);
   const l2 = body.readUInt16BE(2 + l1);
   if (2 + l1 + 2 + l2 !== body.length) return null; // "nothing else"
-  if (l1 < 4 || l1 > 65535 || l2 < 1) return null; // avcC needs profile bytes; NALs non-empty
+  if (l1 < 1 || l2 < 1) return null; // NAL units must be non-empty
   return { sps: Buffer.from(sps), pps: Buffer.from(body.subarray(4 + l1)) };
 }
 
@@ -553,11 +579,19 @@ function handleMessage(app: App, c: Conn, type: number, body: Buffer): boolean {
     }
     const w = c.writer;
     if (w && w.live()) {
-      const endBefore =
-        f.pts <= w.lastPts || f.pts - w.lastPts > FIVE_SEC ||
-        f.pts - w.firstPts >= SIXTY_SEC ||
-        (f.key && f.pts - w.firstPts >= TWO_SEC);
-      if (endBefore) app.finalizeWriter(c);
+      // A cut caused by this arriving frame makes its pts gap the last
+      // sample's duration (gap to the next sent frame); pts that does not
+      // increase keeps the duration of the frame before it.
+      let end = false;
+      let gap = -1;
+      if (f.pts <= w.lastPts) end = true;
+      else if (f.pts - w.lastPts > FIVE_SEC) { end = true; gap = f.pts - w.lastPts; }
+      else if (f.pts - w.firstPts >= SIXTY_SEC) { end = true; gap = f.pts - w.lastPts; }
+      else if (f.key && f.pts - w.firstPts >= TWO_SEC) { end = true; gap = f.pts - w.lastPts; }
+      if (end) {
+        w.patchLastDur(gap);
+        app.finalizeWriter(c);
+      }
     }
     if (!c.writer || !c.writer.live()) {
       if (!f.key) return true; // before the first keyframe: not recorded
@@ -633,4 +667,14 @@ function main(): void {
   });
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
+function isMain(): boolean {
+  const a = process.argv[1];
+  if (!a) return false;
+  try {
+    return import.meta.url === pathToFileURL(fs.realpathSync(a)).href;
+  } catch {
+    return import.meta.url === pathToFileURL(a).href;
+  }
+}
+
+if (isMain()) main();

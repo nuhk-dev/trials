@@ -6,7 +6,7 @@ import { SegmentWriter, topBoxes, parseMoof } from '../app.ts';
 import { EPOCH, SPS, PPS, tmpDir } from './helper.ts';
 
 const KEY_FLAGS = 0x02000000;
-const NONKEY_FLAGS = 0x09000000;
+const NONKEY_FLAGS = 0x01010000;
 
 function au(...vals: number[]): Buffer { return Buffer.from(vals); }
 
@@ -117,6 +117,15 @@ test('avcC carries exactly the SPS and PPS; avc1 has the hello size', () => {
   const h16 = stsdBuf.readUInt16BE(avc1.start + 8 + 26);
   assert.equal(w16, 320);
   assert.equal(h16, 240);
+
+  // ISO/IEC 14496-15: the avc1 fixed part is 78 bytes; the child boxes
+  // (avcC) start exactly there, so a box walk from offset 78 finds avcC.
+  const avc1Payload = stsdBuf.subarray(avc1.start + 8, avc1.start + avc1.size);
+  assert.ok(avc1Payload.length > 78, `fixed part must precede avcC, payload ${avc1Payload.length}`);
+  const kids = topBoxes(avc1Payload.subarray(78));
+  assert.deepEqual(kids.map((b) => b.type), ['avcC']);
+  assert.equal(kids[0].size, avc1.size - 8 - 78);
+  assert.equal(avc1Payload.toString('latin1', 78 + 4, 78 + 8), 'avcC');
 });
 
 test('tfdt rises from 0, mfhd from 1, keyframes sync only, mdat exact', () => {

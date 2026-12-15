@@ -4,9 +4,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   serve, connect, send, socketClosed, waitFor, listSegments, listAll,
-  H, C, F, rawMsg, EPOCH, SPS, PPS,
+  H, C, F, rawMsg, EPOCH, SPS, PPS, installServerCleanup,
 } from './helper.ts';
 import { topBoxes, parseMoof } from '../app.ts';
+
+installServerCleanup();
 
 test('happy path: segment on close, named within 1 s', async () => {
   const s = await serve();
@@ -46,8 +48,9 @@ test('segment ends at the first keyframe >= 2 s after the first PTS', async () =
   );
   c.end();
   const files = await waitFor(() => listSegments(s.dir, 'cam-c'), (v) => v.length === 2);
-  // seg1: pts 0, 3600, 176400; last dur = 176400-3600 = 172800; end = 349200 -> 3880 ms
-  assert.deepEqual(files, [`${EPOCH}-3880.mp4`, `${EPOCH + 2000}-80.mp4`]);
+  // seg1: pts 0, 3600, 176400; last sample dur = gap to the arriving cut
+  // frame = 180000-176400 = 3600; end = 180000 -> 2000 ms
+  assert.deepEqual(files, [`${EPOCH}-2000.mp4`, `${EPOCH + 2000}-80.mp4`]);
   await s.close();
 });
 
@@ -61,7 +64,9 @@ test('PTS jump ends the segment before the frame', async () => {
   );
   c.end();
   const files = await waitFor(() => listSegments(s.dir, 'cam-d'), (v) => v.length === 2);
-  assert.equal(files[0], `${EPOCH}-80.mp4`);
+  // last sample dur = gap to the arriving frame: 455000-3600 = 451400;
+  // end = 3600 + 451400 = 455000 ticks = 5055 ms
+  assert.equal(files[0], `${EPOCH}-5055.mp4`);
   assert.equal(files[1], `${EPOCH + 5055}-40.mp4`);
   await s.close();
 });
@@ -92,8 +97,9 @@ test('60 s cap ends a segment before a non-keyframe', async () => {
   );
   c.end();
   const files = await waitFor(() => listSegments(s.dir, 'cam-f'), (v) => v.length === 1);
-  assert.equal(files[0], `${EPOCH}-40.mp4`);
-  assert.deepEqual(listSegments(s.dir, 'cam-f'), [`${EPOCH}-40.mp4`]);
+  // 60 s cut: last sample dur = gap to the arriving frame (5400000 ticks)
+  assert.equal(files[0], `${EPOCH}-60000.mp4`);
+  assert.deepEqual(listSegments(s.dir, 'cam-f'), [`${EPOCH}-60000.mp4`]);
   await s.close();
 });
 
