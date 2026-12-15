@@ -67,13 +67,16 @@ function buildAvcC(sps: Buffer, pps: Buffer): Buffer {
 function u16buf(v: number): Buffer { const b = Buffer.alloc(2); b.writeUInt16BE(v & 0xffff, 0); return b; }
 
 function buildMoov(width: number, height: number, sps: Buffer, pps: Buffer): Buffer {
+  // fixed part of a VisualSampleEntry is exactly 78 bytes (ISO/IEC 14496-12);
+  // frame_count is a uint16, not a uint32 — at 80 bytes a strict parser
+  // locates avcC at +78 and reads 0xFFFF0000 as its box size.
   const avc1 = mkbox('avc1', new ByteWriter()
     .zeros(6).u16(1)            // reserved, data_reference_index
     .u16(0).u16(0)              // pre_defined, reserved
     .zeros(12)                  // pre_defined x3
     .u16(width).u16(height)
     .u32(0x00480000).u32(0x00480000) // 72 dpi
-    .u32(0).u32(1)              // reserved, frame_count
+    .u32(0).u16(1)              // reserved, frame_count
     .zeros(32)                  // compressor name
     .u16(0x0018).u16(0xffff)    // depth 24, pre_defined -1
     .bytes(mkbox('avcC', buildAvcC(sps, pps)))
@@ -114,8 +117,11 @@ function buildMoov(width: number, height: number, sps: Buffer, pps: Buffer): Buf
   return mkbox('moov', Buffer.concat([mvhd, trak, mkbox('mvex', trex)]));
 }
 
-const KEY_FLAGS = 0x02000000;   // sample_depends_on=2, sync sample
-const NONKEY_FLAGS = 0x09000000; // sample_depends_on=1, non-sync
+// ISO/IEC 14496-12 sample_flags: sample_depends_on in bits 24-25, and
+// sample_is_non_sync_sample (bit 16) set only for non-keyframes, so keyframes
+// are sync samples and no other frame is.
+const KEY_FLAGS = 0x02000000;    // sample_depends_on=2, sync
+const NONKEY_FLAGS = 0x01010000; // sample_depends_on=1, non-sync
 
 // moof for exactly one sample; fixed size, so sample 0's duration sits at
 // moofOffset + SAMPLE0_DUR_OFF.
@@ -315,7 +321,11 @@ export class SegmentWriter {
   }
 
   // Ends the segment: fsync, then give it its name. True when settled.
-  finalize(): boolean {
+  // nextPts is the PTS of the frame that ended the segment (a keyframe >= 2 s
+  // in, or any frame at the 60 s cap) when that frame continues the timeline
+  // (<= 5 s later, same configuration): the last sample's duration is then the
+  // difference to it, patched into its trun before publishing.
+  finalize(nextPts?: number): boolean {
     const fd = this.fd;
     if (fd === null) return true;
     this.fd = null;
@@ -323,6 +333,15 @@ export class SegmentWriter {
       fs.closeSync(fd);
       try { fs.unlinkSync(this.tempPath); } catch { /* ignore */ }
       return true;
+    }
+    if (nextPts !== undefined && this.lastDurOffset >= 0) {
+      const dur = nextPts - this.lastPts;
+      if (dur > 0) {
+        try {
+          fs.writeSync(fd, u32buf(dur), 0, 4, this.lastDurOffset);
+          this.lastDur = dur;
+        } catch { /* disk full: keep the duration already written */ }
+      }
     }
     try { fs.fsyncSync(fd); } catch { /* ignore */ }
     fs.closeSync(fd);
@@ -451,9 +470,9 @@ class App {
   pendingPublish = new Map<string, string>();
   constructor(videoDir: string) { this.videoDir = videoDir; }
 
-  finalizeWriter(c: Conn): void {
+  finalizeWriter(c: Conn, nextPts?: number): void {
     if (c.writer) {
-      if (!c.writer.finalize()) this.pendingPublish.set(c.writer.tempPath, c.writer.dir);
+      if (!c.writer.finalize(nextPts)) this.pendingPublish.set(c.writer.tempPath, c.writer.dir);
       c.writer = null;
     }
   }
@@ -553,11 +572,13 @@ function handleMessage(app: App, c: Conn, type: number, body: Buffer): boolean {
     }
     const w = c.writer;
     if (w && w.live()) {
-      const endBefore =
-        f.pts <= w.lastPts || f.pts - w.lastPts > FIVE_SEC ||
-        f.pts - w.firstPts >= SIXTY_SEC ||
-        (f.key && f.pts - w.firstPts >= TWO_SEC);
-      if (endBefore) app.finalizeWriter(c);
+      const gap = f.pts - w.lastPts;
+      const fromFirst = f.pts - w.firstPts;
+      if (f.pts <= w.lastPts || gap > FIVE_SEC) {
+        app.finalizeWriter(c); // pts jumped: last sample keeps the previous duration
+      } else if (fromFirst >= SIXTY_SEC || (f.key && fromFirst >= TWO_SEC)) {
+        app.finalizeWriter(c, f.pts); // cut at this frame: its gap is the last duration
+      }
     }
     if (!c.writer || !c.writer.live()) {
       if (!f.key) return true; // before the first keyframe: not recorded
