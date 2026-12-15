@@ -11,6 +11,5 @@
   any lost frame (even one left with no NAL, e.g. a lone FU-B) drops later frames down to an unlost
   keyframe. SPS/PPS strip into config (sprop seeds, later replaces); config-only = not a frame; SPS
   parsed bit-wise (crop) for w/h. PTS = ts - first SR ts, 32-bit wrap-safe; <0 dropped; epoch = NTP ms.
-- Sink: one recorder conn per session, queue-decoupled; H, C, F; C on config change; a new/reopened
-  conn sends H, then drops frames until the first keyframe; size change reopens; >8 MB queued drops
-  to a keyframe; recorder retried 1 s; session end flushes and closes the sink within 1 s.
+- Sink: one recorder conn per session, queue-decoupled; H, C, F; C on config change; a new/reopened conn
+  sends H then drops frames to the first keyframe; size change reopens; >8 MB drops to a key; retry 1 s.

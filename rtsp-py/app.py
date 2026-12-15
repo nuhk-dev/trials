@@ -1178,8 +1178,9 @@ async def camera_loop(
             log.exception("%s: session crashed", camera.name)
             delivered = session.delivered > 0
         if delivered:
+            # after a session that passed on a frame, it is 1 s again
             status[camera.name] = "streaming"
-            delay = 1.0  # after a session that passed on a frame, it is 1s again
+            delay = 1.0
             await asyncio.sleep(delay)
         elif session.connected:
             # an ended session: retry 1 s, doubling up to 30 s on failures
