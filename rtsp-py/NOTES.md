@@ -1,25 +1,16 @@
 # How it stays correct
-
-- One asyncio task per camera; a failure touches only that camera. Backoff 1 s doubling
-  to 30 s, reset to 1 s after a session that passed on a frame. A 5 s RTP watchdog,
-  non-2xx responses, closed/unreadable streams end the session.
-- One reader demultiplexes the TCP stream: responses matched by CSeq, camera requests
-  answered 501 with their CSeq, and `$`-interleaved RTP/RTCP, in any order. CSeq
-  increments once per request on the connection. 401 is answered at most once per
-  request, Digest over Basic, `qop=auth` only when offered; `stale=true` resends that
-  request with the new nonce; credentials then go on every later request.
-- Controls resolve per RFC 3986 (library `rfc3986` parses; 5.2.2 merge/dots by hand)
-  against Content-Base/Content-Location/described URL; `*` = base; aggregate = session
-  a=control; GET_PARAMETER keepalive every <timeout/3 (timeout from Session, else 60).
-- Frame = NALs of one RTP timestamp; complete at marker or at a new timestamp. A
-  sequence gap loses the unfinished in-progress frame and the frame of the packet after
-  it; frames are then dropped until an unlost keyframe (type 5). Unknown payload types
-  lose their frame. SPS/PPS are stripped into the config (sprop seeds it; a later one
-  replaces); a config-only frame is not a frame. SPS is parsed bit-wise (Exp-Golomb,
-  scaling lists, crop) for width/height. PTS = ts minus the first RTCP SR's ts,
-  wrap-safe signed 32-bit; negative dropped; nothing passes before the SR; epoch =
-  floor(NTP -> Unix ms).
-- The sink is one recorder conn per session, queue-decoupled so the camera is read at
-  its own pace: H, C, F in order; C on config difference; size change, reopen and
-  reconnect each restart with H, C, keyframe; >8 MB queued drops frames until a
-  keyframe; recorder retried every 1 s; session end flushes, closes within 1 s.
+- Per-camera asyncio task, failures stay per-camera. Connect retries every 1 s until the port has
+  answered once (all cameras connected within 5 s); doubling to 30 s is only for reconnecting
+  sessions that once existed, reset to 1 s after a frame-passing one; 5 s RTP watchdog, non-2xx.
+- Bulk framing: big reads sliced at '$' units and \r\n\r\n+Content-Length, never per-byte; responses
+  matched by CSeq; camera requests get 501. 401 answered at most once per request: Digest over Basic,
+  qop=auth only when offered, stale=true resends once; credentials then go on every later request.
+- Controls per RFC 3986 (5.2.2-5.2.4 by hand) against Content-Base/Content-Location/URL; `*`=base;
+  aggregate = session a=control else URL; GET_PARAMETER keepalive every < timeout/3 (else 60 s).
+- Frame = NALs of one RTP ts, complete at marker/new ts. A gap loses the in-progress and next frame;
+  any lost frame (even one left with no NAL, e.g. a lone FU-B) drops later frames down to an unlost
+  keyframe. SPS/PPS strip into config (sprop seeds, later replaces); config-only = not a frame; SPS
+  parsed bit-wise (crop) for w/h. PTS = ts - first SR ts, 32-bit wrap-safe; <0 dropped; epoch = NTP ms.
+- Sink: one recorder conn per session, queue-decoupled; H, C, F; C on config change; a new/reopened
+  conn sends H, then drops frames until the first keyframe; size change reopens; >8 MB queued drops
+  to a keyframe; recorder retried 1 s; session end flushes and closes the sink within 1 s.

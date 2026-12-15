@@ -578,52 +578,72 @@ class RtspConn:
             self.events.put_nowait(Closed(reason))
 
     async def _read_loop(self) -> None:
+        # Bulk framing: read big chunks, then slice complete units out of one
+        # buffer with an offset (no per-byte reads: that starves the loop and
+        # the other cameras at a few Mbit/s per camera).
         reason = "closed"
+        buf = bytearray()
+        pos = 0
         try:
             while True:
-                first = await self._reader.read(1)
-                if not first:
+                chunk = await self._reader.read(65536)
+                if not chunk:
                     break
-                if first == b"$":
-                    hdr = await self._reader.readexactly(3)
-                    length = int.from_bytes(hdr[1:3], "big")
-                    data = await self._reader.readexactly(length)
-                    self.events.put_nowait(Interleaved(hdr[0], data))
-                    continue
-                rest = await self._reader.readuntil(b"\r\n")
-                first_line = (first + rest)[:-2].decode("latin-1")
-                headers: dict[str, str] = {}
+                buf += chunk
                 while True:
-                    line = await self._reader.readuntil(b"\r\n")
-                    text = line[:-2].decode("latin-1")
-                    if not text:
+                    if pos >= len(buf):
                         break
-                    name, _, value = text.partition(":")
-                    headers[name.strip().lower()] = value.strip()
-                body = b""
-                cl = headers.get("content-length", "")
-                if cl.isdigit():
-                    body = await self._reader.readexactly(int(cl))
-                if first_line.startswith("RTSP/1.0 "):
-                    fields = first_line.split(" ", 2)
-                    code = int(fields[1])
-                    fut = self._pending.pop(int(headers.get("cseq", "0")), None)
-                    if fut is not None and not fut.done():
-                        fut.set_result(RtspResponse(code, headers, body))
-                elif first_line.endswith(" RTSP/1.0"):
-                    cseq = headers.get("cseq", "0")
-                    self._writer.write(
-                        f"RTSP/1.0 501 Not Implemented\r\nCSeq: {cseq}\r\n\r\n".encode(
-                            "latin-1"
+                    if buf[pos] == 0x24:  # '$' interleaved RTP/RTCP frame
+                        avail = len(buf) - pos
+                        if avail < 4:
+                            break
+                        length = int.from_bytes(buf[pos + 2 : pos + 4], "big")
+                        if avail < 4 + length:
+                            break
+                        self.events.put_nowait(
+                            Interleaved(buf[pos + 1], bytes(buf[pos + 4 : pos + 4 + length]))
                         )
-                    )
-                    await self._writer.drain()
-                else:
-                    reason = "unreadable stream"
-                    break
+                        pos += 4 + length
+                        continue
+                    sep = buf.find(b"\r\n\r\n", pos)
+                    if sep == -1:
+                        if len(buf) - pos > (1 << 20):
+                            raise ValueError("unreadable stream: header too large")
+                        break
+                    head_lines = bytes(buf[pos:sep]).split(b"\r\n")
+                    first_line = head_lines[0].decode("latin-1")
+                    headers: dict[str, str] = {}
+                    for line in head_lines[1:]:
+                        name, _, value = line.decode("latin-1").partition(":")
+                        headers[name.strip().lower()] = value.strip()
+                    cl = headers.get("content-length", "")
+                    body_len = int(cl) if cl.isdigit() else 0
+                    end = sep + 4 + body_len
+                    if len(buf) < end:
+                        break
+                    body = bytes(buf[sep + 4 : end])
+                    pos = end
+                    if first_line.startswith("RTSP/1.0 "):
+                        fields = first_line.split(" ", 2)
+                        code = int(fields[1])
+                        fut = self._pending.pop(int(headers.get("cseq", "0")), None)
+                        if fut is not None and not fut.done():
+                            fut.set_result(RtspResponse(code, headers, body))
+                    elif first_line.endswith(" RTSP/1.0"):
+                        cseq = headers.get("cseq", "0")
+                        self._writer.write(
+                            f"RTSP/1.0 501 Not Implemented\r\nCSeq: {cseq}\r\n\r\n".encode(
+                                "latin-1"
+                            )
+                        )
+                    else:
+                        raise ValueError("unreadable stream: bad request line")
+                if pos:
+                    del buf[:pos]
+                    pos = 0
+                await self._writer.drain()
         except (
             asyncio.IncompleteReadError,
-            asyncio.LimitOverrunError,
             ConnectionResetError,
             BrokenPipeError,
             OSError,
@@ -771,6 +791,7 @@ class Sink:
         writer: Optional[asyncio.StreamWriter] = None
         dims: Optional[tuple[int, int]] = None
         sent_cfg: Optional[tuple[bytes, bytes]] = None
+        need_key = True
         try:
             while True:
                 while not self._q:
@@ -792,8 +813,9 @@ class Sink:
                             return  # recorder gone at session end: give up
                         dims = None
                         sent_cfg = None
+                        need_key = True
                     try:
-                        if dims is None:  # new connection: H, then start at a keyframe
+                        if dims is None:  # new connection: H first
                             dims = (msg.width, msg.height)
                             head = json.dumps(
                                 {
@@ -805,8 +827,11 @@ class Sink:
                                 separators=(",", ":"),
                             ).encode("utf-8")
                             await self._send(writer, b"H", head)
+                        if need_key:
+                            # a new connection starts at a keyframe: drop what is before it
                             if not msg.key:
-                                break  # drop frames until a keyframe
+                                break
+                            need_key = False
                         cfg = (msg.sps, msg.pps)
                         if cfg != sent_cfg:
                             cbody = (
@@ -869,6 +894,7 @@ class CameraSession:
         self.last_rtp: float = 0.0
         self.sink: Optional[Sink] = None
         self.sink_dims: Optional[tuple[int, int]] = None
+        self.connected: bool = False  # TCP connect to the camera succeeded
 
     # -- RTP payload -> NAL units (RFC 6184) ---------------------------------
 
@@ -964,11 +990,11 @@ class CameraSession:
             if nal_type == 5:
                 key = True
             kept.append(nal)
+        if fr.lost:
+            self.recovering = True  # checked before "not kept": a frame lost via an
+            return  # unsupported packet (e.g. FU-B) may hold no NAL unit at all
         if not kept:
             return  # a frame with nothing else left in it is not a frame
-        if fr.lost:
-            self.recovering = True
-            return
         if self.recovering:
             if not key:
                 return  # a lost frame takes every frame after it with it
@@ -1048,8 +1074,9 @@ class CameraSession:
         tasks: list[asyncio.Task[None]] = []
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(self.cam.host, self.cam.port), 10
+                asyncio.open_connection(self.cam.host, self.cam.port), 5
             )
+            self.connected = True
             conn = RtspConn(reader, writer)
             conn.username, conn.password = self.cam.username, self.cam.password
 
@@ -1153,11 +1180,19 @@ async def camera_loop(
         if delivered:
             status[camera.name] = "streaming"
             delay = 1.0  # after a session that passed on a frame, it is 1s again
-        else:
+            await asyncio.sleep(delay)
+        elif session.connected:
+            # an ended session: retry 1 s, doubling up to 30 s on failures
             status[camera.name] = f"down, retry in {delay:g}s"
-        await asyncio.sleep(delay)
-        if not delivered:
-            delay = min(delay * 2, BACKOFF_MAX_S)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2.0, BACKOFF_MAX_S)
+        else:
+            # the camera port has never answered: keep trying every second so
+            # every camera is connected within 5 s of start; doubling is for
+            # reconnects of sessions that once existed
+            status[camera.name] = "down, retry in 1s"
+            delay = 1.0
+            await asyncio.sleep(delay)
 
 
 # --------------------------------------------------------------------------
