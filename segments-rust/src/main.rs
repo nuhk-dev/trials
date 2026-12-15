@@ -149,6 +149,7 @@ fn handle(stream: std::net::TcpStream, vdir: PathBuf, reg: Reg) {
         }
         drop(lg);
     }
+    rd.drain(); // clean close: no RST, so the client never sees EPIPE
     if let Some(c) = &conn {
         let mut lg = c.live.lock().unwrap();
         if let Some(mut l) = lg.take() {

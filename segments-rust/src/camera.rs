@@ -30,6 +30,7 @@ pub struct Live {
     pending: Option<Seg>, // closed segment not yet durable (disk full)
     fsync_at: Instant,
     seq: u32,
+    h_logged: bool,
 }
 
 impl Live {
@@ -51,14 +52,23 @@ impl Live {
             pending: None,
             fsync_at: Instant::now(),
             seq: 0,
+            h_logged: false,
         };
-        live.append(REC_H, &h_payload(epoch, width, height))?;
-        live.jfile.sync_all()?;
+        // Journal start is best effort: a full disk must not drop the
+        // connection (frames are what get lost, nothing else).
+        live.h_logged = live.append(REC_H, &h_payload(epoch, width, height)).is_ok();
+        let _ = live.jfile.sync_all();
         eprintln!("live start: journal {:?}", live.jpath);
         Ok(live)
     }
 
     fn append(&mut self, typ: u8, payload: &[u8]) -> std::io::Result<u64> {
+        if typ != REC_H && !self.h_logged {
+            // the header record failed once (disk full): retry it first so
+            // the journal stays replayable
+            self.h_logged = true;
+            let _ = self.append(REC_H, &h_payload(self.core.epoch, self.core.width, self.core.height));
+        }
         let mut rec = Vec::with_capacity(journal::record_size(payload.len()));
         journal::put_record(&mut rec, typ, payload);
         let off = self.jlen + 5;

@@ -181,13 +181,16 @@ fn mvex() -> Vec<u8> {
 }
 
 fn moov(cfg: &Config, w: u32, h: u32, dur: u32) -> Vec<u8> {
-    let mut c = Vec::new();
-    c.extend_from_slice(&mvhd(dur));
+    // ISO/IEC 14496-12: trak = tkhd + mdia; mdia = mdhd + hdlr + minf.
+    let mut md = Vec::new();
+    md.extend_from_slice(&mdhd(dur));
+    md.extend_from_slice(&hdlr());
+    md.extend_from_slice(&minf(cfg, w, h));
     let mut tk = Vec::new();
     tk.extend_from_slice(&tkhd(w, h, dur));
-    tk.extend_from_slice(&mdhd(dur));
-    tk.extend_from_slice(&hdlr());
-    tk.extend_from_slice(&minf(cfg, w, h));
+    tk.extend_from_slice(&box_of(b"mdia", &md));
+    let mut c = Vec::new();
+    c.extend_from_slice(&mvhd(dur));
     c.extend_from_slice(&box_of(b"trak", &tk));
     c.extend_from_slice(&mvex());
     box_of(b"moov", &c)
@@ -257,7 +260,7 @@ pub fn write_segment(
     if n == 0 {
         return Ok(());
     }
-    let durs = Core::durations(&seg.metas);
+    let durs = Core::durations(&seg.metas, seg.next_pts);
     let name = core.seg_name(&seg.metas, &durs);
     let first = seg.metas[0].pts;
     let end = seg.metas[n - 1].pts + durs[n - 1] as u64;
@@ -313,8 +316,9 @@ mod tests {
                 crate::core::Meta { pts: 0, key: true, au_off: 0, au_len: 10 },
                 crate::core::Meta { pts: 3600, key: false, au_off: 0, au_len: 20 },
             ],
+            next_pts: None,
         };
-        let durs = Core::durations(&seg.metas);
+        let durs = Core::durations(&seg.metas, seg.next_pts);
         let m = moof(&seg, &durs);
         assert_eq!(m.len(), 84 + 12 * 2);
         assert_eq!(&m[4..8], b"moof");

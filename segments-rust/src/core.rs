@@ -26,6 +26,12 @@ pub struct Seg {
     pub first: u64,
     pub cfg: Config,
     pub metas: Vec<Meta>,
+    /// PTS of the frame that closed this segment, when that frame continues
+    /// the same timeline (the 2 s keyframe cut and the 60 s cap): the last
+    /// sample's duration is then that frame's pts difference. None for every
+    /// other close (pts rule, config change, end of connection): the last
+    /// sample takes the previous sample's duration.
+    pub next_pts: Option<u64>,
 }
 
 pub struct Core {
@@ -64,20 +70,37 @@ impl Core {
             let Some(cfg) = self.cfg.clone() else {
                 return closed;
             };
-            self.seg = Some(Seg { first: pts, cfg, metas: Vec::new() });
+            self.seg = Some(Seg {
+                first: pts,
+                cfg,
+                metas: Vec::new(),
+                next_pts: None,
+            });
         }
         if let Some(s) = self.seg.as_mut() {
             if key && pts - s.first >= SEG_MIN_TICKS {
-                let old = self.seg.take().unwrap();
+                let mut old = self.seg.take().unwrap();
+                old.next_pts = Some(pts); // the cutting frame continues the timeline
                 closed = Some(old);
                 let cfg = self.cfg.clone().unwrap();
-                self.seg = Some(Seg { first: pts, cfg, metas: Vec::new() });
+                self.seg = Some(Seg {
+                    first: pts,
+                    cfg,
+                    metas: Vec::new(),
+                    next_pts: None,
+                });
             } else if pts - s.first >= SEG_MAX_TICKS {
-                let old = self.seg.take().unwrap();
+                let mut old = self.seg.take().unwrap();
+                old.next_pts = Some(pts);
                 closed = Some(old);
                 if key {
                     let cfg = self.cfg.clone().unwrap();
-                    self.seg = Some(Seg { first: pts, cfg, metas: Vec::new() });
+                    self.seg = Some(Seg {
+                        first: pts,
+                        cfg,
+                        metas: Vec::new(),
+                        next_pts: None,
+                    });
                 }
             }
         }
@@ -100,18 +123,27 @@ impl Core {
         self.seg.take()
     }
 
-    /// Durations of the segment's samples: next pts minus this pts; the last
-    /// frame takes the duration of the frame before it, or DEFAULT_DUR.
-    pub fn durations(metas: &[Meta]) -> Vec<u32> {
+    /// Durations of the segment's samples: next pts minus this pts. The last
+    /// frame: the pts difference to the frame that closed the segment when it
+    /// continues the timeline (`next_pts`), else the duration of the frame
+    /// before it, or DEFAULT_DUR.
+    pub fn durations(metas: &[Meta], next_pts: Option<u64>) -> Vec<u32> {
         let n = metas.len();
         let mut d = Vec::with_capacity(n);
         for i in 0..n.saturating_sub(1) {
             d.push((metas[i + 1].pts - metas[i].pts) as u32);
         }
-        let last = if n >= 2 {
-            (metas[n - 1].pts - metas[n - 2].pts) as u32
-        } else {
-            DEFAULT_DUR as u32
+        let last = match next_pts {
+            Some(np) if np > metas[n - 1].pts && np - metas[n - 1].pts <= PTS_JUMP_TICKS => {
+                (np - metas[n - 1].pts) as u32
+            }
+            _ => {
+                if n >= 2 {
+                    (metas[n - 1].pts - metas[n - 2].pts) as u32
+                } else {
+                    DEFAULT_DUR as u32
+                }
+            }
         };
         d.push(last);
         d
@@ -212,14 +244,39 @@ mod tests {
             c.frame(3600, false, 0, 10, true);
             c.take_seg().unwrap()
         };
-        let d = Core::durations(&closed.metas);
+        let d = Core::durations(&closed.metas, closed.next_pts);
         assert_eq!(d, vec![3600, 3600]);
         assert_eq!(c.seg_name(&closed.metas, &d), "1700000000000-80.mp4");
         // single frame: duration 3600 -> 40 ms
         c.frame(90_000, true, 0, 10, true);
         let s = c.take_seg().unwrap();
-        let d = Core::durations(&s.metas);
+        let d = Core::durations(&s.metas, s.next_pts);
         assert_eq!(d, vec![3600]);
         assert_eq!(c.seg_name(&s.metas, &d), "1700000001000-40.mp4");
+    }
+
+    #[test]
+    fn cut_at_keyframe_last_duration_is_gap_to_next() {
+        // pts steps vary; the segment is cut by a keyframe >= 2 s in: the
+        // last sample's duration is the pts difference to that keyframe.
+        let mut c = core();
+        c.frame(0, true, 0, 10, true);
+        c.frame(3000, false, 0, 10, true);
+        c.frame(7503, false, 0, 10, true);
+        let closed = c.frame(181_000, true, 0, 10, true).unwrap(); // keyframe >= 2 s in
+        let d = Core::durations(&closed.metas, closed.next_pts);
+        assert_eq!(d, vec![3000, 4503, 173_497]);
+        assert_eq!(closed.next_pts, Some(181_000));
+    }
+
+    #[test]
+    fn pts_rule_close_last_duration_is_previous() {
+        // pts does not increase: the last sample keeps the previous duration.
+        let mut c = core();
+        c.frame(0, true, 0, 10, true);
+        c.frame(4500, false, 0, 10, true);
+        let closed = c.frame(4500, true, 0, 10, true).unwrap();
+        let d = Core::durations(&closed.metas, closed.next_pts);
+        assert_eq!(d, vec![4500, 4500]);
     }
 }

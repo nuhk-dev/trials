@@ -196,7 +196,7 @@ fn deep(b: &[u8], path: &[&str]) -> Option<Vec<u8>> {
         if path.len() == 1 {
             return Some(c);
         }
-        if matches!(t.as_str(), "moov" | "trak" | "minf" | "stbl" | "mvex" | "moof" | "traf" | "dinf" | "stsd") {
+        if matches!(t.as_str(), "moov" | "trak" | "mdia" | "minf" | "stbl" | "mvex" | "moof" | "traf" | "dinf" | "stsd") {
             let inner = if t == "stsd" { &c[8.min(c.len())..] } else { &c[..] };
             if let Some(x) = deep(inner, &path[1..]) {
                 return Some(x);
@@ -254,13 +254,14 @@ fn check_segment_common(seg: &[u8]) {
     // exact top-level structure
     let tops: Vec<String> = boxes(seg).into_iter().map(|(t, _, _)| t).collect();
     assert_eq!(tops, vec!["ftyp", "moov", "moof", "mdat"], "top-level boxes");
-    // moov contents
-    assert_eq!(be32(&deep(seg, &["moov", "trak", "mdhd"]).unwrap(), 12), 90000, "mdhd timescale");
-    let hdlr = deep(seg, &["moov", "trak", "hdlr"]).unwrap();
+    // moov contents: ISO structure moov/trak/mdia/{mdhd,hdlr,minf}
+    assert!(deep(seg, &["moov", "trak", "mdia"]).is_some(), "no mdia in trak");
+    assert_eq!(be32(&deep(seg, &["moov", "trak", "mdia", "mdhd"]).unwrap(), 12), 90000, "mdhd timescale");
+    let hdlr = deep(seg, &["moov", "trak", "mdia", "hdlr"]).unwrap();
     assert_eq!(&hdlr[8..12], b"vide", "handler");
     let trex = deep(seg, &["moov", "mvex", "trex"]).unwrap();
     assert_eq!(be32(&trex, 4), 1, "trex track id");
-    let avc1 = deep(seg, &["moov", "trak", "minf", "stbl", "stsd", "avc1"]).unwrap();
+    let avc1 = deep(seg, &["moov", "trak", "mdia", "minf", "stbl", "stsd", "avc1"]).unwrap();
     assert_eq!(u16::from_be_bytes([avc1[24], avc1[25]]), 640, "avc1 width");
     assert_eq!(u16::from_be_bytes([avc1[26], avc1[27]]), 480, "avc1 height");
     let avcc = &avc1[80..];
@@ -496,6 +497,92 @@ fn protocol_violations_close_connection() {
     s.set_read_timeout(Some(Duration::from_secs(5))).ok();
     assert_eq!(s.read(&mut buf).unwrap(), 0, "unknown type closes");
     drop(s);
+    app.kill().ok();
+}
+
+#[test]
+fn last_sample_duration_is_gap_to_cutting_keyframe() {
+    // pts steps are irregular; the segment is cut by a keyframe >= 2 s in.
+    // The last sample's duration must be the pts difference to that keyframe
+    // (it follows within 5 s with the same configuration), not the previous
+    // sample's duration.
+    let dir = temp_dir("lastdur");
+    let port = free_port();
+    let mut app = start(&dir, port);
+    let mut s = connect(port);
+    let epoch = 1_700_000_000_000u64;
+    hello(&mut s, "camd", epoch);
+    send_cfg(&mut s, SPS, PPS);
+    let mut pts: Vec<u64> = vec![0, 3000, 7503];
+    let mut p = 12003u64;
+    while p < 178_503 {
+        pts.push(p);
+        p += 4500;
+    }
+    pts.push(178_503);
+    for (i, q) in pts.iter().enumerate() {
+        frame(&mut s, i == 0, *q, &au(i as u8, 100));
+    }
+    frame(&mut s, true, 181_000, &au(255, 100)); // cuts at >= 2 s
+    drop(s);
+    let cam = dir.join("camd");
+    let files = poll_files(&cam, 2, 6000);
+    let b1 = seg(&cam.join(&files[0]));
+    let (t1, _) = parse_trun(&b1);
+    assert_eq!(t1.count as usize, pts.len());
+    assert_eq!(t1.durs[0], 3000);
+    assert_eq!(t1.durs[1], 4503);
+    assert_eq!(t1.durs[pts.len() - 1], 181_000 - 178_503, "last sample duration");
+    app.kill().ok();
+}
+
+#[test]
+fn hello_json_as_python_json_dumps_writes_it() {
+    // a standard client sends the hello with spaces after ':' and ','
+    let dir = temp_dir("jsondumps");
+    let port = free_port();
+    let mut app = start(&dir, port);
+    let mut s = connect(port);
+    let body = "{\"camera\": \"jd\", \"epoch\": 1700000000000, \"width\": 640, \"height\": 480}";
+    msg(&mut s, b'H', body.as_bytes());
+    send_cfg(&mut s, SPS, PPS);
+    frame(&mut s, true, 90, &au(0, 10));
+    drop(s);
+    let cam = dir.join("jd");
+    let files = poll_files(&cam, 1, 6000);
+    assert_eq!(files[0], "1700000000001-40.mp4");
+    check_segment_common(&seg(&cam.join(&files[0])));
+    app.kill().ok();
+}
+
+#[test]
+fn closing_the_connection_never_resets() {
+    // After a protocol violation the server closes; the client keeps writing
+    // (as test clients do) and must see a clean end, never EPIPE/RST.
+    let dir = temp_dir("drain");
+    let port = free_port();
+    let mut app = start(&dir, port);
+    let mut s = connect(port);
+    let epoch = 3_000u64;
+    hello(&mut s, "drn", epoch);
+    send_cfg(&mut s, SPS, PPS);
+    for i in 0..5u64 {
+        frame(&mut s, i == 0, i * 3600, &au(i as u8, 100));
+    }
+    msg(&mut s, b'X', b"junk"); // unknown type ends the connection
+    // keep writing after the close is noticed: must not fail with BrokenPipe
+    s.set_write_timeout(Some(Duration::from_secs(5))).ok();
+    for _ in 0..16 {
+        let _w = s.write(&[0u8; 8192]); // drain absorbs it
+    }
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    let mut buf = [0u8; 1];
+    assert_eq!(s.read(&mut buf).unwrap(), 0, "clean close");
+    drop(s);
+    let cam = dir.join("drn");
+    let files = poll_files(&cam, 1, 4000);
+    assert_eq!(files[0], "0000000003000-200.mp4");
+    check_segment_common(&seg(&cam.join(&files[0])));
     app.kill().ok();
 }
 
