@@ -107,7 +107,24 @@ func runSession(c *CameraCfg, sinkAddr string) bool {
 		epoch:          d.epoch,
 		frameDelivered: func() { atomic.AddInt32(&d.delivered, 1) },
 	}
-	go sw.run()
+	swDone := make(chan struct{})
+	go func() { sw.run(); close(swDone) }()
+
+	// endSession closes the queue, waits for the sink writer to drain
+	// (its write deadline is 1 s), then reports whether any frame
+	// reached the recorder.
+	endSession := func() bool {
+		q.close()
+		select {
+		case <-swDone:
+		case <-time.After(3 * time.Second):
+		}
+		delivered := atomic.LoadInt32(&dep.delivered) > 0
+		if !delivered {
+			log.Printf("[%s] session ended without frames", cam)
+		}
+		return delivered
+	}
 
 	resp, err = r.request("SETUP", info.control, map[string]string{
 		"Transport": "RTP/AVP/TCP;unicast;interleaved=0-1",
@@ -115,21 +132,18 @@ func runSession(c *CameraCfg, sinkAddr string) bool {
 	if err != nil {
 		sinkLog(cam, "setup: %v", err)
 		r.close()
-		q.close()
-		return atomic.LoadInt32(&dep.delivered) > 0
+		return endSession()
 	}
 	if resp.status != 200 {
 		sinkLog(cam, "setup: status %d", resp.status)
 		r.close()
-		q.close()
-		return atomic.LoadInt32(&dep.delivered) > 0
+		return endSession()
 	}
 	rtpC, rtcpC, ok := parseTransport(resp.header.Get("Transport"))
 	if !ok {
 		sinkLog(cam, "setup: no interleaved channels")
 		r.close()
-		q.close()
-		return atomic.LoadInt32(&dep.delivered) > 0
+		return endSession()
 	}
 	sessID, timeout := parseSession(resp.header.Get("Session"))
 	r.rtpCh.Store(int32(rtpC))
@@ -142,14 +156,12 @@ func runSession(c *CameraCfg, sinkAddr string) bool {
 	if err != nil {
 		sinkLog(cam, "play: %v", err)
 		r.close()
-		q.close()
-		return atomic.LoadInt32(&dep.delivered) > 0
+		return endSession()
 	}
 	if resp.status != 200 {
 		sinkLog(cam, "play: status %d", resp.status)
 		r.close()
-		q.close()
-		return atomic.LoadInt32(&dep.delivered) > 0
+		return endSession()
 	}
 	if sid, to := parseSession(resp.header.Get("Session")); sid != "" {
 		sessID = sid
@@ -198,10 +210,5 @@ loop:
 		}
 	}
 	r.close()
-	q.close()
-	delivered := atomic.LoadInt32(&dep.delivered) > 0
-	if !delivered {
-		log.Printf("[%s] session ended without frames", cam)
-	}
-	return delivered
+	return endSession()
 }

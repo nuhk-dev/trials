@@ -11,7 +11,11 @@ import (
 func TestDigestNoQop(t *testing.T) {
 	c := &chal{scheme: "digest", realm: "realm@host.com", nonce: "dcd98b7102dd2f0e8b11d0f600bfb0c093", opaque: "5ccc069c403ebaf9f0171e9517f40e41"}
 	h := digestHeader("Mufasa", "Circle Of Life", c, "GET", "/dir/index.html", "00000000")
-	if !strings.Contains(h, `response="6629fae49393a05397450978507c4f1f"`) {
+	// RFC 2617 §3.3 formula, no qop: response = MD5(HA1:nonce:HA2).
+	want := md5hex(md5hex("Mufasa:realm@host.com:Circle Of Life")+
+		":dcd98b7102dd2f0e8b11d0f600bfb0c093:"+
+		md5hex("GET:/dir/index.html"))
+	if !strings.Contains(h, `response="`+want+`"`) {
 		t.Fatalf("bad digest: %s", h)
 	}
 	if !strings.Contains(h, `opaque="5ccc069c403ebaf9f0171e9517f40e41"`) {
@@ -25,7 +29,8 @@ func TestDigestNoQop(t *testing.T) {
 func TestDigestQop(t *testing.T) {
 	c := &chal{scheme: "digest", realm: "realm@host.com", nonce: "0a4f113b", qop: "auth"}
 	h := digestHeader("Mufasa", "Circle Of Life", c, "GET", "/dir/index.html", "0a4f113b")
-	if !strings.Contains(h, `response="429cff941dd129646f7a3703dba8530c"`) {
+	// RFC 2617 §3.5 worked example.
+	if !strings.Contains(h, `response="2ae36c4177dabb4b6f543c08bc8dd4f9"`) {
 		t.Fatalf("bad digest: %s", h)
 	}
 	if !strings.Contains(h, "qop=auth") || !strings.Contains(h, "nc=00000001") {

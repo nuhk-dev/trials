@@ -9,7 +9,7 @@ import (
 
 func TestParseRTPFull(t *testing.T) {
 	b := []byte{}
-	b = append(b, 0x80|2, 0x80|96) // v2, cc=2, marker, pt 96
+	b = append(b, 0x80|0x10|0x20|2, 0x80|96) // v2, extension, padding, cc=2, marker, pt 96
 	b = binary.BigEndian.AppendUint16(b, 7)
 	b = binary.BigEndian.AppendUint32(b, 1234)
 	b = binary.BigEndian.AppendUint32(b, 0xABCDEF01)
@@ -215,10 +215,13 @@ func TestDepacketizerFUA(t *testing.T) {
 func TestDepacketizerBadType(t *testing.T) {
 	d, frames := newTestDep(t, 96, 0)
 	d.handleRTP(pkt(96, 0, 100, 9, false, []byte{0x65, 1}))
-	d.handleRTP(pkt(96, 1, 200, 9, true, []byte{0x1E, 1})) // type 30
+	d.handleRTP(pkt(96, 1, 200, 9, true, []byte{0x1E, 1})) // type 30: loses its frame
 	fs := *frames
-	if len(fs) != 0 {
-		t.Fatalf("bad payload type must lose the frame, got %+v", fs)
+	// the valid frame at ts 100 is complete and not lost: it passes.
+	// the frame containing the bad payload type (and everything after it
+	// until a keyframe) is lost.
+	if len(fs) != 1 || fs[0].pts != 100 {
+		t.Fatalf("bad payload type must lose its own frame, got %+v", fs)
 	}
 }
 

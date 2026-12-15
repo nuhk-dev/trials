@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +10,8 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strings"
+	"time"
 )
 
 // CameraCfg is one entry of the $CAMERAS JSON file.
@@ -78,8 +81,20 @@ func main() {
 					return
 				}
 				go func() {
-					io.Copy(io.Discard, c)
-					c.Close()
+					defer c.Close()
+					// answer a health probe; read at most the first
+					// request line, then reply 200
+					_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+					br := bufio.NewReader(c)
+					if _, err := br.ReadString('\n'); err == nil {
+						for {
+							l, err := br.ReadString('\n')
+							if err != nil || strings.TrimRight(l, "\r\n") == "" {
+								break
+							}
+						}
+						io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+					}
 				}()
 			}
 		}()

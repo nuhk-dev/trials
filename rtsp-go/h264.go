@@ -235,8 +235,14 @@ func (d *depacketizer) handleRTCP(b []byte) error {
 	}
 	d.haveSR = true
 	atomic.StoreInt64(&d.epochMS, ntpToUnixMS(ntp))
-	ref := d.lastTs64
-	d.srTs64 = unwrapTo(rts, ref)
+	if d.haveTs {
+		d.srTs64 = unwrapTo(rts, d.lastTs64)
+	} else {
+		// no RTP packet seen yet: use the raw 32-bit value; the first
+		// frames unwrap from their own timestamp, so both share a
+		// consistent 64-bit timeline.
+		d.srTs64 = int64(rts)
+	}
 	return nil
 }
 
@@ -337,8 +343,11 @@ func spsDims(sps []byte) (w, h int, ok bool) {
 	if err != nil {
 		return 0, 0, false
 	}
+	if _, err = br.u(8); err != nil { // constraint_set flags
+		return 0, 0, false
+	}
 	if profile == 244 {
-		if _, err = br.u(8); err != nil {
+		if _, err = br.u(8); err != nil { // extra constraint bits (High 4:4:4)
 			return 0, 0, false
 		}
 	}
@@ -388,15 +397,13 @@ func spsDims(sps []byte) (w, h int, ok bool) {
 					if i >= 6 {
 						size = 64
 					}
-					for j := 0; j < size; j++ {
-						if j < 8 {
-							if _, err = br.u(7); err != nil {
-								return 0, 0, false
-							}
-						} else {
-							if _, err = br.ue(); err != nil {
-								return 0, 0, false
-							}
+					// scaling_list: first entry ue(v), rest se(v)
+					if _, err = br.ue(); err != nil {
+						return 0, 0, false
+					}
+					for j := 1; j < size; j++ {
+						if _, err = br.se(); err != nil {
+							return 0, 0, false
 						}
 					}
 				}
@@ -449,11 +456,13 @@ func spsDims(sps []byte) (w, h int, ok bool) {
 	if err != nil {
 		return 0, 0, false
 	}
-	h = (mu + 1) * 16
 	fmo, err := br.u(1)
 	if err != nil {
 		return 0, 0, false
 	}
+	// PicHeightInMbs counts macroblock *rows*; an interlaced coded picture
+	// is a field, so the frame height is twice it.
+	h = (mu + 1) * 16 * (2 - fmo)
 	if fmo == 0 {
 		if _, err = br.u(1); err != nil { // mb_adaptive_frame_field_flag
 			return 0, 0, false
@@ -495,7 +504,6 @@ func spsDims(sps []byte) (w, h int, ok bool) {
 		w -= (l + r) * unitX
 		h -= (t + bm) * unitY
 	}
-	h *= 2 - fmo
 	if w <= 0 || h <= 0 {
 		return 0, 0, false
 	}

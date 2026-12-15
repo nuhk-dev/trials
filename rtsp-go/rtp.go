@@ -38,7 +38,8 @@ func parseRTP(b []byte) (*rtpPacket, error) {
 		if len(b) < hdr+4 {
 			return nil, errors.New("short RTP extension")
 		}
-		hdr += 4 * int(binary.BigEndian.Uint16(b[hdr+2:hdr+4]))
+		// 4-byte extension header + length 32-bit words of data
+		hdr += 4 + 4*int(binary.BigEndian.Uint16(b[hdr+2:hdr+4]))
 	}
 	if hdr > len(b) {
 		return nil, errors.New("RTP header past end")
@@ -66,8 +67,9 @@ func firstSR(b []byte) (ntp uint64, rtpTS uint32, found bool, err error) {
 		if lt < 4 || lt > len(b) {
 			return 0, 0, false, errors.New("bad RTCP length")
 		}
+		// SR: 4 B header, 4 B SSRC, 8 B NTP, 4 B RTP timestamp (RFC 3550).
 		if b[1] == 200 && lt >= 24 {
-			return binary.BigEndian.Uint64(b[4:12]), binary.BigEndian.Uint32(b[12:16]), true, nil
+			return binary.BigEndian.Uint64(b[8:16]), binary.BigEndian.Uint32(b[16:20]), true, nil
 		}
 		b = b[lt:]
 	}

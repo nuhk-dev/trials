@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"log"
 	"net"
 	"sync"
@@ -104,6 +105,12 @@ func (q *sinkQ) close() {
 	q.closed = true
 	q.mu.Unlock()
 	q.cv.Broadcast()
+}
+
+func (q *sinkQ) isClosed() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.closed
 }
 
 // sinkWriter owns the recorder TCP connection for one camera session.
@@ -222,7 +229,7 @@ func (w *sinkWriter) dial() bool {
 		}
 		// recorder gone: drop queued frames, retry every second
 		w.q.drainAll()
-		if w.drain {
+		if w.drain || w.q.isClosed() {
 			return false
 		}
 		time.Sleep(time.Second)
@@ -238,38 +245,21 @@ func (w *sinkWriter) closeConn() {
 	w.open = false
 }
 
+// helloMsg is the H body. Field order: camera, epoch, width, height.
+type helloMsg struct {
+	Camera string `json:"camera"`
+	Epoch  int64  `json:"epoch"`
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
+}
+
 func (w *sinkWriter) hdrBody(width, height int) []byte {
-	return []byte(`{"camera":"` + jsonEscape(w.camera) +
-		`","epoch":` + itoa(w.epoch()) +
-		`,"width":` + itoa(int64(width)) +
-		`,"height":` + itoa(int64(height)) + `}`)
+	b, err := json.Marshal(helloMsg{Camera: w.camera, Epoch: w.epoch(), Width: width, Height: height})
+	if err != nil {
+		return nil
+	}
+	return b
 }
-
-func itoa(v int64) string {
-	if v == 0 {
-		return "0"
-	}
-	var b [24]byte
-	i := len(b)
-	neg := v < 0
-	u := uint64(v)
-	if neg {
-		u = -uint64(v)
-	}
-	for u > 0 {
-		i--
-		b[i] = byte('0' + u%10)
-		u /= 10
-	}
-	if neg {
-		i--
-		b[i] = '-'
-	}
-	return string(b[i:])
-}
-
-// jsonEscape is not used; kept simple: camera names are [a-z0-9-].
-func jsonEscape(s string) string { return s }
 
 func (w *sinkWriter) writeMsg(t byte, body []byte) {
 	if w.conn == nil {
@@ -278,10 +268,12 @@ func (w *sinkWriter) writeMsg(t byte, body []byte) {
 	if w.drain {
 		w.conn.SetWriteDeadline(w.dl)
 	}
+	// header and body must go through the same buffer: writing the header
+	// straight to the connection interleaves it with buffered bodies.
 	var hdr [5]byte
 	hdr[0] = t
 	binary.BigEndian.PutUint32(hdr[1:5], uint32(len(body)))
-	if _, err := w.conn.Write(hdr[:]); err != nil {
+	if _, err := w.bw.Write(hdr[:]); err != nil {
 		w.closeConn()
 		return
 	}

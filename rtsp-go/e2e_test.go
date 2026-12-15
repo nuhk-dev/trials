@@ -169,7 +169,7 @@ func TestEndToEnd(t *testing.T) {
 	if f2[0] != 0 {
 		t.Fatalf("second F flags %d", f2[0])
 	}
-	if pts := binary.BigEndian.Uint64(f2[1:9]); pts != 3600 {
+	if pts := binary.BigEndian.Uint64(f2[1:9]); pts != 36000 {
 		t.Fatalf("pts %d", pts)
 	}
 

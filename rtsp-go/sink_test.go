@@ -70,8 +70,11 @@ func newSinkServer(t *testing.T) *sinkServer {
 			}
 			go func(c net.Conn) {
 				defer c.Close()
-				h := make([]byte, 5)
 				for {
+					// h must not be reused across sends: the channel
+					// carries h[:1], and a reused buffer would be mutated
+					// by later reads before the test consumes the message.
+					h := make([]byte, 5)
 					if _, err := io.ReadFull(c, h); err != nil {
 						return
 					}
@@ -154,7 +157,8 @@ func TestSinkWriterProtocol(t *testing.T) {
 	// config change: C before F
 	cfgB := &cfgSnap{sps: []byte{9, 1}, pps: []byte{12, 255}, w: 32, h: 32}
 	q.push(outFrame{key: false, pts: 180, cfg: cfgB, nals: [][]byte{{1, 9}}, size: 13})
-	if c := srv.expect(t, 'C'); c[2] != 1 {
+	// C body: [2B sps len][sps][2B pps len][pps]; new SPS {9,1} at bytes 2..3.
+	if c := srv.expect(t, 'C'); c[3] != 1 {
 		t.Fatalf("C body %v", c)
 	}
 	srv.expect(t, 'F')

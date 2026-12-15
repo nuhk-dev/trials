@@ -106,7 +106,12 @@ func parseSDP(body []byte, descURL, contentBase, contentLoc string) (*sdpInfo, e
 					info.control = resolveURL(base, ctl)
 				}
 				for _, sp := range spropSets(fmtp) {
-					if b, e := base64.StdEncoding.DecodeString(sp); e == nil && len(b) > 0 {
+					b, e := base64.StdEncoding.DecodeString(sp)
+					if e != nil {
+						// some servers emit base64 without padding
+						b, e = base64.RawStdEncoding.DecodeString(sp)
+					}
+					if e == nil && len(b) > 0 {
 						info.sprop = append(info.sprop, b)
 					}
 				}
