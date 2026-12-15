@@ -621,7 +621,7 @@ class CameraConnection:
             return
         seg, self.seg = self.seg, None
         await self.flush_now(seg)
-        self.write_tail(seg, next_pts)
+        await self.write_tail(seg, next_pts)
         async with self.wlock:
             seg.finalize(self.pts_list)
         self.pts_list = []
@@ -641,12 +641,13 @@ class CameraConnection:
         durs.append(tail_pts - write[-1].pts)
         async with self.wlock:
             ok = await asyncio.to_thread(seg.write_fragment, write, durs)
-        if ok:
-            self.pts_list.extend(s.pts for s in write)
+            if ok:
+                self.pts_list.extend(s.pts for s in write)
         self.frag = self.frag[len(write):]  # refused frames are lost
         return ok
 
-    def write_tail(self, seg: SegmentWriter, next_pts: int | None) -> None:
+    async def write_tail(self, seg: SegmentWriter,
+                         next_pts: int | None) -> None:
         """Write the pending last sample with its final duration: the gap to
         the next frame when that frame follows it within 5 s with the same
         configuration, else the previous sample's duration (3600 if only)."""
@@ -662,8 +663,9 @@ class CameraConnection:
             dur = tail.pts - prev
         else:
             dur = DEFAULT_DUR
-        if seg.write_fragment([tail], [dur]):
-            self.pts_list.append(tail.pts)
+        async with self.wlock:
+            if seg.write_fragment([tail], [dur]):
+                self.pts_list.append(tail.pts)
 
     async def flush_loop(self) -> None:
         while not self.closed:
@@ -694,7 +696,7 @@ class CameraConnection:
             seg, self.seg = self.seg, None
             while True:
                 await self.flush_now(seg)
-                self.write_tail(seg, None)
+                await self.write_tail(seg, None)
                 async with self.wlock:
                     ok = seg.finalize(self.pts_list)
                 if ok:

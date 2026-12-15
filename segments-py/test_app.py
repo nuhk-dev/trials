@@ -373,7 +373,7 @@ def test_exact_durations_random_pts(tmp_path: Path) -> None:
         assert wait_for(lambda: srv.segs("cam18") != [])
         names = srv.segs("cam18")
         seen: list[bytes] = []
-        durs: list[tuple[int, int]] = []  # (pts, dur) per sample in file order
+        durs: list[int] = []  # per-sample durations in file order
         for name in names:
             buf = srv.read("cam18", name)
             for item in frags_of(buf):
@@ -381,14 +381,13 @@ def test_exact_durations_random_pts(tmp_path: Path) -> None:
                 for dur, size, _fl in item["frag"]["samples"]:
                     seen.append(item["payload"][pos:pos + size])
                     pos += size
-                    durs.append((item["frag"], dur))
+                    durs.append(dur)
         assert seen == [sample_au(p) for p in pts]
         # every sample's duration is the gap to the next recorded frame,
         # the last is the previous gap
         gaps = [pts[i + 1] - pts[i] for i in range(len(pts) - 1)]
-        flat = [d for _f, d in durs]
-        assert flat[:len(gaps)] == gaps
-        assert flat[-1] == gaps[-1]
+        assert durs[:len(gaps)] == gaps
+        assert durs[-1] == gaps[-1]
     finally:
         srv.stop()
 

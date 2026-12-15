@@ -23,7 +23,7 @@ def boxes(buf: bytes, start: int, end: int) -> list[Box]:
         assert pos + size <= end, f"truncated box {typ!r} at {pos}"
         out.append(Box(typ, pos, pos + size))
         pos += size
-    assert pos == end, f"trailing bytes at end of box region"
+    assert pos == end, "trailing bytes at end of box region"
     return out
 
 
