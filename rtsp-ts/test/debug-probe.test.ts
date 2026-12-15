@@ -57,6 +57,79 @@ test('probe sink buffering against a paused recorder', async () => {
   server.close();
 });
 
+function md5BigInt(s: string): string {
+  const M32 = 0xffffffffn;
+  const sh = [7n, 12n, 17n, 22n, 5n, 9n, 14n, 20n, 4n, 11n, 16n, 23n, 6n, 10n, 15n, 21n];
+  const rot = (x: bigint, n: bigint): bigint => ((x << n) | (x >> (32n - n))) & M32;
+  const k: bigint[] = [];
+  for (let i = 0; i < 64; i++) k.push(BigInt(Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296)));
+  const msg = Buffer.from(s, 'utf8');
+  const total = (((msg.length + 8) >> 6) + 1) << 6;
+  const buf = Buffer.alloc(total, 0);
+  msg.copy(buf, 0);
+  buf[msg.length] = 0x80;
+  buf.writeBigUInt64LE(BigInt(msg.length) * 8n, total - 8);
+  let a = 0x67452301n;
+  let b = 0xefcdab89n;
+  let c = 0x98badcfen;
+  let d = 0x10325476n;
+  const stateAfterBlocks: string[] = [];
+  for (let off = 0; off < total; off += 64) {
+    const m: bigint[] = [];
+    for (let i = 0; i < 16; i++) m.push(BigInt(buf.readUInt32LE(off + i * 4)));
+    let A = a;
+    let B = b;
+    let C = c;
+    let D = d;
+    for (let i = 0; i < 64; i++) {
+      let F = 0n;
+      let g = 0;
+      let r = 0;
+      if (i < 16) {
+        F = (B & C) | (~B & M32 & D);
+        g = i;
+        r = 0;
+      } else if (i < 32) {
+        F = (D & B) | (~D & M32 & C);
+        g = (5 * i + 1) % 16;
+        r = 1;
+      } else if (i < 48) {
+        F = B ^ C ^ D;
+        g = (3 * i + 5) % 16;
+        r = 2;
+      } else {
+        F = C ^ (B | (~D & M32));
+        g = (7 * i) % 16;
+        r = 3;
+      }
+      F = (F + A + k[i] + m[g]) & M32;
+      A = D;
+      D = C;
+      C = B;
+      B = (B + rot(F, sh[r])) & M32;
+    }
+    a = (a + A) & M32;
+    b = (b + B) & M32;
+    c = (c + C) & M32;
+    d = (d + D) & M32;
+    stateAfterBlocks.push(`${a.toString(16)} ${b.toString(16)} ${c.toString(16)} ${d.toString(16)}`);
+  }
+  const out = Buffer.alloc(16);
+  out.writeUInt32LE(Number(a & 0xffffffffn), 0);
+  out.writeUInt32LE(Number(b), 4);
+  out.writeUInt32LE(Number(c), 8);
+  out.writeUInt32LE(Number(d), 12);
+  console.log('PROBE md5-bigint-states', JSON.stringify(stateAfterBlocks));
+  return out.toString('hex');
+}
+
+test('probe md5 bigint ground truth', () => {
+  const digits80 = '12345678901234567890123456789012345678901234567890123456789012345678901234567890';
+  console.log('PROBE bigint-empty', md5BigInt(''));
+  console.log('PROBE bigint-abc', md5BigInt('abc'));
+  console.log('PROBE bigint-digits80 len', digits80.length, md5BigInt(digits80));
+});
+
 test('probe md5 on varied inputs', () => {
   const cases = [
     '12345678901234567890123456789012345678901234567890123456789012345678901234567890',

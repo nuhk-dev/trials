@@ -114,25 +114,28 @@ test('slow recorder: >8 MB queued drops frames until a keyframe fits', async () 
   sink.setDims(16, 16);
   sink.setConfig(Buffer.from([1]), Buffer.from([2]));
   const big = Buffer.alloc(4 * 1024 * 1024, 7);
-  assert.equal(sink.sendFrame(true, 0, [big]), true);
-  let i = 1;
-  for (; sink.waitingBytes() <= 8 * 1024 * 1024 && i < 100; i++) {
-    sink.sendFrame(i % 50 === 0, i * 3600, [big]);
+  try {
+    assert.equal(sink.sendFrame(true, 0, [big]), true);
+    let i = 1;
+    for (; sink.waitingBytes() <= 8 * 1024 * 1024 && i < 100; i++) {
+      sink.sendFrame(i % 50 === 0, i * 3600, [big]);
+    }
+    assert.ok(i < 100, 'the queue grew past 8 MB');
+    // Over the limit: frames are dropped (queued and incoming).
+    assert.equal(sink.sendFrame(false, 1000, [big]), false);
+    // The recorder starts consuming: now a keyframe fits.
+    peer.s?.on('data', () => {});
+    peer.s?.resume();
+    for (let w = 0; w < 200 && sink.waitingBytes() > 8 * 1024 * 1024; w++) {
+      await new Promise((res) => setTimeout(res, 20));
+    }
+    assert.ok(sink.waitingBytes() <= 8 * 1024 * 1024, 'the recorder drained below the limit');
+    assert.equal(sink.sendFrame(false, 1001, [big]), false, 'non-key frames wait for a keyframe');
+    assert.equal(sink.sendFrame(true, 1002, [big]), true, 'a keyframe that fits is passed');
+    assert.equal(sink.sendFrame(false, 1003, [big]), true, 'after a passing keyframe, frames pass again');
+  } finally {
+    sink.close();
+    peer.s?.destroy();
+    server.close();
   }
-  assert.ok(i < 100, 'the queue grew past 8 MB');
-  // Over the limit: frames are dropped (queued and incoming).
-  assert.equal(sink.sendFrame(false, 1000, [big]), false);
-  // The recorder starts consuming: now a keyframe fits.
-  peer.s?.on('data', () => {});
-  peer.s?.resume();
-  for (let w = 0; w < 200 && sink.waitingBytes() > 8 * 1024 * 1024; w++) {
-    await new Promise((res) => setTimeout(res, 20));
-  }
-  assert.ok(sink.waitingBytes() <= 8 * 1024 * 1024, 'the recorder drained below the limit');
-  assert.equal(sink.sendFrame(false, 1001, [big]), false, 'non-key frames wait for a keyframe');
-  assert.equal(sink.sendFrame(true, 1002, [big]), true, 'a keyframe that fits is passed');
-  assert.equal(sink.sendFrame(false, 1003, [big]), true, 'after a passing keyframe, frames pass again');
-  sink.close();
-  peer.s?.destroy();
-  server.close();
 });
