@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import time
 from pathlib import Path
 
@@ -332,5 +333,91 @@ def test_no_frames_before_keyframe(tmp_path: Path) -> None:
                         [seg_name(EPOCH, 7200, 10800, 3600)])
         buf = srv.read("cam16", srv.segs("cam16")[0])
         assert samples_of(buf) == [sample_au(7200), sample_au(10800)]
+    finally:
+        srv.stop()
+
+
+def test_cut_at_keyframes_25fps(tmp_path: Path) -> None:
+    # 175 frames, key every 25: cut at the first key >= 2 s into a segment
+    srv = Server(tmp_path)
+    srv.start()
+    try:
+        c = open_stream(srv, "cam17")
+        pts = [i * 3600 for i in range(175)]
+        c.sendall(b"".join(frame(p, i % 25 == 0) for i, p in enumerate(pts)))
+        c.close()
+        want = [f"{EPOCH:013d}-2000.mp4", f"{EPOCH + 2000:013d}-2000.mp4",
+                f"{EPOCH + 4000:013d}-2000.mp4", f"{EPOCH + 6000:013d}-1000.mp4"]
+        assert wait_for(lambda: srv.segs("cam17") == want)
+        seen: list[bytes] = []
+        for name in want:
+            seen += samples_of(srv.read("cam17", name))
+        assert seen == [sample_au(p) for p in pts]
+    finally:
+        srv.stop()
+
+
+def test_exact_durations_random_pts(tmp_path: Path) -> None:
+    # per-sample durations must be the exact pts gap to the next frame
+    rnd = random.Random(7)
+    pts = [123456789]
+    for _ in range(59):
+        pts.append(pts[-1] + rnd.choice([3600, 3000, 3003, 4500]))
+    srv = Server(tmp_path)
+    srv.start()
+    try:
+        c = open_stream(srv, "cam18")
+        c.sendall(b"".join(frame(p, i % 25 == 0)
+                           for i, p in enumerate(pts)))
+        c.close()
+        assert wait_for(lambda: srv.segs("cam18") != [])
+        names = srv.segs("cam18")
+        seen: list[bytes] = []
+        durs: list[tuple[int, int]] = []  # (pts, dur) per sample in file order
+        for name in names:
+            buf = srv.read("cam18", name)
+            for item in frags_of(buf):
+                pos = 0
+                for dur, size, _fl in item["frag"]["samples"]:
+                    seen.append(item["payload"][pos:pos + size])
+                    pos += size
+                    durs.append((item["frag"], dur))
+        assert seen == [sample_au(p) for p in pts]
+        # every sample's duration is the gap to the next recorded frame,
+        # the last is the previous gap
+        gaps = [pts[i + 1] - pts[i] for i in range(len(pts) - 1)]
+        flat = [d for _f, d in durs]
+        assert flat[:len(gaps)] == gaps
+        assert flat[-1] == gaps[-1]
+    finally:
+        srv.stop()
+
+
+def test_realtime_kill(tmp_path: Path) -> None:
+    # stream 25 fps in real time, keyframe each second, SIGKILL mid-stream
+    srv = Server(tmp_path)
+    srv.start()
+    pts = [i * 3600 for i in range(25 * 3)]
+    try:
+        c = open_stream(srv, "cam19")
+        t_send: dict[int, float] = {}
+        for i, p in enumerate(pts[:60]):
+            c.sendall(frame(p, i % 25 == 0))
+            t_send[p] = time.time()
+            time.sleep(0.04)
+        srv.kill()
+        srv.start()  # restart; recovery within 10 s of listening
+        assert srv.files("cam19") == srv.segs("cam19")  # no dot files
+        seen: list[bytes] = []
+        for name in srv.segs("cam19"):
+            seen += samples_of(srv.read("cam19", name))
+        must = [p for p, t in t_send.items() if time.time() - t > 1.0]
+        assert len(must) >= 40
+        expected = [sample_au(p) for p in sorted(must)]
+        assert seen[:len(expected)] == expected
+        # a frame whose next had not arrived may be lost: seen is a prefix
+        all_sent = [sample_au(p) for p in pts[:60]]
+        assert all_sent[:len(seen)] == seen
+        assert len(seen) >= len(expected)
     finally:
         srv.stop()
