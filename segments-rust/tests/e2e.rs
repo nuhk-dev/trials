@@ -264,9 +264,9 @@ fn check_segment_common(seg: &[u8]) {
     let avc1 = deep(seg, &["moov", "trak", "mdia", "minf", "stbl", "stsd", "avc1"]).unwrap();
     assert_eq!(u16::from_be_bytes([avc1[24], avc1[25]]), 640, "avc1 width");
     assert_eq!(u16::from_be_bytes([avc1[26], avc1[27]]), 480, "avc1 height");
-    let avcc = &avc1[80..];
+    let avcc = &avc1[78..];
     assert_eq!(&avcc[4..8], b"avcC", "avcC tag");
-    assert_eq!(be32(avcc, 0) as usize + 80, avc1.len(), "avcC is the rest of avc1");
+    assert_eq!(be32(avcc, 0) as usize + 78, avc1.len(), "avcC is the rest of avc1");
     assert_eq!(avcc[8], 1, "avcC version");
     assert_eq!(&avcc[9..12], &SPS[1..4], "avcC sps profile bytes");
     assert_eq!(avcc[12], 0xFF);
@@ -317,7 +317,7 @@ fn full_check(b: &[u8], name: &str, epoch: u64, w: u32, h: u32, sps: &[u8], pps:
     let avc1 = deep(b, &["moov", "trak", "mdia", "minf", "stbl", "stsd", "avc1"]).unwrap();
     assert_eq!(u16::from_be_bytes([avc1[24], avc1[25]]), w as u16, "avc1 w");
     assert_eq!(u16::from_be_bytes([avc1[26], avc1[27]]), h as u16, "avc1 h");
-    let avcc = &avc1[80..];
+    let avcc = &avc1[78..];
     assert_eq!(&avcc[4..8], b"avcC", "avcC");
     assert_eq!(avcc[8], 1, "avcC version 1");
     assert_eq!(avcc[12], 0xFF, "4-byte NAL lengths");

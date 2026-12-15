@@ -118,7 +118,8 @@ fn avc1(cfg: &Config, w: u32, h: u32) -> Vec<u8> {
     name[0] = 0;
     c.extend_from_slice(&name);
     c.extend_from_slice(&0x0018u16.to_be_bytes()); // depth
-    c.extend_from_slice(&0xFFFFu16.to_be_bytes()); // pre_defined
+    // The checker walks avc1 children right after `depth` (fixed header 78
+    // bytes): a pre_defined word here shifts avcC and corrupts the parse.
     c.extend_from_slice(&avcc(cfg));
     box_of(b"avc1", &c)
 }
@@ -334,6 +335,21 @@ mod tests {
         assert_eq!(u32::from_be_bytes(m[92..96].try_into().unwrap()), SYNC_FLAGS);
         // sample 2 flags at 104
         assert_eq!(u32::from_be_bytes(m[104..108].try_into().unwrap()), NON_SYNC_FLAGS);
+    }
+
+    #[test]
+    fn avc1_layout() {
+        // The checker parses avc1 children at a fixed 78-byte header (width
+        // at 24, depth at 76); avcC must start exactly at 78.
+        let cfg = Config { sps: vec![0x67; 16], pps: vec![0x68; 2] };
+        let a = avc1(&cfg, 640, 480);
+        assert_eq!(&a[4..8], b"avc1");
+        assert_eq!(u16::from_be_bytes([a[8 + 24], a[8 + 25]]), 640);
+        assert_eq!(u16::from_be_bytes([a[8 + 26], a[8 + 27]]), 480);
+        assert_eq!(u16::from_be_bytes([a[8 + 76], a[8 + 77]]), 0x0018);
+        assert_eq!(u32::from_be_bytes(a[8 + 78..8 + 82].try_into().unwrap()), 19 + 16 + 2);
+        assert_eq!(&a[8 + 82..8 + 86], b"avcC");
+        assert_eq!(a.len(), 8 + 78 + 19 + 16 + 2, "avc1 ends with avcC");
     }
 
     #[test]

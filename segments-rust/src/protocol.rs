@@ -121,23 +121,24 @@ impl Reader {
         }
     }
 
-    /// Drain the receive side (bounded) and half-close the write side before
-    /// the socket is dropped. Closing with unread data pending makes the
-    /// kernel send RST, and the client's next write then fails with EPIPE;
-    /// after draining, close sends FIN and the client sees a clean end.
+    /// Drain the receive side (up to the 4 MiB protocol limit, until the
+    /// socket goes quiet) and half-close the write side before the socket is
+    /// dropped. Closing with unread data pending makes the kernel send RST,
+    /// and the client's next write then fails with EPIPE; after a full
+    /// drain, close sends FIN and the client sees a clean end.
     pub fn drain(&mut self) {
         self.r
             .get_ref()
-            .set_read_timeout(Some(Duration::from_millis(50)))
+            .set_read_timeout(Some(Duration::from_millis(100)))
             .ok();
         let mut buf = [0u8; 8192];
         let mut total = 0usize;
-        while total < (1 << 18) {
+        while total < MAX_BODY {
             match self.r.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => total += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(_) => break, // quiet socket (timed out) or dead: done
             }
         }
         self.r.get_ref().shutdown(std::net::Shutdown::Write).ok();

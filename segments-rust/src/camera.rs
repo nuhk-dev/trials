@@ -1,5 +1,5 @@
 //! Per-camera live recording: every frame is appended to a journal file
-//! (fsynced at least every 1.5 s) before it is acknowledged; segments are
+//! (fsynced at least every 1 s) before it is acknowledged; segments are
 //! built from the journal, fsynced, then renamed to their final name, and
 //! only then the journal is shrunk. Replay of the journal after a crash uses
 //! the same core state machine, so recovery produces the same segment files.
@@ -78,7 +78,7 @@ impl Live {
             return Err(e);
         }
         self.jlen += rec.len() as u64;
-        if self.fsync_at.elapsed() >= Duration::from_millis(1500) {
+        if self.fsync_at.elapsed() >= Duration::from_millis(1000) {
             self.jfile.sync_all()?;
             self.fsync_at = Instant::now();
         }
