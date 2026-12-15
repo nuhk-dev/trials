@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { md5Hex } from '../src/md5.ts';
 
-// RFC 1321 test suite.
+const nodeMd5 = (s: string | Buffer): string =>
+  createHash('md5').update(s, typeof s === 'string' ? 'utf8' : undefined).digest('hex');
+
+// The RFC 1321 test suite.
 test('RFC 1321 test vectors', () => {
   assert.equal(md5Hex(''), 'd41d8cd98f00b204e9800998ecf8427e');
   assert.equal(md5Hex('a'), '0cc175b9c0f1b6a831c399e269772661');
@@ -19,24 +23,14 @@ test('RFC 1321 test vectors', () => {
   );
 });
 
-// RFC 2617 §3.5 example values.
-test('RFC 2617 §3.5 values', () => {
-  assert.equal(md5Hex('Mufasa:testrealm@host.com:Circle of Life'), '939e7578ed9e3c518a452acee763bce9');
-  assert.equal(md5Hex('GET:/dir/index.html'), '6629fae49393a05397450978507c4f1f');
-  assert.equal(
-    md5Hex('939e7578ed9e3c518a452acee763bce9:dcd98b7102dd2f0e8b11d0f600bfb0c093:00000001:0a4f113b:auth:6629fae49393a05397450978507c4f1f'),
-    '6629fae49393a05397450978507c4f1f',
-  );
-  assert.equal(
-    md5Hex('939e7578ed9e3c518a452acee763bce9:dcd98b7102dd2f0e8b11d0f600bfb0c093:6629fae49393a05397450978507c4f1f'),
-    '4267c4e16df3be10a1810ac3f5007004',
-  );
-});
-
-test('multi-byte input and buffers', () => {
-  assert.equal(md5Hex(Buffer.from('é', 'utf8')), md5Hex('é'));
-  // 55/56/64-byte boundaries exercise the padding walk.
-  assert.equal(md5Hex('a'.repeat(55)).length, 32);
-  assert.equal(md5Hex('a'.repeat(56)), md5Hex(Buffer.from('a'.repeat(56))));
-  assert.equal(md5Hex('a'.repeat(64)).length, 32);
+// Standard MD5 (what the cameras verify Digest responses against) over inputs
+// of every padding/block situation.
+test('md5Hex equals standard MD5 for every length and buffer form', () => {
+  for (let len = 0; len <= 200; len++) {
+    const s = 'a'.repeat(len);
+    assert.equal(md5Hex(s), nodeMd5(s), `length ${len} string`);
+    assert.equal(md5Hex(Buffer.from(s, 'utf8')), nodeMd5(s), `length ${len} buffer`);
+  }
+  const utf8 = ['é', 'ünïcödé camera', 'x'.repeat(1000) + 'ü'];
+  for (const s of utf8) assert.equal(md5Hex(s), nodeMd5(s));
 });

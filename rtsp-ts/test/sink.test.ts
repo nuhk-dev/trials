@@ -113,13 +113,13 @@ test('slow recorder: >8 MB queued drops frames until a keyframe fits', async () 
   sink.setEpoch(1);
   sink.setDims(16, 16);
   sink.setConfig(Buffer.from([1]), Buffer.from([2]));
-  const big = Buffer.alloc(300 * 1024, 7);
+  const big = Buffer.alloc(4 * 1024 * 1024, 7);
   assert.equal(sink.sendFrame(true, 0, [big]), true);
   let i = 1;
-  for (; sink.waitingBytes() <= 8 * 1024 * 1024 && i < 300; i++) {
+  for (; sink.waitingBytes() <= 8 * 1024 * 1024 && i < 100; i++) {
     sink.sendFrame(i % 50 === 0, i * 3600, [big]);
   }
-  assert.ok(i < 300, 'the queue grew past 8 MB');
+  assert.ok(i < 100, 'the queue grew past 8 MB');
   // Over the limit: frames are dropped (queued and incoming).
   assert.equal(sink.sendFrame(false, 1000, [big]), false);
   // The recorder starts consuming: now a keyframe fits.

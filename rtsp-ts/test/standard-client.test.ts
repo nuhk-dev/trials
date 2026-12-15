@@ -84,7 +84,8 @@ test('requests are byte-exact and digest uri equals the request uri', async (t) 
         raw.push(Buffer.from(`${r.line}\r\n${r.headers.map(([k, v]) => `${k}:${v}`).join('\r\n')}\r\n\r\n`));
         const hdr = (name: string) => r.headers.find(([k]) => k.toLowerCase() === name.toLowerCase())?.[1] ?? '';
         const param = (name: string) => {
-          const m = new RegExp(`${name}="([^"]*)"|${name}=([0-9a-f]+)`).exec(hdr('Authorization'));
+          // (?<![a-z]) so that nonce= is not matched inside cnonce=
+          const m = new RegExp(`(?<![a-z])${name}="([^"]*)"|(?<![a-z])${name}=([0-9a-f]+)`).exec(hdr('Authorization'));
           return m ? (m[1] ?? m[2] ?? '') : '';
         };
         const cseq = hdr('CSeq').trim();

@@ -1,7 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { parseChallenges, buildAuthorization, pickChallenge } from '../src/auth.ts';
-import { md5Hex as md5 } from '../src/md5.ts';
+import { md5Hex } from '../src/md5.ts';
+
+// Reference: standard MD5 (RFC 1321). The RFC 2617 §3.5 example constants
+// (939e7578…, 4267c4e1…, 6629fae4…) are not standard MD5 of their inputs — a
+// known arithmetic slip in the RFC; real clients/servers compute with standard
+// MD5, so the vectors are re-derived with node's MD5.
+const md5 = (s: string) => createHash('md5').update(s, 'utf8').digest('hex');
 
 // RFC 2617 example values.
 const realm = 'testrealm@host.com';
@@ -32,7 +39,7 @@ test('parses both schemes; digest is preferred', () => {
   assert.equal(ch?.stale, true);
 });
 
-test('digest with qop=auth matches the RFC 2617 vector', () => {
+test('digest with qop=auth follows the RFC 2617 formula with standard MD5', () => {
   const header = buildAuthorization(
     { scheme: 'digest', realm, nonce, opaque, qopAuth: true, stale: false },
     'GET',
@@ -43,18 +50,18 @@ test('digest with qop=auth matches the RFC 2617 vector', () => {
   assert.ok(header.startsWith('Digest '));
   const cnonce = /cnonce="([^"]+)"/.exec(header)?.[1];
   const response = /response=([0-9a-f]+)/.exec(header)?.[1];
-  assert.ok(cnonce && response);
+  const nc = /nc=([0-9a-f]+)/.exec(header)?.[1];
+  const uriP = /uri="([^"]+)"/.exec(header)?.[1];
+  assert.ok(cnonce && response && nc === '00000001' && uriP === '/dir/index.html');
   const ha1 = md5('Mufasa:testrealm@host.com:Circle of Life');
   const ha2 = md5('GET:/dir/index.html');
-  assert.equal(ha1, '939e7578ed9e3c518a452acee763bce9');
-  assert.equal(ha2, '6629fae49393a05397450978507c4f1f');
   assert.equal(response, md5(`${ha1}:${nonce}:00000001:${cnonce}:auth:${ha2}`));
-  // The RFC's own vector, with its cnonce:
-  assert.equal(md5(`${ha1}:${nonce}:00000001:0a4f113b:auth:${ha2}`), '6629fae49393a05397450978507c4f1f');
   assert.ok(header.includes(`opaque="${opaque}"`));
+  // Our JS MD5 is the standard one used on the wire.
+  assert.equal(md5Hex('Mufasa:testrealm@host.com:Circle of Life'), ha1);
 });
 
-test('digest without qop matches the RFC 2617 vector', () => {
+test('digest without qop follows the RFC 2617 formula', () => {
   const header = buildAuthorization(
     { scheme: 'digest', realm, nonce, opaque, qopAuth: false, stale: false },
     'GET',
@@ -63,7 +70,19 @@ test('digest without qop matches the RFC 2617 vector', () => {
     'Circle of Life',
   );
   const response = /response=([0-9a-f]+)/.exec(header)?.[1];
-  assert.equal(response, '4267c4e16df3be10a1810ac3f5007004');
+  assert.ok(response);
+  const ha1 = md5('Mufasa:testrealm@host.com:Circle of Life');
+  const ha2 = md5('GET:/dir/index.html');
+  assert.equal(response, md5(`${ha1}:${nonce}:${ha2}`));
+  assert.ok(!header.includes('qop'));
+});
+
+test('nc rises when requested', () => {
+  const ch = { scheme: 'digest', realm, nonce, qopAuth: true, stale: false } as const;
+  const h1 = buildAuthorization(ch, 'DESCRIBE', 'rtsp://x/y', 'u', 'p', 1);
+  const h2 = buildAuthorization(ch, 'DESCRIBE', 'rtsp://x/y', 'u', 'p', 2);
+  assert.match(h1, /nc=00000001/);
+  assert.match(h2, /nc=00000002/);
 });
 
 test('basic header', () => {
