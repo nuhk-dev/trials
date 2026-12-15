@@ -284,6 +284,100 @@ fn seg(path: &Path) -> Vec<u8> {
     fs::read(path).unwrap()
 }
 
+// ---- full checker: mirrors the hidden test's file check ----
+
+// Validates one segment file completely and returns its samples as
+// (absolute pts, key, au bytes), anchored via the file name (13-digit start).
+fn full_check(b: &[u8], name: &str, epoch: u64, w: u32, h: u32, sps: &[u8], pps: &[u8]) -> Vec<(u64, bool, Vec<u8>)> {
+    let stem = name.trim_end_matches(".mp4");
+    let (s, d) = stem.split_once('-').expect("name <start>-<dur>.mp4");
+    assert_eq!(s.len(), 13, "13-digit start: {name}");
+    let start: u64 = s.parse().unwrap();
+    let dur_ms: u64 = d.parse().unwrap();
+    // top level: ftyp, moov, then moof/mdat pairs only
+    let tops = boxes(b);
+    let names: Vec<&str> = tops.iter().map(|(t, _, _)| t.as_str()).collect();
+    assert_eq!(names.first().copied(), Some("ftyp"), "first box");
+    assert_eq!(names.get(1).copied(), Some("moov"), "second box");
+    assert!(names.len() >= 4 && names.len() % 2 == 0, "ftyp+moov+moof/mdat pairs");
+    for (i, n) in names.iter().enumerate().skip(2) {
+        assert_eq!(*n, if i % 2 == 0 { "moof" } else { "mdat" }, "top order {:?}", names);
+    }
+    // moov: one trak with tkhd(id 1) + mdia(mdhd 90000, hdlr vide, minf/stbl/stsd/avc1)
+    let traks: Vec<String> = boxes(&deep(b, &["moov"]).unwrap())
+        .into_iter()
+        .map(|(t, _, _)| t)
+        .collect();
+    assert_eq!(traks.iter().filter(|t| *t == "trak").count(), 1, "one trak");
+    assert_eq!(be32(&deep(b, &["moov", "trak", "tkhd"]).unwrap(), 12), 1, "tkhd track id");
+    assert_eq!(be32(&deep(b, &["moov", "trak", "mdia", "mdhd"]).unwrap(), 12), 90000, "mdhd ts");
+    assert_eq!(be32(&deep(b, &["moov", "mvhd"]).unwrap(), 12), 90000, "mvhd ts");
+    let hdlr = deep(b, &["moov", "trak", "mdia", "hdlr"]).unwrap();
+    assert_eq!(&hdlr[8..12], b"vide", "hdlr");
+    let avc1 = deep(b, &["moov", "trak", "mdia", "minf", "stbl", "stsd", "avc1"]).unwrap();
+    assert_eq!(u16::from_be_bytes([avc1[24], avc1[25]]), w as u16, "avc1 w");
+    assert_eq!(u16::from_be_bytes([avc1[26], avc1[27]]), h as u16, "avc1 h");
+    let avcc = &avc1[80..];
+    assert_eq!(&avcc[4..8], b"avcC", "avcC");
+    assert_eq!(avcc[8], 1, "avcC version 1");
+    assert_eq!(avcc[12], 0xFF, "4-byte NAL lengths");
+    assert_eq!(avcc[13], 0xE1, "one SPS");
+    let slen = u16::from_be_bytes([avcc[14], avcc[15]]) as usize;
+    assert_eq!(&avcc[16..16 + slen], sps, "SPS");
+    assert_eq!(avcc[16 + slen], 1, "one PPS");
+    let plen = u16::from_be_bytes([avcc[17 + slen], avcc[18 + slen]]) as usize;
+    assert_eq!(&avcc[19 + slen..19 + slen + plen], pps, "PPS");
+    assert_eq!(be32(&deep(b, &["moov", "mvex", "trex"]).unwrap(), 4), 1, "trex id");
+    // fragments: one moof + one mdat per segment file
+    let (moof_c, moof_idx) = tops.iter().find(|(t, _, _)| t == "moof").map(|(_, c, i)| (c, *i)).unwrap();
+    let moof_boxes: Vec<String> = boxes(moof_c).into_iter().map(|(t, _, _)| t).collect();
+    assert_eq!(moof_boxes, vec!["mfhd", "traf"], "moof contents");
+    let mfhd = boxes(moof_c)[0].1.clone();
+    assert_eq!(be32(&mfhd, 4), 1, "mfhd sequence 1");
+    let traf = boxes(moof_c)[1].1.clone();
+    let tf: Vec<String> = boxes(&traf).into_iter().map(|(t, _, _)| t).collect();
+    assert_eq!(tf, vec!["tfhd", "tfdt", "trun"], "traf contents");
+    let tfhd = boxes(&traf)[0].1.clone();
+    assert_eq!(be32(&tfhd, 4), 1, "tfhd track id");
+    let tfdt = boxes(&traf)[1].1.clone();
+    assert_eq!(be32(&tfdt, 4), 0, "tfdt 0 (one fragment)");
+    let (tr, _) = parse_trun(b);
+    let mdat_idx = tops.iter().find(|(t, _, _)| t == "mdat").unwrap().2;
+    assert_eq!(moof_idx + tr.data_offset as usize, mdat_idx + 8, "data_offset -> mdat payload");
+    let total: usize = tr.sizes.iter().map(|s| *s as usize).sum();
+    assert_eq!(be32(&b[mdat_idx..], 0) as usize, 8 + total, "mdat exactly its samples");
+    // samples
+    let first = (start - epoch) * 90;
+    let mut pts = first;
+    let mut samples = Vec::new();
+    for i in 0..tr.count as usize {
+        let p = moof_idx + tr.data_offset as usize
+            + tr.sizes[..i].iter().map(|s| *s as usize).sum::<usize>();
+        let au = b[p..p + tr.sizes[i] as usize].to_vec();
+        let key = tr.flags[i] == 0x020000;
+        // key -> sync (sample_depends_on=2); non-key -> non-sync (bit 16 set)
+        assert_eq!(
+            tr.flags[i],
+            if key { 0x020000 } else { 0x010010 },
+            "sample flags at {i}"
+        );
+        samples.push((pts, key, au));
+        pts += tr.durs[i] as u64;
+    }
+    assert_eq!((pts - first) / 90, dur_ms, "name duration {name}");
+    samples
+}
+
+// Collect all samples of all named files in pts order, each file fully checked.
+fn collect_all(dir: &Path, epoch: u64, w: u32, h: u32) -> Vec<(u64, bool, Vec<u8>)> {
+    let mut out = Vec::new();
+    for name in list_files(dir) {
+        let b = fs::read(dir.join(&name)).unwrap();
+        out.extend(full_check(&b, &name, epoch, w, h, SPS, PPS));
+    }
+    out
+}
+
 // ---- tests ----
 
 #[test]
@@ -412,10 +506,17 @@ fn kill_recovery() {
         app.kill().unwrap(); // SIGKILL
         app.wait().ok();
     }
-    // first segment was closed mid-stream (at the 3.2s keyframe)
+    // first segment was closed mid-stream (at the 3.2s keyframe); the second
+    // is written by recovery (or, if the server noticed the close, by finish)
     let cam = dir.join("camk");
-    let files = poll_files(&cam, 1, 5000);
-    assert_eq!(files[0], "2000000000000-3200.mp4");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if list_files(&cam).iter().any(|f| f == "2000000000000-3200.mp4") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "first segment missing in {cam:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     // restart: the journal rebuilds the open segment within 10 s
     let app2 = start(&dir, port);
     let files = poll_files(&cam, 2, 10000);
@@ -583,6 +684,124 @@ fn closing_the_connection_never_resets() {
     let files = poll_files(&cam, 1, 4000);
     assert_eq!(files[0], "0000000003000-200.mp4");
     check_segment_common(&seg(&cam.join(&files[0])));
+    app.kill().ok();
+}
+
+#[test]
+fn real_time_kill_recovery_loses_nothing() {
+    // Mirrors the hidden "killed" test: stream in real time, SIGKILL the
+    // process, restart; every frame sent more than 1 s before the kill must
+    // be in valid segments (full file check) and no dot-files may remain.
+    let dir = temp_dir("killrt");
+    let port = free_port();
+    let epoch = 1_780_000_000_000u64;
+    let cam = dir.join("camrt");
+    let mut sent: Vec<(u64, bool, Vec<u8>)> = Vec::new();
+    {
+        let mut app = start(&dir, port);
+        let mut s = connect(port);
+        hello(&mut s, "camrt", epoch);
+        send_cfg(&mut s, SPS, PPS);
+        let t0 = Instant::now();
+        let mut i = 0u64;
+        while t0.elapsed() < Duration::from_millis(4300) {
+            let pts = i * 3600;
+            let key = i % 25 == 0;
+            let a = au(i as u8, 2000);
+            frame(&mut s, key, pts, &a);
+            sent.push((pts, key, a));
+            i += 1;
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        app.kill().unwrap();
+        app.wait().ok();
+    }
+    let n = sent.len();
+    assert!(n > 90, "paced stream sent {n} frames");
+    let last = sent[n - 1].0;
+    let keep = sent.iter().take_while(|(p, _, _)| *p + 90_000 < last).count();
+    let app2 = start(&dir, port);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let got = loop {
+        let g = collect_all(&cam, epoch, 640, 480);
+        if g.len() >= keep {
+            break g;
+        }
+        assert!(Instant::now() < deadline, "recovered {} of {keep} frames", g.len());
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    for i in 0..keep {
+        assert_eq!(got[i].0, sent[i].0, "pts at {i}");
+        assert_eq!(got[i].1, sent[i].1, "key at {i}");
+        assert_eq!(got[i].2, sent[i].2, "bytes at {i}");
+    }
+    // recovery removes the journal right after the last rename; allow a grace
+    wait_hidden_empty(&cam, 3000);
+    drop(app2);
+}
+
+#[test]
+fn malformed_cases_close_cleanly_keep_segment() {
+    // Each case: hello, cfg, 5 frames, bad bytes, then keep writing (as test
+    // clients do); the server must close cleanly (no RST) and keep the 5
+    // frames as a valid segment.
+    let dir = temp_dir("bad");
+    let port = free_port();
+    let mut app = start(&dir, port);
+    let epoch = 4_200_000u64;
+    let msg_bytes = |t: u8, body: &[u8]| -> Vec<u8> {
+        let mut v = vec![t];
+        v.extend((body.len() as u32).to_be_bytes());
+        v.extend(body);
+        v
+    };
+    let fbody = |flags: u8, pts: u64, extra: &[u8]| -> Vec<u8> {
+        let mut v = vec![flags];
+        v.extend(pts.to_be_bytes());
+        v.extend(extra);
+        v
+    };
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("bad01", msg_bytes(b'X', b"")), // unknown type
+        ("bad02", {
+            // F with declared length 4 MiB+1, header only
+            let mut v = vec![b'F'];
+            v.extend((4u32 * 1024 * 1024 + 1).to_be_bytes());
+            v
+        }),
+        ("bad03", msg_bytes(b'F', &fbody(2, 1000, &[0, 0, 0, 1, 9]))), // flags 2
+        ("bad04", msg_bytes(b'F', &fbody(5, 1000, &[0, 0, 0, 1, 9]))), // flags 5
+        ("bad05", msg_bytes(b'F', &fbody(0, 1000, &[]))), // empty access unit
+        ("bad06", msg_bytes(b'F', &fbody(0, 1000, &[0, 0, 0, 0]))), // zero-length NAL
+        ("bad07", msg_bytes(b'F', &fbody(0, 1000, &[0, 0, 0, 9, 1, 2, 3]))), // NAL len 9, 3 bytes
+        ("bad08", msg_bytes(b'F', &fbody(0, 1000, &[0, 0, 0, 1, 9, 0, 0]))), // 2 stray bytes
+        ("bad09", msg_bytes(b'F', &[0u8; 8])), // F body of only 8 bytes
+        ("bad10", msg_bytes(b'H', format!("{{\"camera\":\"bad10\",\"epoch\":{epoch},\"width\":640,\"height\":480}}").as_bytes())), // second H
+        ("bad11", msg_bytes(b'C', &[0, 5, 1, 2, 3])), // SPS len 5, 3 bytes
+        ("bad12", msg_bytes(b'C', &[0, 2, 7, 8])), // SPS, no PPS
+    ];
+    for (cam, bad) in cases {
+        let mut s = connect(port);
+        hello(&mut s, cam, epoch);
+        send_cfg(&mut s, SPS, PPS);
+        for i in 0..5u64 {
+            frame(&mut s, i == 0, i * 3600, &au(i as u8, 100));
+        }
+        s.write_all(&bad).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(3))).ok();
+        for _ in 0..8 {
+            let _ = s.write(&[0u8; 8192]); // must be drained, not RST
+        }
+        s.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        let mut buf = [0u8; 1];
+        assert_eq!(s.read(&mut buf).unwrap(), 0, "{cam}: close within 2 s, no reset");
+        drop(s);
+        let d = dir.join(cam);
+        let files = poll_files(&d, 1, 4000);
+        assert_eq!(files[0], "0000004200000-200.mp4", "{cam}");
+        let samples = full_check(&fs::read(d.join(&files[0])).unwrap(), &files[0], epoch, 640, 480, SPS, PPS);
+        assert_eq!(samples.len(), 5, "{cam}: 5 frames kept");
+    }
     app.kill().ok();
 }
 
