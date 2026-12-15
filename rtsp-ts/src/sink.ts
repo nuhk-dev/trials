@@ -45,6 +45,12 @@ function withHeader(type: string, body: Buffer): Buffer {
   return out;
 }
 
+function frameSize(key: boolean, pts: number, nals: Buffer[]): number {
+  let size = 9;
+  for (const n of nals) size += 4 + n.length;
+  return 5 + size;
+}
+
 export interface SinkAddress {
   host: string;
   port: number;
@@ -118,8 +124,10 @@ export class RecorderSink {
 
   sendFrame(key: boolean, pts: number, nals: Buffer[]): boolean {
     if (this.closed) return false;
-    if (this.waitingBytes() > MAX_QUEUED) {
-      // Drop frames (queued and incoming) until a keyframe that fits.
+    if (this.waitingBytes() + frameSize(key, pts, nals) > MAX_QUEUED) {
+      // More than 8 MB waiting: drop frames (queued and incoming) until a
+      // keyframe that fits. Queued H/C stay so the stream on the wire stays
+      // valid; the recorder resumes at the next keyframe.
       this.dropQueuedFrames();
       return false;
     }
@@ -142,11 +150,19 @@ export class RecorderSink {
   }
 
   private dropQueuedFrames(): void {
-    this.queue = [];
-    this.queuedBytes = 0;
+    // Keep queued H/C (they are tiny and keep the stream valid); drop queued
+    // frames. The next frame on the wire is a keyframe.
+    const keep: Buffer[] = [];
+    let bytes = 0;
+    for (const m of this.queue) {
+      if (m[0] !== 0x46) {
+        keep.push(m);
+        bytes += m.length;
+      }
+    }
+    this.queue = keep;
+    this.queuedBytes = bytes;
     this.needKey = true;
-    this.headerSent = false;
-    this.configSentKey = '';
   }
 
   private enqueue(m: Buffer): void {

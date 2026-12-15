@@ -28,7 +28,7 @@ test('csrcs, extension and padding', () => {
   head.writeUInt16BE(2, 22); // extension length in words
   head.fill(0, 24, 32);
   parts.push(head);
-  parts.push(Buffer.from([7, 7, 7, 0, 0, 2])); // payload + 2 pad bytes
+  parts.push(Buffer.from([7, 7, 7, 0, 3])); // payload + 2 pad bytes (count octet included, RFC 3550)
   const p = parseRtp(Buffer.concat(parts));
   assert.ok(p);
   assert.equal(p.seq, 1);

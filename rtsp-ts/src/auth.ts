@@ -1,5 +1,6 @@
 // RTSP authentication (RFC 2617): Basic and Digest (MD5, qop=auth when offered).
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
+import { md5Hex } from './md5.ts';
 
 export interface Challenge {
   scheme: 'digest' | 'basic';
@@ -11,7 +12,7 @@ export interface Challenge {
 }
 
 function md5(s: string): string {
-  return createHash('md5').update(s, 'utf8').digest('hex');
+  return md5Hex(s);
 }
 
 // Parses a WWW-Authenticate header value; may carry several challenges.
@@ -59,6 +60,7 @@ export function buildAuthorization(
   uri: string,
   username: string,
   password: string,
+  ncCount = 1,
 ): string {
   if (ch.scheme === 'basic') {
     return 'Basic ' + Buffer.from(`${username}:${password}`, 'utf8').toString('base64');
@@ -73,7 +75,7 @@ export function buildAuthorization(
     `uri="${uri}"`,
   ];
   if (ch.qopAuth) {
-    const nc = '00000001';
+    const nc = ncCount.toString(16).padStart(8, '0');
     const cnonce = randomBytes(8).toString('hex');
     const response = md5(`${ha1}:${nonce}:${nc}:${cnonce}:auth:${ha2}`);
     q.push(`qop=auth`, `nc=${nc}`, `cnonce="${cnonce}"`, `response=${response}`);

@@ -1,5 +1,6 @@
 // Loads $CAMERAS (JSON list) and $SINK (host:port).
 import { readFileSync } from 'node:fs';
+import { URL } from 'node:url';
 import type { CameraConfig } from './camera.ts';
 import type { SinkAddress } from './sink.ts';
 
@@ -16,7 +17,20 @@ export function parseSink(sink: string): SinkAddress {
   const host = sink.slice(0, idx);
   const port = Number(sink.slice(idx + 1));
   if (!Number.isInteger(port) || port <= 0 || port > 65535) throw new Error('bad SINK port: ' + sink);
+  if (host.length === 0) throw new Error('bad SINK host: ' + sink);
   return { host, port };
+}
+
+// rtsp://host:port[/path]; the path may be empty, "/" or anything below.
+export function isRtspUrl(url: string): boolean {
+  if (typeof url !== 'string') return false;
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return false;
+  }
+  return u.protocol === 'rtsp:' && u.hostname.length > 0;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
@@ -32,7 +46,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
       }
       if (seen.has(c.camera)) throw new Error('duplicate camera: ' + c.camera);
       seen.add(c.camera);
-      if (typeof c.url !== 'string' || !/^rtsp:\/\/[^/]+\/.+$/i.test(c.url)) {
+      if (!isRtspUrl(c.url)) {
         throw new Error('bad camera url: ' + JSON.stringify(c.url));
       }
       cameras.push({

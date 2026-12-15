@@ -4,7 +4,7 @@ import sdpTransform from 'sdp-transform';
 interface RtpMapEntry {
   payload: number;
   codec: string;
-  clockrate: number;
+  rate: number;
 }
 
 interface FmtpEntry {
@@ -53,7 +53,7 @@ export function pickStream(
   for (const m of medias) {
     if (m.type !== 'video') continue;
     const rtpmap = Array.isArray(m.rtpmap) ? m.rtpmap : m.rtpmap ? [m.rtpmap] : [];
-    const entry = rtpmap.find((r) => r.codec === 'H264' && r.clockrate === 90000);
+    const entry = rtpmap.find((r) => r.codec === 'H264' && Number(r.rate) === 90000);
     if (!entry) continue;
     const pt = entry.payload;
     const rawControl = m.control;

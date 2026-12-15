@@ -1,9 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { parseChallenges, buildAuthorization, pickChallenge } from '../src/auth.ts';
-
-const md5 = (s: string) => createHash('md5').update(s, 'utf8').digest('hex');
+import { md5Hex as md5 } from '../src/md5.ts';
 
 // RFC 2617 example values.
 const realm = 'testrealm@host.com';

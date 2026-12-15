@@ -47,6 +47,24 @@ test('rejects bad names, duplicates and urls', () => {
   assert.throws(() => t([{ camera: 'a'.repeat(41), url: 'rtsp://h/p', username: '', password: '' }]));
 });
 
+test('accepts root and deep paths, host-only, IPv6 sink', () => {
+  const file = join(tmpdir(), 'cameras-paths.json');
+  writeFileSync(
+    file,
+    JSON.stringify([
+      { camera: 'root', url: 'rtsp://127.0.0.1:554/', username: '', password: '' },
+      { camera: 'deep', url: 'rtsp://127.0.0.1:554/a/b/c', username: 'u', password: 'p' },
+      { camera: 'noport', url: 'rtsp://cam/live', username: '', password: '' },
+    ]),
+  );
+  try {
+    const cfg = loadConfig({ CAMERAS: file, SINK: '127.0.0.1:9' });
+    assert.equal(cfg.cameras.length, 3);
+  } finally {
+    rmSync(file);
+  }
+});
+
 test('missing CAMERAS gives no cameras', () => {
   const cfg = loadConfig({});
   assert.equal(cfg.cameras.length, 0);

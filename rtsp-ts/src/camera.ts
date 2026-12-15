@@ -13,7 +13,7 @@ import { Depacketizer } from './depacketizer.ts';
 import { pickStream, type StreamInfo } from './sdp.ts';
 import { spsFrameSize } from './sps.ts';
 import { RecorderSink, type SinkAddress } from './sink.ts';
-import { parseChallenges, buildAuthorization, pickChallenge } from './auth.ts';
+import { parseChallenges, buildAuthorization, pickChallenge, type Challenge } from './auth.ts';
 
 export interface CameraConfig {
   camera: string;
@@ -36,7 +36,8 @@ export class CameraSession {
   private parser: RtspStreamParser;
   private cseq = 0;
   private pending = new Map<number, { resolve: (r: RtspResponseMsg) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
-  private authHeader: string | null = null;
+  private challenge: Challenge | null = null;
+  private nonceCount = 0;
   private depac: Depacketizer | null = null;
   private stream: StreamInfo | null = null;
   private sessionId: string | null = null;
@@ -82,6 +83,10 @@ export class CameraSession {
 
   run(): Promise<boolean> {
     return this.done;
+  }
+
+  stop(): void {
+    this.end('stopped');
   }
 
   private end(why: string): void {
@@ -173,12 +178,12 @@ export class CameraSession {
 
   private async requestAuth(method: string, uri: string, headers: Record<string, string>): Promise<RtspResponseMsg> {
     let r = await this.request(method, uri, headers);
-    // A 401 that can be answered: answer it and resend that request once.
+    // A 401 that can be answered: take the challenge and resend that request once.
     // stale=true rides the same path: rebuild with the new nonce, resend once.
     if (r.status === 401) {
       const ch = pickChallenge(parseChallenges(r.headers.get('www-authenticate') ?? ''));
       if (ch !== null) {
-        this.authHeader = buildAuthorization(ch, method, uri, this.cfg.username, this.cfg.password);
+        this.challenge = ch;
         r = await this.request(method, uri, headers);
       }
     }
@@ -188,7 +193,19 @@ export class CameraSession {
   private request(method: string, uri: string, headers: Record<string, string>): Promise<RtspResponseMsg> {
     const cseq = ++this.cseq;
     const all: Record<string, string> = { ...headers, 'User-Agent': USER_AGENT };
-    if (this.authHeader !== null) all['Authorization'] = this.authHeader;
+    // Credentials are sent on every request once a camera has asked for them,
+    // built for that request: Digest uri= must equal the request URI.
+    if (this.challenge !== null) {
+      this.nonceCount += 1;
+      all['Authorization'] = buildAuthorization(
+        this.challenge,
+        method,
+        uri,
+        this.cfg.username,
+        this.cfg.password,
+        this.nonceCount,
+      );
+    }
     const text = formatRtspRequest(method, uri, cseq, all);
     return new Promise<RtspResponseMsg>((resolve, reject) => {
       if (this.ended) {
@@ -223,6 +240,7 @@ export class CameraSession {
   private onInterleaved(ch: number, payload: Buffer): void {
     if (this.ended || this.depac === null) return;
     if (ch === this.rtpCh) {
+      this.lastRtpAt = Date.now();
       this.depac.onRtp(payload);
     } else if (ch === this.rtcpCh) {
       this.depac.onRtcp(payload);
@@ -234,7 +252,8 @@ export class CameraSession {
     const every = Math.max(1000, Math.floor((this.timeoutSec * 1000) / 3));
     const tick = () => {
       if (this.ended) return;
-      this.request('GET_PARAMETER', this.aggregate, { Session: this.sessionId ?? '' })
+      // requestAuth answers a 401 (incl. stale=true: new nonce) once, on this connection.
+      this.requestAuth('GET_PARAMETER', this.aggregate, { Session: this.sessionId ?? '' })
         .then((r) => {
           if (r.status < 200 || r.status > 299) {
             this.end(`GET_PARAMETER -> ${r.status}`);

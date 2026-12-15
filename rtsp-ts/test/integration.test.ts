@@ -1,14 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
-import { createHash } from 'node:crypto';
 import { CameraSession, type CameraConfig } from '../src/camera.ts';
 import { RtspStreamParser, type RtspMessage } from '../src/rtspFraming.ts';
 import { buildSenderReport } from '../src/rtcp.ts';
 import { mkRtp, stapA, interleaved } from './helpers/rtp.ts';
 import { encodeSps, encodePps } from './helpers/bitwriter.ts';
-
-const md5 = (s: string) => createHash('md5').update(s, 'utf8').digest('hex');
+import { md5Hex as md5 } from '../src/md5.ts';
 
 function listen(server: net.Server): Promise<number> {
   return new Promise((res) => server.listen(0, '127.0.0.1', () => res((server.address() as { port: number }).port)));
