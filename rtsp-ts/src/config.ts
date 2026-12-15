@@ -22,7 +22,7 @@ export function parseSink(sink: string): SinkAddress {
 }
 
 // rtsp://host:port[/path]; the path may be empty, "/" or anything below.
-export function isRtspUrl(url: string): boolean {
+export function isRtspUrl(url: unknown): url is string {
   if (typeof url !== 'string') return false;
   let u: URL;
   try {
