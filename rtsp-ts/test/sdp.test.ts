@@ -25,7 +25,7 @@ test('picks the first H264/90000 video and resolves URLs', () => {
   assert.equal(s.controlUrl, 'rtsp://cam:554/trackID=1');
   assert.equal(s.aggregateUrl, 'rtsp://cam:554/agg');
   assert.deepEqual(s.spropSps, Buffer.from([0x41, 0x42, 0x43]));
-  assert.deepEqual(s.spropPps, Buffer.from([0x10]));
+  assert.deepEqual(s.spropPps, Buffer.from('RA==', 'base64'));
 });
 
 test('Content-Base wins as the base', () => {

@@ -4,7 +4,7 @@ import sdpTransform from 'sdp-transform';
 interface RtpMapEntry {
   payload: number;
   codec: string;
-  clockrate: number;
+  rate: number;
 }
 
 interface FmtpEntry {
@@ -15,7 +15,7 @@ interface FmtpEntry {
 interface MediaLike {
   type?: string;
   control?: string;
-  rtpmap?: RtpMapEntry | RtpMapEntry[];
+  rtp?: RtpMapEntry | RtpMapEntry[];
   fmtp?: FmtpEntry | FmtpEntry[];
 }
 
@@ -32,8 +32,12 @@ export interface StreamInfo {
   spropPps: Buffer | null;
 }
 
+// RFC 3986 resolution. WHATWG URL refuses relative references for non-special
+// schemes (rtsp:), so resolve over https: and restore the original scheme.
 export function resolveUrl(base: string, rel: string): string {
-  return new URL(rel, base).href;
+  const b = base.replace(/^rtsp:/i, 'https:');
+  const r = new URL(rel, b).href;
+  return 'rtsp:' + r.slice('https:'.length);
 }
 
 export function pickStream(
@@ -52,8 +56,8 @@ export function pickStream(
   const medias = parsed.media ?? [];
   for (const m of medias) {
     if (m.type !== 'video') continue;
-    const rtpmap = Array.isArray(m.rtpmap) ? m.rtpmap : m.rtpmap ? [m.rtpmap] : [];
-    const entry = rtpmap.find((r) => r.codec === 'H264' && r.clockrate === 90000);
+    const rtpmap = Array.isArray(m.rtp) ? m.rtp : m.rtp ? [m.rtp] : [];
+    const entry = rtpmap.find((r) => r.codec === 'H264' && r.rate === 90000);
     if (!entry) continue;
     const pt = entry.payload;
     const rawControl = m.control;

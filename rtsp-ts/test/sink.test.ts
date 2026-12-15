@@ -67,10 +67,14 @@ function listen(server: net.Server): Promise<void> {
   return new Promise((res) => server.listen(0, '127.0.0.1', res));
 }
 
-test('sink sends H and C before the first frame, and C again on config change', async () => {
+test('sink sends H and C before the first frame, and C again on config change', async (t) => {
   const srv = sinkServer();
   await listen(srv.server);
   const sink = new RecorderSink('cam-1', { host: '127.0.0.1', port: srv.port });
+  t.after(() => {
+    sink.close();
+    srv.server.close();
+  });
   sink.setEpoch(1700000000000);
   sink.setDims(640, 480);
   sink.setConfig(Buffer.from([1]), Buffer.from([2]));
@@ -85,10 +89,14 @@ test('sink sends H and C before the first frame, and C again on config change', 
   assert.deepEqual(msgs.map((m) => m.type), ['H', 'C', 'F', 'F', 'C', 'F']);
 });
 
-test('first frame on a connection must be a keyframe', async () => {
+test('first frame on a connection must be a keyframe', async (t) => {
   const srv = sinkServer();
   await listen(srv.server);
   const sink = new RecorderSink('cam-1', { host: '127.0.0.1', port: srv.port });
+  t.after(() => {
+    sink.close();
+    srv.server.close();
+  });
   sink.setEpoch(1);
   sink.setDims(16, 16);
   sink.setConfig(Buffer.from([1]), Buffer.from([2]));
@@ -101,15 +109,25 @@ test('first frame on a connection must be a keyframe', async () => {
   assert.deepEqual(msgs.map((m) => m.type), ['H', 'C', 'F']);
 });
 
-test('slow recorder: >8 MB queued drops frames until a keyframe fits', async () => {
-  // Server accepts but keeps the socket paused: the queue grows.
+test('slow recorder: >8 MB queued drops frames until a keyframe fits', async (t) => {
+  // Server accepts but keeps the socket unread: the queue grows.
   const peer: { s: net.Socket | null } = { s: null };
+  let socketUp: () => void = () => {};
+  const socketAccepted = new Promise<void>((res) => {
+    socketUp = res;
+  });
   const server = net.createServer((s) => {
     peer.s = s;
     s.pause();
+    socketUp();
   });
   await listen(server);
   const sink = new RecorderSink('cam-1', { host: '127.0.0.1', port: (server.address() as { port: number }).port });
+  t.after(() => {
+    sink.close();
+    peer.s?.destroy();
+    server.close();
+  });
   sink.setEpoch(1);
   sink.setDims(16, 16);
   sink.setConfig(Buffer.from([1]), Buffer.from([2]));
@@ -122,17 +140,19 @@ test('slow recorder: >8 MB queued drops frames until a keyframe fits', async () 
   assert.ok(i < 300, 'the queue grew past 8 MB');
   // Over the limit: frames are dropped (queued and incoming).
   assert.equal(sink.sendFrame(false, 1000, [big]), false);
-  // The recorder starts consuming: now a keyframe fits.
+  const over = sink.waitingBytes();
+  // The recorder starts consuming: now a keyframe fits. The handshake only
+  // runs once the event loop turns, so wait for the accept before draining.
+  await socketAccepted;
   peer.s?.on('data', () => {});
   peer.s?.resume();
-  for (let w = 0; w < 200 && sink.waitingBytes() > 8 * 1024 * 1024; w++) {
+  let w = 0;
+  for (; w < 300 && sink.waitingBytes() > 8 * 1024 * 1024; w++) {
     await new Promise((res) => setTimeout(res, 20));
   }
-  assert.ok(sink.waitingBytes() <= 8 * 1024 * 1024, 'the recorder drained below the limit');
+  process.stdout.write(`[diag] over-limit=${over} drained=${sink.waitingBytes()} after=${w * 20}ms\n`);
+  assert.ok(sink.waitingBytes() <= 8 * 1024 * 1024, `the recorder drained below the limit (${sink.waitingBytes()})`);
   assert.equal(sink.sendFrame(false, 1001, [big]), false, 'non-key frames wait for a keyframe');
   assert.equal(sink.sendFrame(true, 1002, [big]), true, 'a keyframe that fits is passed');
   assert.equal(sink.sendFrame(false, 1003, [big]), true, 'after a passing keyframe, frames pass again');
-  sink.close();
-  peer.s?.destroy();
-  server.close();
 });

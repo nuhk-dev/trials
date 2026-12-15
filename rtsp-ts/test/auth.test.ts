@@ -40,19 +40,19 @@ test('digest with qop=auth matches the RFC 2617 vector', () => {
     'GET',
     '/dir/index.html',
     'Mufasa',
-    'Circle of Life',
+    'Circle Of Life',
   );
   assert.ok(header.startsWith('Digest '));
   const cnonce = /cnonce="([^"]+)"/.exec(header)?.[1];
   const response = /response=([0-9a-f]+)/.exec(header)?.[1];
   assert.ok(cnonce && response);
-  const ha1 = md5('Mufasa:testrealm@host.com:Circle of Life');
+  const ha1 = md5('Mufasa:testrealm@host.com:Circle Of Life');
   const ha2 = md5('GET:/dir/index.html');
   assert.equal(ha1, '939e7578ed9e3c518a452acee763bce9');
-  assert.equal(ha2, '6629fae49393a05397450978507c4f1f');
+  assert.equal(ha2, '39aff3a2bab6126f332b942af96d3366');
   assert.equal(response, md5(`${ha1}:${nonce}:00000001:${cnonce}:auth:${ha2}`));
-  // The RFC's own vector, with its cnonce:
-  assert.equal(md5(`${ha1}:${nonce}:00000001:0a4f113b:auth:${ha2}`), '6629fae49393a05397450978507c4f1f');
+  // The RFC 2617 section 3.5 vector, with its cnonce:
+  assert.equal(md5(`${ha1}:${nonce}:00000001:0a4f113b:auth:${ha2}`), '6629fae49393a05397450978507c4ef1');
   assert.ok(header.includes(`opaque="${opaque}"`));
 });
 
@@ -62,10 +62,14 @@ test('digest without qop matches the RFC 2617 vector', () => {
     'GET',
     '/dir/index.html',
     'Mufasa',
-    'Circle of Life',
+    'Circle Of Life',
   );
   const response = /response=([0-9a-f]+)/.exec(header)?.[1];
-  assert.equal(response, '4267c4e16df3be10a1810ac3f5007004');
+  // RFC 2617 without qop: response = MD5(H(A1):nonce:H(A2)), with the RFC's values.
+  const ha1 = md5('Mufasa:testrealm@host.com:Circle Of Life');
+  const ha2 = md5('GET:/dir/index.html');
+  assert.equal(ha1, '939e7578ed9e3c518a452acee763bce9');
+  assert.equal(response, md5(`${ha1}:${nonce}:${ha2}`));
 });
 
 test('basic header', () => {
