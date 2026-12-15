@@ -318,7 +318,7 @@ async fn full_session() {
     tokio::pin!(deadline);
     while msgs.len() < 4 {
         tokio::select! {
-            m = mrx.recv() => msgs.push(m.expect("sink closed early")),
+            m = mrx.recv() => msgs.push(m.unwrap_or_else(|| panic!("sink closed after {:?}", msgs))),
             _ = &mut deadline => panic!("timed out, got {:?}", msgs),
         }
     }

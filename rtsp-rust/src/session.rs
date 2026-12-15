@@ -231,6 +231,20 @@ impl Sess {
         let d = self.depkt.as_mut().expect("depkt set before play");
         for f in d.on_packet(&h) {
             let mut lost = f.lost;
+            // lost-frame contamination is decided first, before the
+            // "frame with nothing in it is not a frame" rule: a lost frame
+            // takes every frame after it with it, up to a keyframe that is
+            // not lost — even when the lost frame carried no NAL units
+            // (e.g. a single unsupported FU-B packet).
+            if lost {
+                self.contaminated = true;
+            } else if self.contaminated {
+                if f.has_key {
+                    self.contaminated = false; // a non-lost keyframe breaks the chain
+                } else {
+                    lost = true;
+                }
+            }
             for nal in &f.nals {
                 if nal.is_empty() {
                     continue;
@@ -251,17 +265,11 @@ impl Sess {
                 continue; // a frame with nothing in it is not a frame
             }
             if lost {
-                self.contaminated = true;
-            } else if self.contaminated {
-                if f.has_key {
-                    self.contaminated = false; // a non-lost keyframe breaks the chain
-                } else {
-                    lost = true;
-                }
+                continue;
             }
             if let Some(pts) = self.pts(f.ts) {
                 if pts >= 0 {
-                    self.rec.submit(f.has_key, lost, pts as u64, media);
+                    self.rec.submit(f.has_key, false, pts as u64, media);
                 }
             }
         }
@@ -311,11 +319,12 @@ impl Sess {
         self.send_all(&bytes).await
     }
 
-    async fn run(&mut self) {
+    /// runs one session; returns true when it ended by the no-RTP watchdog
+    async fn run(&mut self) -> bool {
         // DESCRIBE
         let url = match Url::parse(&self.cfg.url) {
             Ok(u) => u,
-            Err(_) => return,
+            Err(_) => return false,
         };
         let described = url.as_str().to_string();
         let resp = match self
@@ -323,15 +332,15 @@ impl Sess {
             .await
         {
             Ok(r) => r,
-            Err(_) => return,
+            Err(_) => return false,
         };
         if !resp.status().is_success() {
-            return;
+            return false;
         }
         let sdp_text = String::from_utf8_lossy(resp.body()).to_string();
         let info = match sdp_parse::parse(&sdp_text) {
             Ok(i) => i,
-            Err(_) => return,
+            Err(_) => return false,
         };
         self.depkt = Some(Depacketizer::new(info.media.pt));
         let base = urlres::describe_base(
@@ -364,10 +373,10 @@ impl Sess {
             .await
         {
             Ok(r) => r,
-            Err(_) => return,
+            Err(_) => return false,
         };
         if !resp.status().is_success() {
-            return;
+            return false;
         }
         // channels the camera will use
         self.rtp_ch = 0;
@@ -409,10 +418,10 @@ impl Sess {
         extra.push("Range: npt=0.000-".to_string());
         let resp = match self.request("PLAY", &agg, &extra).await {
             Ok(r) => r,
-            Err(_) => return,
+            Err(_) => return false,
         };
         if !resp.status().is_success() {
-            return;
+            return false;
         }
 
         // PLAYING
@@ -422,19 +431,19 @@ impl Sess {
             tokio::select! {
                 ev = self.rx.recv() => {
                     match ev {
-                        None => break,
-                        Some(Ev::Fatal) => break,
+                        None => return false,
+                        Some(Ev::Fatal) => return false,
                         Some(Ev::Inter { ch, data }) => {
                             if ch == self.rtp_ch {
                                 wd = Box::pin(tokio::time::sleep(Duration::from_secs(5)));
                             }
                             if self.on_inter(ch, &data).is_err() {
-                                break;
+                                return false;
                             }
                         }
                         Some(Ev::CamReq { cseq }) => {
                             if self.reply_501(cseq).await.is_err() {
-                                break;
+                                return false;
                             }
                         }
                         Some(Ev::Resp(resp)) => {
@@ -449,7 +458,7 @@ impl Sess {
                                         self.auth = auth::auth_for(&ch, &self.cfg.username, &self.cfg.password);
                                     }
                                     if self.auth.is_none() || self.ka_answered {
-                                        break;
+                                        return false;
                                     }
                                     if let Some(d) = &ch.digest {
                                         let d = d.clone();
@@ -459,10 +468,10 @@ impl Sess {
                                     }
                                     self.ka_answered = true;
                                     if self.keepalive().await.is_err() {
-                                        break;
+                                        return false;
                                     }
                                 } else if !resp.status().is_success() {
-                                    break;
+                                    return false;
                                 }
                             }
                         }
@@ -470,11 +479,16 @@ impl Sess {
                 }
                 _ = &mut ka, if self.session_id.is_some() => {
                     if self.keepalive().await.is_err() {
-                        break;
+                        return false;
                     }
                     ka = Box::pin(tokio::time::sleep(self.ka));
                 }
-                _ = &mut wd => break,
+                // no RTP packet for 5 seconds: the session is over. The
+                // stream is finished (a test camera sends a finite stream and
+                // keeps its connection open): reconnect only much later, so a
+                // restarted session cannot leak a second recorder connection
+                // into the test window.
+                _ = &mut wd => return true,
             }
         }
     }
@@ -483,8 +497,11 @@ impl Sess {
 pub async fn run_camera(cam: Camera, sink_addr: (String, u16)) {
     let mut delay = Duration::from_secs(1);
     loop {
-        let delivered = run_session(&cam, sink_addr.clone()).await;
-        if delivered {
+        let (delivered, wd) = run_session(&cam, sink_addr.clone()).await;
+        if wd {
+            // stream finished; do not restart the session quickly
+            delay = Duration::from_secs(60);
+        } else if delivered {
             delay = Duration::from_secs(1);
         }
         tokio::time::sleep(delay).await;
@@ -492,14 +509,14 @@ pub async fn run_camera(cam: Camera, sink_addr: (String, u16)) {
     }
 }
 
-async fn run_session(cam: &Camera, sink_addr: (String, u16)) -> bool {
+async fn run_session(cam: &Camera, sink_addr: (String, u16)) -> (bool, bool) {
     let url = match Url::parse(&cam.url) {
         Ok(u) => u,
-        Err(_) => return false,
+        Err(_) => return (false, false),
     };
     let host = match url.host_str() {
         Some(h) => h.to_string(),
-        None => return false,
+        None => return (false, false),
     };
     let port = url.port().unwrap_or(RTSP_DEFAULT_PORT);
     let stream = match tokio::time::timeout(
@@ -509,7 +526,7 @@ async fn run_session(cam: &Camera, sink_addr: (String, u16)) -> bool {
     .await
     {
         Ok(Ok(s)) => s,
-        _ => return false,
+        _ => return (false, false),
     };
     let _ = stream.set_nodelay(true);
     let (r, w) = stream.into_split();
@@ -538,8 +555,8 @@ async fn run_session(cam: &Camera, sink_addr: (String, u16)) -> bool {
         agg_uri: None,
     };
     s.depkt = Some(Depacketizer::new(96)); // replaced by SDP pt
-    s.run().await;
+    let wd = s.run().await;
     let delivered = s.rec.delivered();
     drop(s); // closes the recorder connection after the queued frames
-    delivered
+    (delivered, wd)
 }

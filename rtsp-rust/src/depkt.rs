@@ -247,10 +247,12 @@ mod tests {
     fn complete_on_new_timestamp() {
         let mut d = Depacketizer::new(96);
         d.on_packet(&rtp(0, 100, false, &nal(1, b"a")));
+        // the ts-200 packet completes the ts-100 frame; its marker completes ts-200 too
         let fs = d.on_packet(&rtp(1, 200, true, &nal(1, b"b")));
-        assert_eq!(fs.len(), 1);
+        assert_eq!(fs.len(), 2);
         assert_eq!(fs[0].ts, 100);
         assert_eq!(fs[0].nals.len(), 1);
+        assert_eq!(fs[1].ts, 200);
     }
 
     #[test]
@@ -284,31 +286,56 @@ mod tests {
         let mut d = Depacketizer::new(96);
         // frame 1: seq0 (incomplete); gap; frame 2 starts at seq2
         d.on_packet(&rtp(0, 100, false, &nal(1, b"a")));
-        d.on_packet(&rtp(2, 200, true, &nal(1, b"b")));
-        let fs = d.on_packet(&rtp(3, 300, true, &nal(1, b"c")));
+        // seq2: gap -> ts-100 (in progress) is lost, completes on ts change;
+        // the ts-200 frame is lost as the frame of the packet after the gap.
+        let fs = d.on_packet(&rtp(2, 200, true, &nal(1, b"b")));
+        assert_eq!(fs.len(), 2);
         assert_eq!(fs[0].ts, 100);
         assert!(fs[0].lost, "frame in progress at the gap is lost");
         assert_eq!(fs[1].ts, 200);
         assert!(fs[1].lost, "frame of the packet after the gap is lost");
+        // a later, gapless frame is not lost
+        let fs = d.on_packet(&rtp(3, 300, true, &nal(1, b"c")));
+        assert_eq!(fs[0].ts, 300);
+        assert!(!fs[0].lost);
     }
 
     #[test]
     fn gap_does_not_lose_a_complete_frame() {
         let mut d = Depacketizer::new(96);
-        d.on_packet(&rtp(0, 100, true, &nal(1, b"a"))); // complete
-        let fs = d.on_packet(&rtp(2, 200, true, &nal(1, b"b")));
+        let f1 = d.on_packet(&rtp(0, 100, true, &nal(1, b"a"))); // complete
+        assert!(!f1[0].lost);
+        let f2 = d.on_packet(&rtp(2, 200, true, &nal(1, b"b"))); // gap
+        assert!(f2[0].lost);
+    }
+
+    #[test]
+    fn fub_single_packet_loses_its_frame() {
+        // type 29 (FU-B) is not allowed: the frame it is in is lost, and that
+        // frame carries no NAL units (it must still count as a lost frame).
+        let mut d = Depacketizer::new(96);
+        let fub = vec![0x60 | 29, 0x85, 1, 2];
+        let fs = d.on_packet(&rtp(0, 100, true, &fub));
+        assert_eq!(fs.len(), 1);
+        assert!(fs[0].lost);
+        assert!(fs[0].nals.is_empty());
+        // the next frame is fine on its own (the caller drops it as
+        // contaminated by the lost frame)
+        let n = nal(1, b"x");
+        let fs = d.on_packet(&rtp(1, 200, true, &n));
         assert!(!fs[0].lost);
-        assert!(fs[1].lost);
     }
 
     #[test]
     fn bad_payload_type_and_ssrc_ignored() {
         let mut d = Depacketizer::new(96);
         d.on_packet(&rtp(0, 100, true, &nal(5, b"a")));
-        let mut p = rtp(1, 200, true, &nal(5, b"b"));
+        let b1 = nal(5, b"b");
+        let mut p = rtp(1, 200, true, &b1);
         p.pt = 97;
         assert!(d.on_packet(&p).is_empty()); // other PT: ignored, no gap
-        let mut p2 = rtp(1, 200, true, &nal(5, b"b"));
+        let b2 = nal(5, b"b");
+        let mut p2 = rtp(1, 200, true, &b2);
         p2.ssrc = 8;
         assert!(d.on_packet(&p2).is_empty()); // other SSRC: ignored
     }
@@ -316,7 +343,8 @@ mod tests {
     #[test]
     fn other_type_loses_frame() {
         let mut d = Depacketizer::new(96);
-        let p = rtp(0, 100, true, &nal(27, b"x")); // type 27 not allowed
+        let x = nal(27, b"x");
+        let p = rtp(0, 100, true, &x); // type 27 not allowed
         let fs = d.on_packet(&p);
         assert!(fs[0].lost);
     }

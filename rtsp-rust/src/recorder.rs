@@ -190,8 +190,9 @@ mod tests {
     fn c_shape() {
         let m = build_c(&[0x67, 1, 2], &[0x68, 3]);
         assert_eq!(m[0], b'C');
-        assert_eq!(&m[1..5], &[0, 0, 0, 7]);
-        assert_eq!(&m[5..], &[0, 3, 0x67, 1, 2, 0, 1, 0x68, 3]);
+        // body: 2+3 (SPS) + 2+2 (PPS) = 9
+        assert_eq!(&m[1..5], &[0, 0, 0, 9]);
+        assert_eq!(&m[5..], &[0, 3, 0x67, 1, 2, 0, 2, 0x68, 3]);
     }
 
     #[test]

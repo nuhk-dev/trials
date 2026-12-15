@@ -34,6 +34,13 @@ impl Sink {
 /// Connect to the recorder and spawn the writer task for one camera session.
 /// The connection is closed when the returned Sink is dropped (after the
 /// queued frames are written, capped at 1 s).
+///
+/// Queue order is respected: every message queued before a `Reset` is
+/// written to the current connection, then the connection is closed and a
+/// new one opened for the messages queued after it. A `Reset`-driven
+/// reconnect does NOT raise `resync` (the producer already reset its state
+/// synchronously); a reconnect after a connect failure or write failure
+/// does, so the producer sends H, C and starts from a keyframe (rule 3).
 pub fn open(addr: (String, u16)) -> Sink {
     let (tx, mut rx) = mpsc::unbounded_channel::<SinkMsg>();
     let pending = Arc::new(AtomicU64::new(0));
@@ -42,12 +49,17 @@ pub fn open(addr: (String, u16)) -> Sink {
     let p = pending.clone();
     let r = resync.clone();
     tokio::spawn(async move {
-        'conn: loop {
+        // true: the next successful connection is a fresh one (the producer
+        // must send H, C and start from a keyframe on it)
+        let mut fresh = true;
+        loop {
             match TcpStream::connect((addr.0.as_str(), addr.1)).await {
                 Ok(s) => {
                     let _ = s.set_nodelay(true);
                     let mut w = s;
-                    r.store(true, Ordering::Relaxed);
+                    if fresh {
+                        r.store(true, Ordering::Relaxed);
+                    }
                     loop {
                         match rx.recv().await {
                             None => {
@@ -59,19 +71,24 @@ pub fn open(addr: (String, u16)) -> Sink {
                             }
                             Some(SinkMsg::Reset) => {
                                 let _ = w.shutdown().await;
-                                continue 'conn;
+                                fresh = false;
+                                break;
                             }
                             Some(SinkMsg::Bytes(b)) => {
                                 if w.write_all(&b).await.is_err() {
-                                    break; // reconnect
+                                    let _ = w.shutdown().await;
+                                    fresh = true;
+                                    break;
                                 }
                                 p.fetch_sub(b.len() as u64, Ordering::Relaxed);
                             }
                         }
                     }
-                    // write failed: retry every second
+                    // Reset (reconnect at once) or write failure (retry every second)
                 }
-                Err(_) => {}
+                Err(_) => {
+                    fresh = true;
+                }
             }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }

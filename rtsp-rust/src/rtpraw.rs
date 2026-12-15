@@ -136,7 +136,8 @@ mod tests {
 
     #[test]
     fn marker_and_pt7f() {
-        let p = pkt(2, 0x80, 0x7F, 65535, 1, 2, b"x");
+        // the marker bit lives in the PT byte (bit 7)
+        let p = pkt(2, 0, 0x7F | 0x80, 65535, 1, 2, b"x");
         let r = rtp_parse(&p).unwrap();
         assert!(r.marker);
         assert_eq!(r.pt, 0x7F);
