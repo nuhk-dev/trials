@@ -1,15 +1,17 @@
 # How it stays correct
-- Every frame is appended to a per-camera journal `.journal` (CRC-framed records) before use;
-  the journal is fsynced at least every 1.5 s, so >2 s-old frames survive a power cut.
-- A segment is written to a temp file, fsynced, renamed to `<start>-<length>.mp4`, and the
-  directory fsynced; only then is the journal shrunk (via temp+rename, atomic). So a named
-  segment is always complete and never modified afterwards.
-- Killing loses only the unflushed journal tail; on restart every journal is replayed through
-  the same state machine, so recovery rebuilds byte-identical segments in <10 s.
-- Segment boundaries, PTS rules, keyframe gating and durations are decided solely from stream
-  time (PTS) in core.rs; live and replay share it, so recovery is deterministic.
-- Disk full: journal appends that fail drop the frame and truncate back to the last valid
-  record, so the journal stays valid; segment writes retry every incoming frame (and inside
-  connection close), resuming within 2 s of free space without touching the connection.
-- One thread per connection; a per-camera mutex serializes live/recovery/replacement;
-  frames are streamed from disk into mdat, so memory stays small.
+- Every frame is appended to a per-camera journal `.journal` (CRC-framed records) and fsynced
+  at least every 1.5 s, so frames >2 s old survive a power cut; a torn tail fails CRC and is
+  dropped, leaving a valid log.
+- A segment is written to a dot-named temp file, fsynced, renamed to `<start>-<length>.mp4`,
+  and the directory fsynced; only then is the journal shrunk (temp+rename, atomic). A named
+  segment is complete, never modified afterwards, and recovery replays the same journal to
+  byte-identical files.
+- On restart, every journal is replayed through the same core state machine, so recovery
+  rebuilds segments in <10 s; dot-files are cleaned at recovery and at connection close.
+- Segment cuts, PTS rules, keyframe gating and durations (last sample: pts gap to the cutting
+  frame if it continues the timeline, else the previous sample's) come only from stream time.
+- Disk full: failed journal writes drop the frame only (connection untouched); closed segments
+  retry on each frame, so recording resumes by itself within 2 s of free space.
+- fMP4 follows ISO 14496-12 (trak/mdia/mdhd/hdlr/minf, one fragment per file, sync flags);
+  connections end with a drained, clean close (no RST); one thread per camera, samples streamed
+  from disk into mdat, so 16 cameras stay far under 150 MB.
