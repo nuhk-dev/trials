@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "tsc --noEmit",
-    "test": "node --test --test-timeout=30000 --test-reporter=spec test/*.test.ts"
+    "test": "node --test --test-reporter=spec test/*.test.ts"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

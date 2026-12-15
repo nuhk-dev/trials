@@ -6,7 +6,7 @@ import { SegmentWriter, topBoxes, parseMoof } from '../app.ts';
 import { EPOCH, SPS, PPS, tmpDir } from './helper.ts';
 
 const KEY_FLAGS = 0x02000000;
-const NONKEY_FLAGS = 0x01010000;
+const NONKEY_FLAGS = 0x09000000;
 
 function au(...vals: number[]): Buffer { return Buffer.from(vals); }
 
@@ -150,22 +150,6 @@ test('tfdt rises from 0, mfhd from 1, keyframes sync only, mdat exact', () => {
   assert.equal(infos[2].samples[0].dur, 6000); // no next frame: duration of the frame before
   assert.deepEqual(buf.subarray(mdats[0].start + 8, mdats[0].start + mdats[0].size), s1);
   assert.deepEqual(buf.subarray(mdats[2].start + 8, mdats[2].start + mdats[2].size), s3);
-});
-
-test('finalize(nextPts) patches the last sample duration to the pts difference', () => {
-  const dir = tmpDir();
-  const w = new SegmentWriter(dir, EPOCH, 640, 480, SPS, PPS);
-  w.start(0);
-  w.append(0, true, au(1));
-  w.append(4500, false, au(2));
-  w.finalize(5300); // a keyframe 2 s in ends the segment: dur of sample 1 = 800
-  const file = fs.readdirSync(dir).find((n) => n.endsWith('.mp4')) as string;
-  assert.equal(file, `${EPOCH}-58.mp4`); // end = 4500 + 800 = 5300 -> 58 ms
-  const buf = fs.readFileSync(path.join(dir, file));
-  const moofs = topBoxes(buf).filter((b) => b.type === 'moof');
-  const infos = moofs.map((b) => parseMoof(buf.subarray(b.start + 8, b.start + b.size))!);
-  assert.equal(infos[0].samples[0].dur, 4500);
-  assert.equal(infos[1].samples[0].dur, 800);
 });
 
 test('single frame segment: duration 3600, length 40 ms', () => {

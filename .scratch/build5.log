@@ -1,0 +1,85 @@
+== dependencies: npm install --ignore-scripts --no-audit --no-fund
+
+added 3 packages in 2s
+== your tests: npm run build && npm test
+
+> app@1.0.0 build
+> tsc --noEmit
+
+
+> app@1.0.0 test
+> node --test --test-timeout=30000 --test-reporter=spec test/*.test.ts
+
+✔ recovery finalizes a temp file left by a kill (33.166456ms)
+✔ recovery truncates a torn trailing fragment (25.92243ms)
+✔ recovery drops a temp with no complete fragment (1.477189ms)
+✔ recovery drops an empty or unrecognizable temp file (0.926715ms)
+✔ recovery keeps frames that were fsynced before the power cut (119.12743ms)
+✔ happy path: segment on close, named within 1 s (120.593201ms)
+✔ frames before the first keyframe are not recorded (84.977805ms)
+✔ segment ends at the first keyframe >= 2 s after the first PTS (115.776907ms)
+✔ PTS jump ends the segment before the frame (141.999348ms)
+✔ non-keyframe after a PTS jump is dropped until a keyframe (132.483486ms)
+✔ 60 s cap ends a segment before a non-keyframe (56.100996ms)
+✔ configuration change ends the segment; frames until next keyframe dropped (124.181208ms)
+✔ re-sending the same configuration changes nothing (68.201168ms)
+✔ takeover ends the old connection and keeps its segment (105.625697ms)
+✔ protocol violations close the connection, data kept (102.674451ms)
+✔ bad hello and oversized body close the connection (4.008582ms)
+✔ frames split across TCP writes are parsed (174.836831ms)
+✔ one connection failure never affects another (50.002509ms)
+✔ segments are cut at keyframes: 175 frames, key every 25 (287.581626ms)
+✔ every frame exactly once: 300 frames, uneven pts and sizes (437.522622ms)
+✔ frames before a keyframe are not recorded (129.425541ms)
+✔ keyframes far apart (177.546796ms)
+✔ sixty seconds at most (222.414699ms)
+✔ pts going back ends the segment (56.561086ms)
+✔ equal pts ends the segment (83.083409ms)
+✔ gaps over five seconds end the segment (58.095643ms)
+✔ a new configuration starts a new segment (44.97286ms)
+✔ times beyond 32 bits (39.512585ms)
+✔ a single frame (27.254756ms)
+✔ large frames and sizes: 4 MiB message, 16x8192 (344.83744ms)
+✔ cut at a keyframe 2 s in: last duration is the pts difference to it (85.059847ms)
+✖ hello exactly as Python json.dumps writes it (66.511831ms)
+✔ only finished segments have names while streaming (2535.611557ms)
+✔ exact top-level box list and per-frame fragments (76.658224ms)
+✔ moov layout: track 1, 90000 timescale, vide handler, avcC, trex (56.650844ms)
+✔ avcC carries exactly the SPS and PPS; avc1 has the hello size (46.204585ms)
+✔ tfdt rises from 0, mfhd from 1, keyframes sync only, mdat exact (50.34525ms)
+✔ finalize(nextPts) patches the last sample duration to the pts difference (47.139942ms)
+✔ single frame segment: duration 3600, length 40 ms (72.262673ms)
+ℹ tests 39
+ℹ suites 0
+ℹ pass 38
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 4911.163765
+
+✖ failing tests:
+
+test at test/strict.test.ts:273:1
+✖ hello exactly as Python json.dumps writes it (66.511831ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + '1780000000000-400.mp4'
+  - '1700000000000-400.mp4'
+       ^
+  
+      at TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:290:12)
+      at async Test.run (node:internal/test_runner/test:1439:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1004:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: '1780000000000-400.mp4',
+    expected: '1700000000000-400.mp4',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+== the build the scorer uses: true
+== start check: run it as the scorer does, with PORT and DATA_DIR set; it must listen within 10 s
+starts: listening on 127.0.0.1:38619
+== exit 1

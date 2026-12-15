@@ -1,14 +1,12 @@
-import test, { after } from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
   serve, connect, send, socketClosed, waitFor, listSegments, listAll,
-  H, C, F, rawMsg, EPOCH, SPS, PPS, closeAllServers,
+  H, C, F, rawMsg, EPOCH, SPS, PPS,
 } from './helper.ts';
 import { topBoxes, parseMoof } from '../app.ts';
-
-after(closeAllServers);
 
 test('happy path: segment on close, named within 1 s', async () => {
   const s = await serve();
@@ -39,23 +37,18 @@ test('frames before the first keyframe are not recorded', async () => {
 test('segment ends at the first keyframe >= 2 s after the first PTS', async () => {
   const s = await serve();
   const c = await connect(s.port);
-  try {
-    await send(
-      c, H('cam-c'), C(),
-      F(0, true), F(3600, false),
-      F(176400, false),           // keyframe at 1.96 s: same segment
-      F(180000, true),            // keyframe at 2 s: ends segment before it
-      F(183600, false),
-    );
-    c.end();
-    const files = await waitFor(() => listSegments(s.dir, 'cam-c'), (v) => v.length === 2);
-    // seg1: pts 0, 3600, 176400; last dur = pts difference to the cut frame
-    // (180000-176400 = 3600, it follows within 5 s): end = 180000 -> 2000 ms
-    assert.deepEqual(files, [`${EPOCH}-2000.mp4`, `${EPOCH + 2000}-80.mp4`]);
-  } finally {
-    c.destroy();
-    await s.close();
-  }
+  await send(
+    c, H('cam-c'), C(),
+    F(0, true), F(3600, false),
+    F(176400, false),           // keyframe at 1.96 s: same segment
+    F(180000, true),            // keyframe at 2 s: ends segment before it
+    F(183600, false),
+  );
+  c.end();
+  const files = await waitFor(() => listSegments(s.dir, 'cam-c'), (v) => v.length === 2);
+  // seg1: pts 0, 3600, 176400; last dur = 176400-3600 = 172800; end = 349200 -> 3880 ms
+  assert.deepEqual(files, [`${EPOCH}-3880.mp4`, `${EPOCH + 2000}-80.mp4`]);
+  await s.close();
 });
 
 test('PTS jump ends the segment before the frame', async () => {

@@ -1,0 +1,371 @@
+== dependencies: npm install --ignore-scripts --no-audit --no-fund
+
+added 3 packages in 2s
+== your tests: npm run build && npm test
+
+> app@1.0.0 build
+> tsc --noEmit
+
+
+> app@1.0.0 test
+> node --test --test-timeout=30000 --test-reporter=spec test/*.test.ts
+
+✔ recovery finalizes a temp file left by a kill (75.84944ms)
+✔ recovery truncates a torn trailing fragment (58.608772ms)
+✔ recovery drops a temp with no complete fragment (2.333326ms)
+✔ recovery drops an empty or unrecognizable temp file (1.787665ms)
+✔ recovery keeps frames that were fsynced before the power cut (79.717961ms)
+✔ happy path: segment on close, named within 1 s (94.19637ms)
+✔ frames before the first keyframe are not recorded (87.71019ms)
+✔ segment ends at the first keyframe >= 2 s after the first PTS (98.385565ms)
+✔ PTS jump ends the segment before the frame (89.988248ms)
+✔ non-keyframe after a PTS jump is dropped until a keyframe (142.726149ms)
+✔ 60 s cap ends a segment before a non-keyframe (59.456945ms)
+✔ configuration change ends the segment; frames until next keyframe dropped (150.257707ms)
+✔ re-sending the same configuration changes nothing (71.505838ms)
+✔ takeover ends the old connection and keeps its segment (142.131116ms)
+✔ protocol violations close the connection, data kept (137.592786ms)
+✔ bad hello and oversized body close the connection (4.127825ms)
+✔ frames split across TCP writes are parsed (162.638776ms)
+✔ one connection failure never affects another (57.146988ms)
+✖ segments are cut at keyframes: 175 frames, key every 25 (272.912946ms)
+✖ every frame exactly once: 300 frames, uneven pts and sizes (420.208488ms)
+✖ frames before a keyframe are not recorded (117.5911ms)
+✖ keyframes far apart (294.028456ms)
+✖ sixty seconds at most (183.821154ms)
+✖ pts going back ends the segment (108.051699ms)
+✖ equal pts ends the segment (61.580361ms)
+✖ gaps over five seconds end the segment (88.184117ms)
+✖ a new configuration starts a new segment (55.393081ms)
+✖ times beyond 32 bits (41.518134ms)
+✔ a single frame (27.669937ms)
+✖ large frames and sizes: 4 MiB message, 16x8192 (190.660397ms)
+✖ cut at a keyframe 2 s in: last duration is the pts difference to it (3.147926ms)
+✔ only finished segments have names while streaming (2535.725324ms)
+✔ exact top-level box list and per-frame fragments (48.27291ms)
+✔ moov layout: track 1, 90000 timescale, vide handler, avcC, trex (81.914133ms)
+✔ avcC carries exactly the SPS and PPS; avc1 has the hello size (63.785003ms)
+✔ tfdt rises from 0, mfhd from 1, keyframes sync only, mdat exact (75.731291ms)
+✔ finalize(nextPts) patches the last sample duration to the pts difference (56.092297ms)
+✔ single frame segment: duration 3600, length 40 ms (59.613873ms)
+ℹ tests 38
+ℹ suites 0
+ℹ pass 26
+ℹ fail 12
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 4668.435238
+
+✖ failing tests:
+
+test at test/strict.test.ts:131:1
+✖ segments are cut at keyframes: 175 frames, key every 25 (272.912946ms)
+  AssertionError [ERR_ASSERTION]: seg 0 sample 1 key flag
+  
+  true !== false
+  
+      at streamAndCheck (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:115:16)
+      at async TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:137:3)
+      at async Test.run (node:internal/test_runner/test:1439:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:358:3) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: true,
+    expected: false,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/strict.test.ts:140:1
+✖ every frame exactly once: 300 frames, uneven pts and sizes (420.208488ms)
+  AssertionError [ERR_ASSERTION]: seg 0 sample 1 key flag
+  
+  true !== false
+  
+      at streamAndCheck (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:115:16)
+      at async TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:154:3)
+      at async Test.run (node:internal/test_runner/test:1439:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1004:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: true,
+    expected: false,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/strict.test.ts:157:1
+✖ frames before a keyframe are not recorded (117.5911ms)
+  AssertionError [ERR_ASSERTION]: seg 0 sample 0 bytes
+  + actual - expected
+  
+    Buffer(44) [Uint8Array] [
+      0,
+      0,
+      0,
+      40,
+      101,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30,
+  +   30
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0,
+  -   0
+    ]
+  
+      at streamAndCheck (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:113:16)
+      at async TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:164:3)
+      at async Test.run (node:internal/test_runner/test:1439:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1004:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: <Buffer 00 00 00 28 65 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e 1e>,
+    expected: <Buffer 00 00 00 28 65 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00>,
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at test/strict.test.ts:167:1
+✖ keyframes far apart (294.028456ms)
+  AssertionError [ERR_ASSERTION]: seg 0 sample 1 key flag
+  
+  true !== false
+  
+      at streamAndCheck (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:115:16)
+      at async TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:173:3)
+      at async Test.run (node:internal/test_runner/test:1439:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1004:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: true,
+    expected: false,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/strict.test.ts:176:1
+✖ sixty seconds at most (183.821154ms)
+  AssertionError [ERR_ASSERTION]: seg 0 sample 1 key flag
+  
+  true !== false
+  
+      at streamAndCheck (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:115:16)
+      at async TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:183:3)
+      at async Test.run (node:internal/test_runner/test:1439:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1004:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: true,
+    expected: false,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/strict.test.ts:186:1
+✖ pts going back ends the segment (108.051699ms)
+  AssertionError [ERR_ASSERTION]: seg 0 sample 1 key flag
+  
+  true !== false
+  
+      at streamAndCheck (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:115:16)
+      at async TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:192:3)
+      at async Test.run (node:internal/test_runner/test:1439:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1004:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: true,
+    expected: false,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/strict.test.ts:195:1
+✖ equal pts ends the segment (61.580361ms)
+  AssertionError [ERR_ASSERTION]: seg 0 sample 1 key flag
+  
+  true !== false
+  
+      at streamAndCheck (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:115:16)
+      at async TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:202:3)
+      at async Test.run (node:internal/test_runner/test:1439:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1004:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: true,
+    expected: false,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/strict.test.ts:205:1
+✖ gaps over five seconds end the segment (88.184117ms)
+  AssertionError [ERR_ASSERTION]: seg 0 sample 1 key flag
+  
+  true !== false
+  
+      at streamAndCheck (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:115:16)
+      at async TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:214:3)
+      at async Test.run (node:internal/test_runner/test:1439:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1004:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: true,
+    expected: false,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/strict.test.ts:217:1
+✖ a new configuration starts a new segment (55.393081ms)
+  AssertionError [ERR_ASSERTION]: seg 0 sample 1 key flag
+  
+  true !== false
+  
+      at streamAndCheck (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:115:16)
+      at async TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:228:3)
+      at async Test.run (node:internal/test_runner/test:1439:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1004:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: true,
+    expected: false,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/strict.test.ts:232:1
+✖ times beyond 32 bits (41.518134ms)
+  AssertionError [ERR_ASSERTION]: seg 0 sample 1 key flag
+  
+  true !== false
+  
+      at streamAndCheck (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:115:16)
+      at async TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:241:3)
+      at async Test.run (node:internal/test_runner/test:1439:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1004:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: true,
+    expected: false,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/strict.test.ts:251:1
+✖ large frames and sizes: 4 MiB message, 16x8192 (190.660397ms)
+  AssertionError [ERR_ASSERTION]: seg 0 sample 1 key flag
+  
+  true !== false
+  
+      at streamAndCheck (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:115:16)
+      at async TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:255:3)
+      at async Test.run (node:internal/test_runner/test:1439:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1004:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: true,
+    expected: false,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/strict.test.ts:258:1
+✖ cut at a keyframe 2 s in: last duration is the pts difference to it (3.147926ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + undefined
+  - 8000
+  
+      at TestContext.<anonymous> (file:///home/coder/nuhk-dev/tools/work/segments-ts-1-swift-g/src/test/strict.test.ts:265:10)
+      at Test.runInAsyncScope (node:internal/test_runner/test:882:14)
+      at Test.run (node:internal/test_runner/test:1432:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:1004:18)
+      at Test.postRun (node:internal/test_runner/test:1572:19)
+      at Test.run (node:internal/test_runner/test:1497:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:1004:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: undefined,
+    expected: 8000,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+== the build the scorer uses: true
+== start check: run it as the scorer does, with PORT and DATA_DIR set; it must listen within 10 s
+starts: listening on 127.0.0.1:30430
+== exit 1

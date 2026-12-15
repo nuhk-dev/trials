@@ -1,0 +1,14 @@
+== dependencies: npm install --ignore-scripts --no-audit --no-fund
+
+added 3 packages in 4s
+== your tests: npm run build && npm test
+
+> app@1.0.0 build
+> tsc --noEmit
+
+test/helper.ts(75,14): error TS2339: Property 'closeAllConnections' does not exist on type 'Server'.
+test/helper.ts(85,13): error TS2339: Property 'closeAllConnections' does not exist on type 'Server'.
+== the build the scorer uses: true
+== start check: run it as the scorer does, with PORT and DATA_DIR set; it must listen within 10 s
+starts: listening on 127.0.0.1:32130
+== exit 1
