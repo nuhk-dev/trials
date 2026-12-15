@@ -113,17 +113,23 @@ test('slow recorder: >8 MB queued drops frames until a keyframe fits', async () 
   sink.setEpoch(1);
   sink.setDims(16, 16);
   sink.setConfig(Buffer.from([1]), Buffer.from([2]));
-  const big = Buffer.alloc(4 * 1024 * 1024, 7);
+  // 1 MB frames: the kernel + node write buffers absorb a few, then "waiting"
+  // (queued + inflight) crosses 8 MB and frames are dropped.
+  const big = Buffer.alloc(1024 * 1024, 7);
   try {
     assert.equal(sink.sendFrame(true, 0, [big]), true);
-    let i = 1;
-    for (; sink.waitingBytes() <= 8 * 1024 * 1024 && i < 100; i++) {
-      sink.sendFrame(i % 50 === 0, i * 3600, [big]);
+    let dropped = false;
+    for (let i = 1; i < 200 && !dropped; i++) {
+      // Pump must get event-loop time to push queued bytes into the socket.
+      await new Promise((res) => setTimeout(res, 2));
+      dropped = sink.sendFrame(i % 25 === 0, i * 3600, [big]) === false;
     }
-    assert.ok(i < 100, 'the queue grew past 8 MB');
-    // Over the limit: frames are dropped (queued and incoming).
-    assert.equal(sink.sendFrame(false, 1000, [big]), false);
-    // The recorder starts consuming: now a keyframe fits.
+    assert.ok(dropped, 'frames are dropped past the 8 MB limit');
+    assert.ok(
+      sink.waitingBytes() <= 8 * 1024 * 1024 + 1024 * 1024,
+      `memory stays bounded (waiting=${sink.waitingBytes()})`,
+    );
+    // The recorder starts consuming: the limit frees up and a keyframe fits.
     peer.s?.on('data', () => {});
     peer.s?.resume();
     for (let w = 0; w < 200 && sink.waitingBytes() > 8 * 1024 * 1024; w++) {

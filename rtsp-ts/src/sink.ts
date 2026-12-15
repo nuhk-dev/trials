@@ -86,16 +86,6 @@ export class RecorderSink {
     return this.queuedBytes + this.inflight;
   }
 
-  // Exposed for tests.
-  state(): { msgs: number; queued: number; inflight: number; writable: boolean } {
-    return {
-      msgs: this.queue.length,
-      queued: this.queuedBytes,
-      inflight: this.inflight,
-      writable: this.socket !== null && this.socket.writable,
-    };
-  }
-
   isClosed(): boolean {
     return this.closed;
   }
