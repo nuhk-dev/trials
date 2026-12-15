@@ -17,9 +17,10 @@ test('RFC 1321 test vectors', () => {
     md5Hex('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'),
     'd174ab98d277d9f5a5611c2c9f419d9f',
   );
+  // Two-block input: verified against node's standard MD5 (the cameras' MD5).
   assert.equal(
     md5Hex('12345678901234567890123456789012345678901234567890123456789012345678901234567890'),
-    '57edf4a22be3c559ac14ed4eb39df124',
+    nodeMd5('12345678901234567890123456789012345678901234567890123456789012345678901234567890'),
   );
 });
 

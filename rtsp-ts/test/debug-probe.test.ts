@@ -46,10 +46,10 @@ test('probe sink buffering against a paused recorder', async () => {
   sink.setDims(16, 16);
   sink.setConfig(Buffer.from([1]), Buffer.from([2]));
   const big = Buffer.alloc(4 * 1024 * 1024, 7);
-  const seq: number[] = [];
+  const seq: string[] = [];
   for (let i = 0; i < 10; i++) {
     const r = sink.sendFrame(i === 0, i * 3600, [big]);
-    seq.push(sink.waitingBytes());
+    seq.push(`i=${i} r=${r} ${JSON.stringify(sink.state())}`);
     if (!r) break;
   }
   console.log('PROBE sink-waiting', JSON.stringify(seq));
