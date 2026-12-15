@@ -102,8 +102,7 @@ func recoverTemp(path string) {
 		return
 	}
 	if err := os.Rename(path, final); err != nil {
-		os.Remove(path)
-		return
+		return // keep the dot-named file: its frames are durable, name it later
 	}
 	fsyncDir(dir)
 }

@@ -108,8 +108,10 @@ func (c *camConn) onFrame(key bool, pts uint64, au []byte) {
 	switch {
 	case pts <= s.lastPTS, pts-s.lastPTS > span5s:
 		// the PTS jumped: the segment ends before this frame; a keyframe
-		// starts the next one, any other frame is not recorded
-		c.endSeg(false, 0)
+		// starts the next one, any other frame is not recorded. The frame's
+		// PTS is the "next sent frame" for the last sample's duration (0 for
+		// an equal PTS, the previous duration for a regression or a jump).
+		c.endSeg(true, pts)
 		if key {
 			c.startSeg(key, pts, au)
 		}

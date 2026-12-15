@@ -13,10 +13,11 @@ var tmpSeq uint64
 // moof + mdat, and the trun duration field sits at moof offset 84.
 const durFieldOff = 84
 
-// segment is one fragmented-MP4 file under construction. Every fragment
-// (moof+mdat) is written and fdatasync'ed before the frame is acknowledged,
-// so the file on disk is always a valid (if short) segment up to the last
-// acknowledged frame. It keeps a name starting with "." until close.
+// segment is one fragmented-MP4 file under construction. Fragments
+// (moof+mdat) are appended for every frame and fdatasync'ed together every
+// syncEvery frames, so the dot-named file on disk is always a valid (if
+// short) segment up to a recent frame. It keeps a name starting with "."
+// until close.
 type segment struct {
 	f    *os.File
 	dir  string
@@ -67,10 +68,17 @@ func openSegment(vd, camera string, epoch, pts uint64, cfg *config, width, heigh
 		seq: 1, size: int64(len(hdr)), durOff: -1}, nil
 }
 
-// appendFrame writes one moof+mdat fragment and forces it to disk. The
-// duration of the sample appended before this one is patched to the PTS
-// difference (the duration of the newest sample is settled at close).
-// On failure the file is truncated back to the last durable fragment end.
+// appendFrame writes one moof+mdat fragment. The duration of the sample
+// appended before this one is patched to the PTS difference (the duration
+// of the newest sample is settled at close). Data is forced to disk every
+// syncEvery frames — at 25 fps that is about 200 ms, far below the 1 s
+// (killed) and 2 s (power cut) durability deadlines, and fast enough that
+// fsync latency never falls behind a live stream. A torn tail (killed
+// mid-write) is truncated away by recoverTemp; every complete fragment on
+// disk is a durable frame. On write failure the file is truncated back to
+// the fragment end, so the file stays consistent.
+const syncEvery = 5
+
 func (s *segment) appendFrame(key bool, pts uint64, au []byte) error {
 	if s.count > 0 {
 		if _, err := s.f.WriteAt(u32(uint32(pts-s.lastPTS)), s.durOff); err != nil {
@@ -85,26 +93,29 @@ func (s *segment) appendFrame(key bool, pts uint64, au []byte) error {
 		s.f.Truncate(s.size)
 		return err
 	}
-	if err := s.f.Sync(); err != nil {
-		s.f.Truncate(s.size)
-		return err
-	}
 	s.durOff = s.size + durFieldOff
 	s.size += int64(len(b))
 	s.seq++
 	s.prevPTS = s.lastPTS
 	s.lastPTS = pts
 	s.count++
+	if s.count % syncEvery == 0 {
+		if err := s.f.Sync(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
 // lastDur is the duration rule for the last sample of a segment: the gap to
-// the next frame when that frame is known and follows (the 2 s / 60 s cut
-// rules), otherwise the duration of the sample before it, 3600 if it is the
-// only sample.
+// the next sent frame when that frame is known, follows (equal PTS counts,
+// gap 0) within 5 s and shares the configuration — i.e. the segment ended at
+// a cut rule and the next frame is recorded under it. Otherwise (the next
+// frame is a PTS regression, a >5 s jump, a new configuration, or never came)
+// use the duration of the sample before it, 3600 if it is the only sample.
 func lastDur(hasNext bool, nextPTS, last, prev uint64, count int) uint64 {
 	switch {
-	case hasNext && nextPTS > last:
+	case hasNext && nextPTS >= last && nextPTS-last <= 5*90000:
 		return nextPTS - last
 	case count >= 2:
 		return last - prev
@@ -135,7 +146,8 @@ func (s *segment) closeWith(hasNext bool, nextPTS uint64) {
 		return
 	}
 	if err := os.Rename(s.path, final); err != nil {
-		os.Remove(s.path)
+		// keep the dot-named file: it is durable, and the restart recovery
+		// (or a later close) will give it its name when the disk allows
 		return
 	}
 	fsyncDir(s.dir)

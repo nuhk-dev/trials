@@ -43,7 +43,7 @@ func simulate(pts []uint64, keys []bool) []segExp {
 		last := pts[seg.samps[len(seg.samps)-1].idx]
 		var dur uint64
 		switch {
-		case hasNext && nextPTS > last:
+		case hasNext && nextPTS >= last && nextPTS-last <= 450000:
 			dur = nextPTS - last
 		case len(seg.samps) >= 2:
 			lm := pts[seg.samps[len(seg.samps)-2].idx]
@@ -69,7 +69,7 @@ func simulate(pts []uint64, keys []bool) []segExp {
 		last := pts[seg.samps[len(seg.samps)-1].idx]
 		switch {
 		case p <= last, p-last > 450000:
-			closeSeg(false, 0)
+			closeSeg(true, p)
 			if key {
 				open()
 				s = len(segs) - 1

@@ -334,17 +334,18 @@ func checkMoov(t *testing.T, moov []byte, w, h uint16, sps, pps []byte) {
 	if len(entries) != 1 || entries[0].typ != "avc1" {
 		t.Fatalf("stsd entries = %v", types(entries))
 	}
-	// Standard VisualSampleEntry: a client parses these fixed fields and
-	// finds the avcC box after exactly 74 bytes: reserved[6] data_ref(2)
-	// pre_defined(2) reserved[6] width(4) height(4) horiz(4) vert(4)
-	// reserved(4) frame_count(2) compressorname(32) depth(2) pre_defined(2).
+	// Standard VisualSampleEntry (ISO/IEC 14496-12): a standard client finds
+	// the avcC box after exactly 78 bytes of fixed fields: reserved[6]
+	// data_ref(2) pre_defined(2) reserved(2) pre_defined[12] width(2)
+	// height(2) horiz(4) vert(4) reserved(4) frame_count(2)
+	// compressorname(32) depth(2) pre_defined(2).
 	avc := entries[0].data
-	if len(avc) < 74 {
-		t.Fatalf("avc1 header = %d bytes, want 74 before avcC", len(avc))
+	if len(avc) < 78 {
+		t.Fatalf("avc1 header = %d bytes, want 78 before avcC", len(avc))
 	}
-	if binary.BigEndian.Uint32(avc[16:20]) != uint32(w) || binary.BigEndian.Uint32(avc[20:24]) != uint32(h) {
+	if binary.BigEndian.Uint16(avc[24:26]) != w || binary.BigEndian.Uint16(avc[26:28]) != h {
 		t.Fatalf("avc1 size = %dx%d, want %dx%d",
-			binary.BigEndian.Uint32(avc[16:20]), binary.BigEndian.Uint32(avc[20:24]), w, h)
+			binary.BigEndian.Uint16(avc[24:26]), binary.BigEndian.Uint16(avc[26:28]), w, h)
 	}
 	for i := 0; i < 6; i++ {
 		if avc[i] != 0 {
@@ -354,13 +355,13 @@ func checkMoov(t *testing.T, moov []byte, w, h uint16, sps, pps []byte) {
 	if binary.BigEndian.Uint16(avc[6:8]) != 1 {
 		t.Fatal("data_reference_index != 1")
 	}
-	if binary.BigEndian.Uint16(avc[36:38]) != 1 {
+	if binary.BigEndian.Uint16(avc[40:42]) != 1 {
 		t.Fatal("frame_count != 1")
 	}
-	if binary.BigEndian.Uint16(avc[70:72]) != 0x0018 {
+	if binary.BigEndian.Uint16(avc[74:76]) != 0x0018 {
 		t.Fatal("depth != 0x0018")
 	}
-	kids2, err := parseBoxes(avc[74:])
+	kids2, err := parseBoxes(avc[78:])
 	if err != nil || len(kids2) != 1 || kids2[0].typ != "avcC" {
 		t.Fatalf("avc1 children = %v", types(kids2))
 	}

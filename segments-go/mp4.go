@@ -37,11 +37,11 @@ func concat(parts ...[]byte) []byte {
 }
 
 const (
-	// ISO/IEC 14496-12 sample_flags: leading=0,
-	// sample_depends_on=2, is_depended_on=2, has_reordering=2, sync.
-	flagsSync = uint32(0x02A00000)
-	// sample_depends_on=1, is_depended_on=1, has_reordering=1, non-sync.
-	flagsNonSync = uint32(0x01510000)
+	// ISO/IEC 14496-12 sample_flags (the values FFmpeg's muxer has always
+	// written): sample_is_non_sync_sample is bit 24 — 0 for sync/keyframe
+	// samples, 1 for every other frame.
+	flagsSync = uint32(0x02000000)
+	flagsNonSync = uint32(0x01020000)
 	// Default per-frame sample duration written into trun (40 ms at 90 kHz);
 	// exact durations of trailing frames are recomputed at segment close.
 	sampleDur = uint32(3600)
@@ -79,13 +79,14 @@ func buildMoov(sps, pps []byte, width, height uint16) []byte {
 		identityMatrix, make([]byte, 24), u32(2)))
 
 	// Standard VisualSampleEntry (ISO/IEC 14496-12): SampleEntry header
-	// (reserved[6] + data_reference_index), then pre_defined(2) +
-	// reserved[6], width/height as 32-bit, resolutions, reserved,
-	// frame_count, compressorname[32], depth, pre_defined. 74 bytes total
-	// before the avcC box.
+	// (reserved[6] + data_reference_index(2)), then pre_defined(2) +
+	// reserved(2) + pre_defined(12), width(2), height(2), horiz- and
+	// vertresolution(4 each), reserved(4), frame_count(2),
+	// compressorname(32), depth(2), pre_defined(2): 78 bytes of fixed
+	// fields, then the codec boxes (avcC).
 	avc1 := box("avc1", concat(make([]byte, 6), u16(1),
-		u16(0), make([]byte, 6),
-		u32(uint32(width)), u32(uint32(height)),
+		u16(0), u16(0), make([]byte, 12),
+		u16(width), u16(height),
 		u32(0x00480000), u32(0x00480000), u32(0),
 		u16(1), make([]byte, 32), u16(0x0018), u16(0xFFFF),
 		buildAvcC(sps, pps)))
