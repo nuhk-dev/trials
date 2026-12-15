@@ -119,8 +119,12 @@ AVCC = box(b"avcC", cs.Struct(
         cs.Padding(6),
         "length_size_minus_one" / cs.Const(3, cs.BitsInteger(2)),
     ),
-    "num_sps" / cs.Int8ub,
-    "sps" / avcc_entries(this.num_sps),
+    # the SPS count byte carries 3 reserved bits set (11100000 | count)
+    "num_sps" / cs.BitStruct(
+        cs.Padding(3),
+        "count" / cs.BitsInteger(5),
+    ),
+    "sps" / avcc_entries(this.num_sps.count),
     "num_pps" / cs.Int8ub,
     "pps" / avcc_entries(this.num_pps),
     "extra" / cs.GreedyBytes,

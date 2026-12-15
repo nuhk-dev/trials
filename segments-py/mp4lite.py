@@ -114,8 +114,10 @@ def parse_moov(buf: bytes, b: Box) -> dict:
         "avc1 data_size must be 0"
     assert struct.unpack_from(">H", buf, avc1.start + 8 + 40)[0] == 1, \
         "avc1 frame_count must be 1"
-    assert struct.unpack_from(">H", buf, avc1.end - 4)[0] == 0x18, \
+    assert struct.unpack_from(">H", buf, avc1.start + 8 + 74)[0] == 0x18, \
         "avc1 depth must be 0x18"
+    assert struct.unpack_from(">h", buf, avc1.start + 8 + 76)[0] == -1, \
+        "avc1 color_table_id must be -1"
     assert [b.typ for b in avcc_children] == [b"avcC"]
     avcc = avcc_children[0]
     p = avcc.start + 8

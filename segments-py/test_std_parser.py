@@ -46,7 +46,8 @@ def top_boxes(buf: bytes) -> list[mp4lite.Box]:
     return tops
 
 
-def parse_segment(buf: bytes) -> dict[str, Any]:
+def parse_segment(buf: bytes, sps: bytes = SPS, pps: bytes = PPS
+                  ) -> dict[str, Any]:
     """Parse a whole segment with the construct grammar; return what the
     hidden file check cares about."""
     tops = top_boxes(buf)
@@ -57,15 +58,15 @@ def parse_segment(buf: bytes) -> dict[str, Any]:
 
     mp4spec.FTYP.parse(buf[tops[0].start:tops[0].end])
     moov = mp4spec.MOOV.parse(buf[tops[1].start:tops[1].end])
-    assert moov.mvhd.fields.timescale == 90000
-    assert moov.trak.tkhd.fields.track_ID == 1
-    assert moov.trak.mdia.mdhd.fields.timescale == 90000
-    assert moov.trak.mdia.hdlr.fields.handler_type == b"vide"
-    assert moov.mvex.trex.fields.track_ID == 1
+    assert moov.mvhd.body.fields.timescale == 90000
+    assert moov.trak.tkhd.body.fields.track_ID == 1
+    assert moov.trak.mdia.mdhd.body.fields.timescale == 90000
+    assert moov.trak.mdia.hdlr.body.fields.handler_type == b"vide"
+    assert moov.mvex.trex.body.fields.track_ID == 1
 
     stsd = moov.trak.mdia.minf.stbl.stsd
-    assert stsd.fields.entry_count == 1
-    avc1_bytes = stsd.fields.avc1
+    assert stsd.body.fields.entry_count == 1
+    avc1_bytes = stsd.body.fields.avc1
     avc1 = mp4spec.AVC1.parse(avc1_bytes)
     assert avc1.size == len(avc1_bytes)
     assert (avc1.body.width, avc1.body.height) == (640, 480)
@@ -76,8 +77,9 @@ def parse_segment(buf: bytes) -> dict[str, Any]:
     assert avc1.body.rest == b""
     avcc = avc1.body.avcc.body
     assert avcc.nal_lengths.length_size_minus_one == 3     # 4-byte NAL lengths
-    assert [e.nalu for e in avcc.sps] == [SPS]            # exactly one SPS
-    assert [e.nalu for e in avcc.pps] == [PPS]            # exactly one PPS
+    assert avcc.num_sps.count == 1 and avcc.num_pps == 1
+    assert [e.nalu for e in avcc.sps] == [sps]            # exactly one SPS
+    assert [e.nalu for e in avcc.pps] == [pps]            # exactly one PPS
     assert avcc.extra == b""
 
     frags: list[dict[str, Any]] = []
@@ -187,7 +189,7 @@ def test_new_config_segment_carries_the_new_avcc(tmp_path: Path) -> None:
                 seg_name(EPOCH, 14400, 18000, 3600)]
         assert wait_for(lambda: srv.segs("std3") == want, 5.0)
         first = parse_segment(srv.read("std3", want[0]))
-        second = parse_segment(srv.read("std3", want[1]))
+        second = parse_segment(srv.read("std3", want[1]), sps2, pps2)
         assert [e.nalu for e in first["avc1"].body.avcc.body.sps] == [SPS]
         assert [e.nalu for e in second["avc1"].body.avcc.body.sps] == [sps2]
         assert [e.nalu for e in second["avc1"].body.avcc.body.pps] == [pps2]
@@ -223,13 +225,13 @@ def test_builder_moov_parses_at_extremes() -> None:
     tops = top_boxes(buf)
     moov = mp4spec.MOOV.parse(buf[tops[1].start:tops[1].end])
     stsd = moov.trak.mdia.minf.stbl.stsd
-    avc1 = mp4spec.AVC1.parse(stsd.fields.avc1)
+    avc1 = mp4spec.AVC1.parse(stsd.body.fields.avc1)
     assert avc1.size == 8 + 78 + avc1.body.avcc.size
     assert (avc1.body.width, avc1.body.height) == (16, 8192)
     assert [e.nalu for e in avc1.body.avcc.body.sps] == [sps2]
     # the checker's walk: children start at avc1+86 (ftyp also spells "avc1")
-    avcc_at = buf.index(b"avcC", 64) - 4
-    avc1_at = buf.index(b"avc1", 64)
+    avcc_at = buf.index(b"avcC", 64) - 4     # avcC box start
+    avc1_at = buf.index(b"avc1", 64) - 4     # avc1 box start
     assert avcc_at - avc1_at == 86
 
 
@@ -250,4 +252,4 @@ def test_iso_76_byte_entry_is_rejected() -> None:
     good = app.build_ftyp() + app.build_moov(640, 480, SPS, PPS)
     tops = top_boxes(good)
     moov = mp4spec.MOOV.parse(good[tops[1].start:tops[1].end])
-    mp4spec.AVC1.parse(moov.trak.mdia.minf.stbl.stsd.fields.avc1)  # parses
+    mp4spec.AVC1.parse(moov.trak.mdia.minf.stbl.stsd.body.fields.avc1)  # parses
