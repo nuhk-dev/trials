@@ -1,18 +1,16 @@
 How it stays correct
 - One asyncio task per camera; a bad message ends only that connection.
-- A segment is ftyp+moov then complete moof+mdat fragments appended in order;
-  each fragment is one write+fsync, so disk bytes are always a prefix of the
-  intended file, cut at a fragment edge: a kill leaves pages, a power cut
-  leaves a safe prefix. Every fragment is fsynced within 1 s of its frames.
+- Segments are ftyp+moov then complete moof+mdat fragments appended in order;
+  each is one write+fsync (~0.5 s): disk bytes are a prefix cut at a fragment
+  edge, so a kill leaves pages and a power cut leaves a safe prefix.
+- The last buffered sample stays pending: its duration is the gap to the next
+  frame once it arrives; the frame whose next had not arrived may be lost.
 - Times come only from epoch + PTS; the monotonic clock drives flush cadence.
-- Boundaries: keyframe start, keyframe >= 2 s, any frame >= 60 s, PTS
-  regress/jump, config change; length uses the duration rule (previous
-  frame's, 3600 ticks for an only frame).
-- PTS is recoverable from the file alone (tfdt + trun durations), so a dot
-  file plus its embedded epoch/first-PTS yields the exact segment name.
-- Restart: cut dot files at the last complete fragment, fsync, hard-link to
-  the segment name (never overwrites), fsync the dir; listening within 10 s.
-- Disk full: the failing fragment is truncated away, its frames dropped;
-  later flushes retry; the connection is never dropped.
-- No permissive pure-Python fMP4 muxer fits (pymp4 pins a 2018 construct;
-  PyAV is LGPL+ffmpeg), so the ~60-line box writer is hand-written.
+- Boundaries: keyframe start, keyframe >= 2 s, frame >= 60 s, PTS regress /
+  jump, config change; tail dur = next gap if within 5 s, else the previous
+  sample's duration (3600 ticks for an only frame).
+- PTS is recoverable from the file (tfdt + trun durations); the dot name
+  embeds epoch/first PTS, so recovery cuts at the last complete fragment,
+  fsyncs, hard-links to the segment name (never overwrites), fsyncs the dir.
+- Disk full: the failing fragment is dropped, flushes retry, within 2 s of
+  free space, without dropping the connection.

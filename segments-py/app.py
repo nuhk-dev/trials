@@ -28,7 +28,7 @@ SIXTY_SEC = 60 * PTS_HZ       # 5400000 ticks
 FIVE_SEC = 5 * PTS_HZ         # 450000 ticks
 DEFAULT_DUR = 3600            # ticks (40 ms) for an only frame / fragment tail
 MAX_BODY = 4 * 1024 * 1024
-FLUSH_INTERVAL = 1.0          # seconds between fragment flushes (and fsyncs)
+FLUSH_INTERVAL = 0.5          # seconds between fragment flushes (and fsyncs)
 RETRY_INTERVAL = 0.2          # seconds between retries when the disk is full
 DOT_PREFIX = ".seg-"
 CAM_RE = re.compile(r"[a-z0-9-]{1,40}\Z")
@@ -65,18 +65,23 @@ def build_ftyp() -> bytes:
 
 
 def build_avcc(sps: bytes, pps: bytes) -> bytes:
-    payload = (bytes([1, sps[1], sps[2], sps[3], 0xFF, 0xE1])
+    # profile/compat/level come from the SPS NAL header bytes; zeros if short
+    payload = (bytes([1]) + sps[1:4].ljust(3, b"\x00") + bytes([0xFF, 0xE1])
                + struct.pack(">H", len(sps)) + sps
                + bytes([1]) + struct.pack(">H", len(pps)) + pps)
     return _box(b"avcC", payload)
 
 
 def build_avc1(width: int, height: int, sps: bytes, pps: bytes) -> bytes:
-    # VisualSampleEntry fixed fields (70 B after the box header), then avcC.
+    # ISO/IEC 14496-12 VisualSampleEntry: reserved[6] + data_reference_index,
+    # pre_defined(2) + reserved(2) + pre_defined(12), width, height,
+    # horiz/vert resolution (0x00480000), frame_count (4 B), compressorname
+    # (32 B), depth (0x0018), pre_defined (-1): 76 B of fixed fields, so the
+    # child boxes (avcC) start at avc1+84.
     payload = (b"\x00" * 6 + struct.pack(">H", 1) + b"\x00" * 16
                + struct.pack(">HH", width, height)
                + struct.pack(">II", 0x00480000, 0x00480000)
-               + struct.pack(">I", 0) + struct.pack(">I", 1)
+               + struct.pack(">I", 1)
                + b"segments\0".ljust(32, b"\x00")
                + struct.pack(">HH", 0x0018, 0xFFFF)
                + build_avcc(sps, pps))
@@ -148,10 +153,13 @@ def fragment_durations(samples: list[Sample]) -> list[int]:
     return durs
 
 
-def build_fragment(seq: int, pts_rel: int, samples: list[Sample]) -> bytes:
-    """One moof+mdat pair. pts_rel = first sample PTS minus the segment's."""
+def build_fragment(seq: int, pts_rel: int, samples: list[Sample],
+                   durs: "list[int] | None" = None) -> bytes:
+    """One moof+mdat pair. pts_rel = first sample PTS minus the segment's.
+    durs: explicit per-sample durations; None = fragment_durations()."""
     n = len(samples)
-    durs = fragment_durations(samples)
+    if durs is None:
+        durs = fragment_durations(samples)
     entries = b"".join(
         struct.pack(">III", durs[i], len(samples[i].data),
                     SYNC_FLAGS if samples[i].key else NONSYNC_FLAGS)
@@ -248,6 +256,8 @@ def scan_dot_file(buf: bytes) -> tuple[int, list[int]]:
         if typ == b"moof":
             moof = (ps, pe)
         elif typ == b"mdat" and moof is not None:
+            # mdat directly follows the moof, so pe - 8 is the moof box end;
+            # the moof box starts 8 B before its payload start moof[0].
             frag = parse_fragment(buf, moof[0] - 8, pe - 8)
             moof = None
             if sum(frag.sizes) == pe - ps:  # mdat payload matches trun sizes
@@ -333,10 +343,11 @@ class SegmentWriter:
             raise
         self.good = len(head)
 
-    def write_fragment(self, samples: list[Sample]) -> bool:
+    def write_fragment(self, samples: list[Sample],
+                       durs: "list[int] | None" = None) -> bool:
         """Append one fragment; fsync it. Return False on any write error."""
         data = build_fragment(self.seq, samples[0].pts - self.first_pts,
-                              samples)
+                              samples, durs)
         try:
             write_all(self.fd, data)
             os.fsync(self.fd)
@@ -487,6 +498,7 @@ class CameraConnection:
         self.last_pts: int | None = None
         self.closed = False
         self.flush_task: asyncio.Task[None] | None = None
+        self.wlock = asyncio.Lock()  # serializes fragment writes + finalize
 
     async def run(self) -> None:
         try:
@@ -499,7 +511,7 @@ class CameraConnection:
                 if t == b"H":
                     await self.on_hello(body)
                 elif t == b"C":
-                    self.on_config(body)
+                    await self.on_config(body)
                 elif t == b"F":
                     await self.on_frame(body)
                 else:
@@ -545,13 +557,13 @@ class CameraConnection:
         self.app.replace(cam, self)
         self.flush_task = asyncio.create_task(self.flush_loop())
 
-    def on_config(self, body: bytes) -> None:
+    async def on_config(self, body: bytes) -> None:
         if self.camera is None:
             raise ValueError("config before hello")
         parse_config(body)  # validate
         if self.config == body:
             return  # same bytes change nothing
-        self.finalize_seg()
+        await self.finalize_seg(None)
         self.config = body
         self.await_key = True
 
@@ -563,7 +575,9 @@ class CameraConnection:
         key, pts, payload = parse_frame(body)
         if self.last_pts is not None and (pts <= self.last_pts
                                           or pts - self.last_pts > FIVE_SEC):
-            self.finalize_seg()
+            # A PTS that does not increase, or a gap over 5 s: the ending
+            # segment's last sample keeps the previous sample's duration.
+            await self.finalize_seg(None)
             self.last_pts = pts
             if key and self.open_seg(pts):
                 self.frag.append(Sample(pts, key, payload))
@@ -572,11 +586,14 @@ class CameraConnection:
         if self.seg is not None:
             first = self.seg.first_pts
             if pts - first >= SIXTY_SEC:
-                self.finalize_seg()
-                if self.open_seg(pts):
+                # End the segment; frames after it are dropped until the next
+                # keyframe (a segment always starts with a keyframe).
+                await self.finalize_seg(pts)
+                if key and self.open_seg(pts):
                     self.frag.append(Sample(pts, key, payload))
             elif pts - first >= TWO_SEC and key:
-                self.finalize_seg()
+                # Cut here: this keyframe is the ending segment's next frame.
+                await self.finalize_seg(pts)
                 if self.open_seg(pts):
                     self.frag.append(Sample(pts, key, payload))
             else:
@@ -601,29 +618,66 @@ class CameraConnection:
         self.await_key = False
         return True
 
-    def finalize_seg(self) -> None:
+    async def finalize_seg(self, next_pts: int | None) -> None:
         if self.seg is None:
             return
         seg, self.seg = self.seg, None
-        self.flush_now(seg)
-        seg.finalize(self.pts_list)
+        await self.flush_now(seg)
+        self.write_tail(seg, next_pts)
+        async with self.wlock:
+            seg.finalize(self.pts_list)
         self.pts_list = []
 
-    def flush_now(self, seg: "SegmentWriter | None") -> bool:
-        """Write the buffered fragment. False when the disk refused it."""
-        if not self.frag or seg is None:
+    async def flush_now(self, seg: "SegmentWriter | None") -> bool:
+        """Durably write every buffered sample except the last one, whose
+        duration is only known when the next frame arrives (it stays pending
+        as the tail). False when the disk refused the fragment; its frames
+        are lost. Loss of the tail frame is allowed (its next frame had not
+        arrived)."""
+        if seg is None or len(self.frag) < 2:
             return True
-        frag = self.frag
-        if seg.write_fragment(frag):
-            self.pts_list.extend(s.pts for s in frag)
-            self.frag = []
-            return True
-        return False
+        write = self.frag[:-1]
+        tail_pts = self.frag[-1].pts
+        durs = [write[i + 1].pts - write[i].pts
+                for i in range(len(write) - 1)]
+        durs.append(tail_pts - write[-1].pts)
+        async with self.wlock:
+            ok = await asyncio.to_thread(seg.write_fragment, write, durs)
+        if ok:
+            self.pts_list.extend(s.pts for s in write)
+        self.frag = self.frag[len(write):]  # refused frames are lost
+        return ok
+
+    def write_tail(self, seg: SegmentWriter, next_pts: int | None) -> None:
+        """Write the pending last sample with its final duration: the gap to
+        the next frame when that frame follows it within 5 s with the same
+        configuration, else the previous sample's duration (3600 if only)."""
+        if not self.frag:
+            return
+        tail = self.frag[0]
+        self.frag = []
+        prev = self.pts_list[-1] if self.pts_list else None
+        if next_pts is not None and prev is not None \
+                and next_pts > tail.pts and next_pts - tail.pts <= FIVE_SEC:
+            dur = next_pts - tail.pts
+        elif prev is not None:
+            dur = tail.pts - prev
+        else:
+            dur = DEFAULT_DUR
+        if seg.write_fragment([tail], [dur]):
+            self.pts_list.append(tail.pts)
 
     async def flush_loop(self) -> None:
         while not self.closed:
             await asyncio.sleep(FLUSH_INTERVAL)
-            await asyncio.to_thread(self.flush_now, self.seg)
+            if self.seg is not None:
+                await self.flush_now(self.seg)
+
+    async def flush_loop(self) -> None:
+        while not self.closed:
+            await asyncio.sleep(FLUSH_INTERVAL)
+            if self.seg is not None:
+                await self.flush_now(self.seg)
 
     async def close(self) -> None:
         if self.closed:
@@ -641,8 +695,11 @@ class CameraConnection:
             deadline = time.monotonic() + 1.0
             seg, self.seg = self.seg, None
             while True:
-                self.flush_now(seg)
-                if seg.finalize(self.pts_list):
+                await self.flush_now(seg)
+                self.write_tail(seg, None)
+                async with self.wlock:
+                    ok = seg.finalize(self.pts_list)
+                if ok:
                     break
                 if time.monotonic() >= deadline:
                     break

@@ -105,9 +105,9 @@ def parse_moov(buf: bytes, b: Box) -> dict:
     assert len(entries) == 1 and entries[0].typ == b"avc1"
     avc1 = entries[0]
     width, height = struct.unpack_from(">HH", buf, avc1.start + 8 + 24)
-    # avc1 is a VisualSampleEntry: 80 B of fixed fields after the header,
-    # then child boxes
-    avcc_children = boxes(buf, avc1.start + 88, avc1.end)
+    # avc1 is a VisualSampleEntry: 76 B of fixed fields after the 8 B header
+    # (frame_count is 32 bits), so child boxes start at avc1+84.
+    avcc_children = boxes(buf, avc1.start + 84, avc1.end)
     assert [b.typ for b in avcc_children] == [b"avcC"]
     avcc = avcc_children[0]
     p = avcc.start + 8

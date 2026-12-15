@@ -272,10 +272,14 @@ def test_kill_recovery(tmp_path: Path) -> None:
         time.sleep(2.3)  # frames were received > 1 s before the kill
         srv.kill()
         srv.start()  # restart: recovery must name the in-progress file
-        assert srv.segs("cam13") == [seg_name(EPOCH, 0, pts[-1], 3600)]
-        buf = srv.read("cam13", srv.segs("cam13")[0])
-        assert len(samples_of(buf)) == len(pts)
-        assert samples_of(buf) == [sample_au(p) for p in pts]
+        names = srv.segs("cam13")
+        assert len(names) == 1
+        buf = srv.read("cam13", names[0])
+        samples = samples_of(buf)
+        # every frame except the last (whose next had not arrived) survives
+        assert len(samples) == len(pts) - 1
+        assert samples == [sample_au(p) for p in pts[:-1]]
+        assert names[0] == seg_name(EPOCH, 0, pts[-2], 3600)
     finally:
         srv.stop()
 
@@ -285,8 +289,8 @@ def test_restart_accepts_fast(tmp_path: Path) -> None:
     srv.start()
     try:
         c = open_stream(srv, "cam14")
-        c.sendall(frame(0, True))
-        time.sleep(1.2)
+        c.sendall(frame(0, True) + frame(3600, True))
+        time.sleep(1.2)  # the first frame is durable; the tail is not
         srv.kill()
         t0 = time.time()
         srv.start()
@@ -294,7 +298,7 @@ def test_restart_accepts_fast(tmp_path: Path) -> None:
         # recovery named the killed camera's segment before the port opened
         assert srv.segs("cam14") == [f"{EPOCH:013d}-40.mp4"]
         c2 = open_stream(srv, "cam14")
-        c2.sendall(frame(3600, True))
+        c2.sendall(frame(7200, True))
         c2.close()
         assert wait_for(lambda: len(srv.segs("cam14")) == 2)
     finally:
