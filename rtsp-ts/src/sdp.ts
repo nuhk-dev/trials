@@ -15,6 +15,8 @@ interface FmtpEntry {
 interface MediaLike {
   type?: string;
   control?: string;
+  // sdp-transform parses a=rtpmap lines into media.n (probe-verified).
+  rtp?: RtpMapEntry[];
   rtpmap?: RtpMapEntry | RtpMapEntry[];
   fmtp?: FmtpEntry | FmtpEntry[];
 }
@@ -52,7 +54,7 @@ export function pickStream(
   const medias = parsed.media ?? [];
   for (const m of medias) {
     if (m.type !== 'video') continue;
-    const rtpmap = Array.isArray(m.rtpmap) ? m.rtpmap : m.rtpmap ? [m.rtpmap] : [];
+    const rtpmap = m.rtp ?? (Array.isArray(m.rtpmap) ? m.rtpmap : m.rtpmap ? [m.rtpmap] : []);
     const entry = rtpmap.find((r) => r.codec === 'H264' && Number(r.rate) === 90000);
     if (!entry) continue;
     const pt = entry.payload;

@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { md5Hex } from '../src/md5.ts';
 
 const nodeMd5 = (s: string | Buffer): string =>
-  createHash('md5').update(s, typeof s === 'string' ? 'utf8' : undefined).digest('hex');
+  createHash('md5').update(typeof s === 'string' ? Buffer.from(s, 'utf8') : s).digest('hex');
 
 // The RFC 1321 test suite.
 test('RFC 1321 test vectors', () => {
