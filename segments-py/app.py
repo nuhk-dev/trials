@@ -17,8 +17,6 @@ import os
 import re
 import signal
 import struct
-import sys
-import tempfile
 import time
 from typing import Any, NamedTuple
 
@@ -746,7 +744,8 @@ async def amain() -> None:
     os.makedirs(video_dir, exist_ok=True)
     app = App(video_dir)
     recover(video_dir)
-    app.server = await asyncio.start_server(app.handle, "127.0.0.1", port)
+    server = await asyncio.start_server(app.handle, "127.0.0.1", port)
+    app.server = server
     loop = asyncio.get_running_loop()
 
     def stop() -> None:
@@ -754,8 +753,8 @@ async def amain() -> None:
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop)
-    async with app.server:
-        await app.server.serve_forever()
+    async with server:
+        await server.serve_forever()
 
 
 def main() -> None:

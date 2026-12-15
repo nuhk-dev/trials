@@ -90,9 +90,12 @@ class Server:
                                      stderr=subprocess.PIPE)
         deadline = time.time() + 10
         while time.time() < deadline:
-            assert self.proc.poll() is None, \
-                "server exited: " + self.proc.stderr.read().decode(
-                    "utf-8", "replace")
+            if self.proc.poll() is not None:
+                err = b""
+                if self.proc.stderr is not None:
+                    err = self.proc.stderr.read()
+                raise AssertionError(
+                    "server exited: " + err.decode("utf-8", "replace"))
             try:
                 c = socket.create_connection(("127.0.0.1", port), 0.5)
                 c.close()
