@@ -18,10 +18,19 @@ function listen(server: net.Server): Promise<number> {
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
-  return Promise.race([
-    p,
-    new Promise<T>((_res, rej) => setTimeout(() => rej(new Error('timed out: ' + what)), ms)),
-  ]);
+  return new Promise<T>((res, rej) => {
+    const t = setTimeout(() => rej(new Error('timed out: ' + what)), ms);
+    p.then(
+      (v) => {
+        clearTimeout(t);
+        res(v);
+      },
+      (e) => {
+        clearTimeout(t);
+        rej(e);
+      },
+    );
+  });
 }
 
 interface RawRequest {
