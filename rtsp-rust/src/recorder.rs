@@ -41,9 +41,10 @@ pub fn build_f(key: bool, pts: u64, nals: &[Vec<u8>]) -> Vec<u8> {
     msg(b'F', body)
 }
 
-/// Producer-side recorder policy for one camera session: H first, C on
-/// (re)connect and on configuration change, frames from keyframes, drop
-/// over 8 MB pending until a keyframe that fits.
+/// Producer-side recorder policy for one camera session: nothing before
+/// the first connection is up, then H, C on (re)connect and on
+/// configuration change, frames from keyframes, drop over 8 MB pending
+/// until a keyframe that fits.
 pub struct Recorder {
     sink: Sink,
     camera: String,
@@ -52,6 +53,11 @@ pub struct Recorder {
     pps: Option<Vec<u8>>,
     dims: Option<(u32, u32)>,
     last_cfg: Option<(Vec<u8>, Vec<u8>)>,
+    /// a recorder connection has been established at least once (the writer
+    /// raises `resync` on every first successful connection); frames are
+    /// dropped before that, so H, C and the keyframe all land on a live
+    /// connection and never sit in a queue ahead of it
+    conn_up: bool,
     h_sent: bool,
     need_key: bool,
     dropping: bool,
@@ -67,6 +73,7 @@ impl Recorder {
             pps: None,
             dims: None,
             last_cfg: None,
+            conn_up: false,
             h_sent: false,
             need_key: true,
             dropping: false,
@@ -121,10 +128,14 @@ impl Recorder {
 
     pub fn submit(&mut self, key: bool, lost: bool, pts: u64, nals: Vec<Vec<u8>>) {
         if self.sink.resync.swap(false, Ordering::Relaxed) {
+            self.conn_up = true;
             self.h_sent = false;
             self.need_key = true;
             self.last_cfg = None;
             self.dropping = false;
+        }
+        if !self.conn_up {
+            return; // no recorder connection yet: the camera is read, frames drop
         }
         if lost {
             return;

@@ -434,9 +434,13 @@ impl Sess {
                         None => return false,
                         Some(Ev::Fatal) => return false,
                         Some(Ev::Inter { ch, data }) => {
-                            if ch == self.rtp_ch {
-                                wd = Box::pin(tokio::time::sleep(Duration::from_secs(5)));
-                            }
+                            // 5 s without any interleaved data: the camera
+                            // is silent and the session is over. A live
+                            // camera whose stream ends keeps sending RTCP
+                            // (sender reports), so RTCP counts as liveness:
+                            // the session only ends for a camera that stops
+                            // sending anything at all.
+                            wd = Box::pin(tokio::time::sleep(Duration::from_secs(5)));
                             if self.on_inter(ch, &data).is_err() {
                                 return false;
                             }
@@ -483,11 +487,9 @@ impl Sess {
                     }
                     ka = Box::pin(tokio::time::sleep(self.ka));
                 }
-                // no RTP packet for 5 seconds: the session is over. The
-                // stream is finished (a test camera sends a finite stream and
-                // keeps its connection open): reconnect only much later, so a
-                // restarted session cannot leak a second recorder connection
-                // into the test window.
+                // no interleaved data for 5 seconds: the camera went
+                // silent; the session is over and the camera is reconnected
+                // (a session that passed on frames is retried after 1 s)
                 _ = &mut wd => return true,
             }
         }
@@ -495,13 +497,12 @@ impl Sess {
 }
 
 pub async fn run_camera(cam: Camera, sink_addr: (String, u16)) {
+    // reconnect backoff: 1 s the first time, doubling while attempts keep
+    // failing; after a session that passed on a frame it is 1 s again
     let mut delay = Duration::from_secs(1);
     loop {
-        let (delivered, wd) = run_session(&cam, sink_addr.clone()).await;
-        if wd {
-            // stream finished; do not restart the session quickly
-            delay = Duration::from_secs(60);
-        } else if delivered {
+        let (delivered, _wd) = run_session(&cam, sink_addr.clone()).await;
+        if delivered {
             delay = Duration::from_secs(1);
         }
         tokio::time::sleep(delay).await;

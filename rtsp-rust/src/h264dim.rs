@@ -84,37 +84,36 @@ fn unescape(nal: &[u8]) -> Vec<u8> {
     out
 }
 
-/// scaling_list(): parse and skip: deltas, the flat-16 run shortcut and
-/// the run-of-lastScale encoding, per 8.2.2.3.
+/// scaling_list() parsed exactly per H.264 8.2.2.3: a se(v) delta per
+/// entry while nextScale != 0; once nextScale == 0 every remaining entry
+/// takes lastScale and consumes no more bits. For size 16, when the first
+/// delta gives nextScale == 16 the list is the flat-16 escape: run-lengths
+/// `i = i + ue(v)` repeated from i = 1 until i >= 16.
 fn scaling_list(b: &mut Br, size: usize) -> Option<()> {
-    let mut j = 0usize;
+    let mut i = 0usize;
     let mut last: i32 = 8;
     let mut next: i32 = 8;
-    while j < size {
+    while i < size {
         if next != 0 {
             let coef = b.se()?;
             next = (last + coef + 256) % 256;
         }
-        if j == 0 && next == 16 {
-            // flat 16: 15 run-lengths cover indices 1..15
-            for i in 1..16usize {
-                if i < size {
-                    b.ue()?;
+        if size == 16 && i == 0 && next == 16 {
+            // flat-16 shortcut (8.2.2.3): i starts at 1 and grows by runs
+            let mut k = 1usize;
+            while k < 16 {
+                let run = b.ue()? as usize;
+                if run == 0 {
+                    return None; // run lengths are >= 1
                 }
+                k += run;
             }
-            j = 15;
-        } else if next == 0 {
-            let run = b.ue()? as usize;
-            for _ in 0..run {
-                if j < size {
-                    j += 1;
-                }
-            }
-            j = j.saturating_sub(1);
-        } else {
+            return Some(());
+        }
+        if next != 0 {
             last = next;
         }
-        j += 1;
+        i += 1;
     }
     Some(())
 }
@@ -269,8 +268,24 @@ mod tests {
     }
 
     #[test]
+    fn encoder_style_scaling_lists() {
+        // 2560x1440 high with flat-16 scaling lists written in the exact
+        // 8.2.2.3 escape form (run-lengths), as standard encoders emit
+        let s = crate::bits::sps_high_flat(160, 90, true, false);
+        assert_eq!(dims(&s), Some((2560, 1440)), "encoder-style flat lists");
+        // first 4x4 list's delta chain runs to 0: entries after it are
+        // implicit (no run-length follows); parsing must stay aligned
+        let s = crate::bits::sps_high_flat(160, 90, false, true);
+        assert_eq!(dims(&s), Some((2560, 1440)), "zero-terminated list");
+        // both at once
+        let s = crate::bits::sps_high_flat(160, 90, true, true);
+        assert_eq!(dims(&s), Some((2560, 1440)), "flat + zero-terminated");
+    }
+
+    #[test]
     fn flat16_scaling_list_parses() {
-        // x264-style flat 16 lists (delta +8 then 15 zero runs), 4x4 and 8x8
+        // flat 16 lists in the exact 8.2.2.3 escape form: delta to 16, then
+        // run-lengths i = 1; while (i < 16) i += ue(v), 4x4 and 8x8
         let mut b = crate::bits::Bits::new();
         b.bits(100, 8);
         b.bits(0, 8);
@@ -285,15 +300,14 @@ mod tests {
             b.bit(true);
             if i >= 6 {
                 b.se(0); // dc = 8
+                for _ in 0..64 {
+                    b.se(0); // 8x8: no escape; every entry stays 8
+                }
+                continue;
             }
             b.se(8); // delta to 16
-            for _ in 0..15 {
-                b.ue(0); // flat-16 runs cover indices 1..15
-            }
-            if i >= 6 {
-                for _ in 16..64 {
-                    b.se(0); // deltas keep 16 up to index 63
-                }
+            for _ in 1..16 {
+                b.ue(1); // flat-16 runs cover indices 1..15
             }
         }
         b.ue(0);

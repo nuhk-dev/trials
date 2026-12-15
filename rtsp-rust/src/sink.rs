@@ -57,6 +57,9 @@ pub fn open(addr: (String, u16)) -> Sink {
                 Ok(s) => {
                     let _ = s.set_nodelay(true);
                     let mut w = s;
+                    if std::env::var("SINKDBG").is_ok() {
+                        eprintln!("[writer] connected fresh={fresh}");
+                    }
                     if fresh {
                         r.store(true, Ordering::Relaxed);
                     }
@@ -76,6 +79,9 @@ pub fn open(addr: (String, u16)) -> Sink {
                             }
                             Some(SinkMsg::Bytes(b)) => {
                                 if w.write_all(&b).await.is_err() {
+                                    if std::env::var("SINKDBG").is_ok() {
+                                        eprintln!("[writer] write fail t={}", b[0] as char);
+                                    }
                                     let _ = w.shutdown().await;
                                     fresh = true;
                                     break;

@@ -185,7 +185,9 @@ async fn fake_camera(l: TcpListener, s: Arc<Srv>, res: Res) {
                 if header(&lines, "Authorization").is_none() {
                     fail!("credentials must be sent on every later request");
                 }
-                if uri != format!("rtsp://127.0.0.1:{}/live/trackID=1", s.port) {
+                // RFC 3986: control "trackID=1" against base ".../live"
+                // replaces the last path segment
+                if uri != format!("rtsp://127.0.0.1:{}/trackID=1", s.port) {
                     fail!("SETUP uri {}", uri);
                 }
                 if !header(&lines, "Transport")
@@ -312,9 +314,11 @@ async fn full_session() {
     };
     tokio::spawn(session::run_camera(cam, ("127.0.0.1".into(), sink_port)));
 
-    // collect messages: H, C, F, F
+    // collect messages: H, C, F, F. The camera stream ends after them and
+    // the 5 s watchdog then closes the session, so the window must stay
+    // inside session 1: the reconnect policy is covered by resilience.rs.
     let mut msgs: Vec<(u8, Vec<u8>)> = Vec::new();
-    let deadline = tokio::time::sleep(std::time::Duration::from_secs(10));
+    let deadline = tokio::time::sleep(std::time::Duration::from_secs(4));
     tokio::pin!(deadline);
     while msgs.len() < 4 {
         tokio::select! {

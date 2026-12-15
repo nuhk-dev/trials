@@ -89,6 +89,84 @@ fn scaling_list(b: &mut Bits, vals: &[u8]) {
     }
 }
 
+/// A 4x4 scaling list written the way standard encoders write a flat one:
+/// delta to 16 then the 8.2.2.3 escape `i = 1; while (i < 16) i += ue(v)`
+/// (run-lengths of 1).
+fn scaling_list_flat4(b: &mut Bits) {
+    b.se(8); // nextScale = 16 at i == 0 -> flat-16 escape
+    for _ in 1..16 {
+        b.ue(1); // i += 1, fifteen times
+    }
+}
+
+/// An 8x8 scaling list (size 64, no escape in the spec): dc, then deltas
+/// for every entry.
+fn scaling_list_flat8(b: &mut Bits) {
+    b.se(8); // scaling_list_dc_coef_minus8 -> dc = 16
+    b.se(8); // first entry -> 16
+    for _ in 1..64 {
+        b.se(0); // stays 16
+    }
+}
+
+/// A 4x4 list whose delta chain reaches 0 (values 8, 4, 0): per 8.2.2.3
+/// every entry after that takes lastScale and consumes no further bits.
+fn scaling_list_zeros4(b: &mut Bits) {
+    b.se(0); // 8
+    b.se(-4); // 4
+    b.se(-4); // 0 -> the rest of the list is implicit
+}
+
+/// High profile (100) SPS with all 8 scaling lists in encoder style:
+/// `flat` writes the flat-16 escapes (x264/ffmpeg style), `zeros` puts a
+/// zero-terminated list in the first 4x4 slot.
+pub fn sps_high_flat(w_mbs: u32, h_map: u32, flat: bool, zeros: bool) -> Vec<u8> {
+    let mut b = Bits::new();
+    b.bits(100, 8);
+    b.bits(0x00, 8);
+    b.bits(52, 8);
+    b.ue(0);
+    b.ue(1); // chroma 4:2:0
+    b.ue(0);
+    b.ue(0);
+    b.bit(false);
+    b.bit(true); // seq_scaling_matrix_present_flag
+    for i in 0..8u32 {
+        b.bit(true);
+        if i < 6 {
+            if zeros && i == 0 {
+                scaling_list_zeros4(&mut b);
+            } else if flat {
+                scaling_list_flat4(&mut b);
+            } else {
+                let v4: Vec<u8> = (10u8..26).collect();
+                scaling_list(&mut b, &v4);
+            }
+        } else if flat {
+            scaling_list_flat8(&mut b);
+        } else {
+            b.se(0);
+            let v8: Vec<u8> = (12u8..76).collect();
+            scaling_list(&mut b, &v8);
+        }
+    }
+    b.ue(0);
+    b.ue(0);
+    b.ue(3);
+    b.ue(1);
+    b.bit(false);
+    b.ue(w_mbs - 1);
+    b.ue(h_map - 1);
+    b.bit(true);
+    b.bit(false);
+    b.bit(false);
+    b.bit(false); // vui_parameters_present_flag
+    b.finish();
+    let mut out = vec![0x67];
+    out.extend_from_slice(&b.bytes);
+    out
+}
+
 /// High profile (100) SPS NAL unit: 4:2:0 8-bit, macroblock grid
 /// w_mbs x h_map (map units), crop in crop units; interlaced sets
 /// frame_mbs_only_flag=0 + mb_adaptive_frame_field_flag=1;

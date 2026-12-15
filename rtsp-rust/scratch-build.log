@@ -1,0 +1,631 @@
+== dependencies: cargo fetch
+    Updating crates.io index
+     Locking 88 packages to highest compatible versions
+      Adding base64 v0.22.1 (available: v0.23.1)
+      Adding md5 v0.7.0 (available: v0.8.1)
+== your tests: cargo build --release --offline && cargo test --offline
+warning: linker stderr: ignoring deprecated linker optimization setting "1"
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `app` (bin "app") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 0.10s
+warning: unused `Result` that must be used
+   --> tests/integration.rs:141:25
+    |
+141 |                         fail!("first DESCRIBE must not carry credentials");
+    |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: this `Result` may be an `Err` variant, which should be handled
+    = note: `#[warn(unused_must_use)]` (part of `#[warn(unused)]`) on by default
+help: use `let _ = ...` to ignore the resulting value
+    |
+141 |                         let _ = fail!("first DESCRIBE must not carry credentials");
+    |                         +++++++
+
+warning: unused `Result` that must be used
+   --> tests/integration.rs:147:25
+    |
+147 |                         fail!("second DESCRIBE must carry credentials");
+    |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: this `Result` may be an `Err` variant, which should be handled
+help: use `let _ = ...` to ignore the resulting value
+    |
+147 |                         let _ = fail!("second DESCRIBE must carry credentials");
+    |                         +++++++
+
+warning: unused `Result` that must be used
+   --> tests/integration.rs:155:25
+    |
+155 |                         fail!("bad digest header: {}", auth);
+    |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: this `Result` may be an `Err` variant, which should be handled
+help: use `let _ = ...` to ignore the resulting value
+    |
+155 |                         let _ = fail!("bad digest header: {}", auth);
+    |                         +++++++
+
+warning: unused `Result` that must be used
+   --> tests/integration.rs:163:25
+    |
+163 |                         fail!("digest response mismatch: {}", auth);
+    |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: this `Result` may be an `Err` variant, which should be handled
+help: use `let _ = ...` to ignore the resulting value
+    |
+163 |                         let _ = fail!("digest response mismatch: {}", auth);
+    |                         +++++++
+
+warning: unused `Result` that must be used
+   --> tests/integration.rs:183:21
+    |
+183 |                     fail!("SETUP before authorized");
+    |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: this `Result` may be an `Err` variant, which should be handled
+help: use `let _ = ...` to ignore the resulting value
+    |
+183 |                     let _ = fail!("SETUP before authorized");
+    |                     +++++++
+
+warning: unused `Result` that must be used
+   --> tests/integration.rs:186:21
+    |
+186 |                     fail!("credentials must be sent on every later request");
+    |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: this `Result` may be an `Err` variant, which should be handled
+help: use `let _ = ...` to ignore the resulting value
+    |
+186 |                     let _ = fail!("credentials must be sent on every later request");
+    |                     +++++++
+
+warning: unused `Result` that must be used
+   --> tests/integration.rs:191:21
+    |
+191 |                     fail!("SETUP uri {}", uri);
+    |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: this `Result` may be an `Err` variant, which should be handled
+help: use `let _ = ...` to ignore the resulting value
+    |
+191 |                     let _ = fail!("SETUP uri {}", uri);
+    |                     +++++++
+
+warning: unused `Result` that must be used
+   --> tests/integration.rs:197:21
+    |
+197 |                     fail!("SETUP transport");
+    |                     ^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: this `Result` may be an `Err` variant, which should be handled
+help: use `let _ = ...` to ignore the resulting value
+    |
+197 |                     let _ = fail!("SETUP transport");
+    |                     +++++++
+
+warning: unused `Result` that must be used
+   --> tests/integration.rs:213:21
+    |
+213 |                     fail!("PLAY uri {}", uri);
+    |                     ^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: this `Result` may be an `Err` variant, which should be handled
+help: use `let _ = ...` to ignore the resulting value
+    |
+213 |                     let _ = fail!("PLAY uri {}", uri);
+    |                     +++++++
+
+warning: unused `Result` that must be used
+   --> tests/integration.rs:216:21
+    |
+216 |                     fail!("PLAY session");
+    |                     ^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: this `Result` may be an `Err` variant, which should be handled
+help: use `let _ = ...` to ignore the resulting value
+    |
+216 |                     let _ = fail!("PLAY session");
+    |                     +++++++
+
+warning: unused `Result` that must be used
+   --> tests/integration.rs:249:21
+    |
+249 |                     fail!("no 501 to camera request, got {:?}", lines[0]);
+    |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: this `Result` may be an `Err` variant, which should be handled
+help: use `let _ = ...` to ignore the resulting value
+    |
+249 |                     let _ = fail!("no 501 to camera request, got {:?}", lines[0]);
+    |                     +++++++
+
+warning: unused `Result` that must be used
+   --> tests/integration.rs:252:21
+    |
+252 |                     fail!("501 cseq {}", cseq_of(&lines));
+    |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: this `Result` may be an `Err` variant, which should be handled
+help: use `let _ = ...` to ignore the resulting value
+    |
+252 |                     let _ = fail!("501 cseq {}", cseq_of(&lines));
+    |                     +++++++
+
+   Compiling app v0.1.0 (/home/coder/nuhk-dev/tools/work/rtsp-rust-1-swift-g/src)
+warning: `app` (test "integration") generated 12 warnings
+warning: unused variable: `last`
+   --> tests/resilience.rs:119:9
+    |
+119 |     let last = loop {
+    |         ^^^^ help: if this is intentional, prefix it with an underscore: `_last`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: `app` (test "resilience") generated 1 warning (run `cargo fix --test "resilience" -p app` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.59s
+     Running unittests src/lib.rs (/home/coder/nuhk-dev/tools/work/rtsp-rust-1-swift-g/target/debug/build/app/85ecd06145f62244/out/app-85ecd06145f62244)
+
+running 41 tests
+test auth::tests::basic_header ... ok
+test auth::tests::challenge_basic_only ... ok
+test auth::tests::challenge_both_schemes ... ok
+test auth::tests::challenge_stale ... ok
+test auth::tests::digest_matches_rfc2617_example ... ok
+test auth::tests::prefers_digest ... ok
+test bits::tests::exp_golomb_roundtrip ... ok
+test auth::tests::digest_without_qop ... ok
+test cfg::tests::name_rules ... ok
+test depkt::tests::bad_payload_type_and_ssrc_ignored ... ok
+test depkt::tests::complete_on_new_timestamp ... ok
+test depkt::tests::fu_a_assembles ... ok
+test depkt::tests::fub_single_packet_loses_its_frame ... ok
+test cfg::tests::parses_and_validates ... ok
+test depkt::tests::gap_does_not_lose_a_complete_frame ... ok
+test depkt::tests::single_nal_frame_with_marker ... ok
+test depkt::tests::other_type_loses_frame ... ok
+test depkt::tests::gap_loses_inprogress_and_next ... ok
+test depkt::tests::stap_a_splits ... ok
+test h264dim::tests::baseline_dims ... ok
+test h264dim::tests::emulation_prevention_removed ... ok
+test h264dim::tests::garbage_is_not_an_sps ... ok
+test h264dim::tests::encoder_style_scaling_lists ... ok
+test recorder::tests::c_shape ... ok
+test h264dim::tests::high_profile_dims ... ok
+test recorder::tests::f_nonkey_flags_zero ... ok
+test recorder::tests::f_shape ... ok
+test h264dim::tests::flat16_scaling_list_parses ... ok
+test recorder::tests::h_json_shape ... ok
+test rtpraw::tests::bad_padding ... ok
+test rtpraw::tests::compound_rtcp_first_sr ... ok
+test rtpraw::tests::csrc_and_extension_and_padding ... ok
+test rtpraw::tests::marker_and_pt7f ... ok
+test rtpraw::tests::no_sr_returns_none ... ok
+test rtpraw::tests::ntp_convert ... ok
+test rtpraw::tests::plain ... ok
+test rtpraw::tests::rtcp_bad_version ... ok
+test sdp_parse::tests::no_h264_fails ... ok
+test urlres::tests::base_precedence ... ok
+test sdp_parse::tests::picks_first_h264_video ... ok
+test urlres::tests::relative_resolution ... ok
+
+test result: ok. 41 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (/home/coder/nuhk-dev/tools/work/rtsp-rust-1-swift-g/target/debug/build/app/1293149009f95f42/out/app-1293149009f95f42)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/integration.rs (/home/coder/nuhk-dev/tools/work/rtsp-rust-1-swift-g/target/debug/build/app/86178b31658edcd3/out/integration-86178b31658edcd3)
+
+running 1 test
+test full_session ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running tests/resilience.rs (/home/coder/nuhk-dev/tools/work/rtsp-rust-1-swift-g/target/debug/build/app/deec48e729087f51/out/resilience-deec48e729087f51)
+
+running 3 tests
+test silent_camera_is_reconnected ... ok
+test recorder_down_then_back ... FAILED
+test live_camera_stream_end_keeps_session ... ok
+
+failures:
+
+---- recorder_down_then_back stdout ----
+[inter rtp ts=1000 seq=0 pt=96 ssrc=7]
+[inter rtp ts=4600 seq=1 pt=96 ssrc=7]
+[inter rtp ts=8200 seq=2 pt=96 ssrc=7]
+[inter rtp ts=11800 seq=3 pt=96 ssrc=7]
+[inter rtp ts=15400 seq=4 pt=96 ssrc=7]
+[inter rtp ts=19000 seq=5 pt=96 ssrc=7]
+[inter rtp ts=22600 seq=6 pt=96 ssrc=7]
+[inter rtp ts=26200 seq=7 pt=96 ssrc=7]
+[inter rtp ts=29800 seq=8 pt=96 ssrc=7]
+[inter rtp ts=33400 seq=9 pt=96 ssrc=7]
+[inter rtp ts=37000 seq=10 pt=96 ssrc=7]
+[inter rtp ts=40600 seq=11 pt=96 ssrc=7]
+[inter rtp ts=44200 seq=12 pt=96 ssrc=7]
+[inter rtp ts=47800 seq=13 pt=96 ssrc=7]
+[inter rtp ts=51400 seq=14 pt=96 ssrc=7]
+[inter rtp ts=55000 seq=15 pt=96 ssrc=7]
+[inter rtp ts=58600 seq=16 pt=96 ssrc=7]
+[inter rtp ts=62200 seq=17 pt=96 ssrc=7]
+[inter rtp ts=65800 seq=18 pt=96 ssrc=7]
+[inter rtp ts=69400 seq=19 pt=96 ssrc=7]
+[inter rtp ts=73000 seq=20 pt=96 ssrc=7]
+[inter rtp ts=76600 seq=21 pt=96 ssrc=7]
+[inter rtp ts=80200 seq=22 pt=96 ssrc=7]
+[inter rtp ts=83800 seq=23 pt=96 ssrc=7]
+[inter rtp ts=87400 seq=24 pt=96 ssrc=7]
+[inter rtp ts=91000 seq=25 pt=96 ssrc=7]
+[inter rtp ts=94600 seq=26 pt=96 ssrc=7]
+[inter rtp ts=98200 seq=27 pt=96 ssrc=7]
+[inter rtp ts=101800 seq=28 pt=96 ssrc=7]
+[inter rtp ts=105400 seq=29 pt=96 ssrc=7]
+[inter rtp ts=109000 seq=30 pt=96 ssrc=7]
+[inter rtp ts=112600 seq=31 pt=96 ssrc=7]
+[inter rtp ts=116200 seq=32 pt=96 ssrc=7]
+[inter rtp ts=119800 seq=33 pt=96 ssrc=7]
+[inter rtp ts=123400 seq=34 pt=96 ssrc=7]
+[inter rtp ts=127000 seq=35 pt=96 ssrc=7]
+[inter rtp ts=130600 seq=36 pt=96 ssrc=7]
+[inter rtp ts=134200 seq=37 pt=96 ssrc=7]
+[inter rtp ts=137800 seq=38 pt=96 ssrc=7]
+[inter rtp ts=141400 seq=39 pt=96 ssrc=7]
+[inter rtp ts=145000 seq=40 pt=96 ssrc=7]
+[inter rtp ts=148600 seq=41 pt=96 ssrc=7]
+[inter rtp ts=152200 seq=42 pt=96 ssrc=7]
+[inter rtp ts=155800 seq=43 pt=96 ssrc=7]
+[inter rtp ts=159400 seq=44 pt=96 ssrc=7]
+[inter rtp ts=163000 seq=45 pt=96 ssrc=7]
+[inter rtp ts=166600 seq=46 pt=96 ssrc=7]
+[inter rtp ts=170200 seq=47 pt=96 ssrc=7]
+[inter rtp ts=173800 seq=48 pt=96 ssrc=7]
+[inter rtp ts=177400 seq=49 pt=96 ssrc=7]
+[inter rtp ts=181000 seq=50 pt=96 ssrc=7]
+[inter rtp ts=184600 seq=51 pt=96 ssrc=7]
+[inter rtp ts=188200 seq=52 pt=96 ssrc=7]
+[inter rtp ts=191800 seq=53 pt=96 ssrc=7]
+[inter rtp ts=195400 seq=54 pt=96 ssrc=7]
+[inter rtp ts=199000 seq=55 pt=96 ssrc=7]
+[inter rtp ts=202600 seq=56 pt=96 ssrc=7]
+[inter rtp ts=206200 seq=57 pt=96 ssrc=7]
+[inter rtp ts=209800 seq=58 pt=96 ssrc=7]
+[inter rtp ts=213400 seq=59 pt=96 ssrc=7]
+[inter rtp ts=217000 seq=60 pt=96 ssrc=7]
+[inter rtp ts=220600 seq=61 pt=96 ssrc=7]
+[inter rtp ts=224200 seq=62 pt=96 ssrc=7]
+[inter rtp ts=227800 seq=63 pt=96 ssrc=7]
+[inter rtp ts=231400 seq=64 pt=96 ssrc=7]
+[inter rtp ts=235000 seq=65 pt=96 ssrc=7]
+[inter rtp ts=238600 seq=66 pt=96 ssrc=7]
+[inter rtp ts=242200 seq=67 pt=96 ssrc=7]
+[inter rtp ts=245800 seq=68 pt=96 ssrc=7]
+[inter rtp ts=249400 seq=69 pt=96 ssrc=7]
+[inter rtp ts=253000 seq=70 pt=96 ssrc=7]
+[inter rtp ts=256600 seq=71 pt=96 ssrc=7]
+[inter rtp ts=260200 seq=72 pt=96 ssrc=7]
+[writer] connected
+[rec] conn 1 t=H
+[rec] conn 1 t=C
+[rec] conn 1 F key=true pts=0
+[rec] conn 1 F key=false pts=3600
+[rec] conn 1 F key=false pts=7200
+[rec] conn 1 F key=false pts=10800
+[rec] conn 1 F key=false pts=14400
+[rec] conn 1 F key=false pts=18000
+[rec] conn 1 F key=false pts=21600
+[rec] conn 1 F key=false pts=25200
+[rec] conn 1 F key=false pts=28800
+[rec] conn 1 F key=false pts=32400
+[rec] conn 1 F key=false pts=36000
+[rec] conn 1 F key=false pts=39600
+[rec] conn 1 F key=false pts=43200
+[rec] conn 1 F key=false pts=46800
+[rec] conn 1 F key=false pts=50400
+[rec] conn 1 F key=false pts=54000
+[rec] conn 1 F key=false pts=57600
+[rec] conn 1 F key=false pts=61200
+[rec] conn 1 F key=false pts=64800
+[rec] conn 1 F key=false pts=68400
+[rec] conn 1 F key=false pts=72000
+[rec] conn 1 F key=false pts=75600
+[rec] conn 1 F key=false pts=79200
+[rec] conn 1 F key=false pts=82800
+[rec] conn 1 F key=false pts=86400
+[rec] conn 1 F key=false pts=90000
+[rec] conn 1 F key=false pts=93600
+[rec] conn 1 F key=false pts=97200
+[rec] conn 1 F key=false pts=100800
+[rec] conn 1 F key=false pts=104400
+[rec] conn 1 F key=false pts=108000
+[rec] conn 1 F key=false pts=111600
+[rec] conn 1 F key=false pts=115200
+[rec] conn 1 F key=false pts=118800
+[rec] conn 1 F key=false pts=122400
+[rec] conn 1 F key=false pts=126000
+[rec] conn 1 F key=false pts=129600
+[rec] conn 1 F key=false pts=133200
+[rec] conn 1 F key=false pts=136800
+[rec] conn 1 F key=false pts=140400
+[rec] conn 1 F key=false pts=144000
+[rec] conn 1 F key=false pts=147600
+[rec] conn 1 F key=false pts=151200
+[rec] conn 1 F key=false pts=154800
+[rec] conn 1 F key=false pts=158400
+[rec] conn 1 F key=false pts=162000
+[rec] conn 1 F key=false pts=165600
+[rec] conn 1 F key=false pts=169200
+[rec] conn 1 F key=false pts=172800
+[rec] conn 1 F key=false pts=176400
+[rec] conn 1 F key=false pts=180000
+[rec] conn 1 F key=false pts=183600
+[rec] conn 1 F key=false pts=187200
+[rec] conn 1 F key=false pts=190800
+[rec] conn 1 F key=false pts=194400
+[rec] conn 1 F key=false pts=198000
+[rec] conn 1 F key=false pts=201600
+[rec] conn 1 F key=false pts=205200
+[rec] conn 1 F key=false pts=208800
+[rec] conn 1 F key=false pts=212400
+[rec] conn 1 F key=false pts=216000
+[rec] conn 1 F key=false pts=219600
+[rec] conn 1 F key=false pts=223200
+[rec] conn 1 F key=false pts=226800
+[rec] conn 1 F key=false pts=230400
+[rec] conn 1 F key=false pts=234000
+[rec] conn 1 F key=false pts=237600
+[rec] conn 1 F key=false pts=241200
+[rec] conn 1 F key=false pts=244800
+[rec] conn 1 F key=false pts=248400
+[rec] conn 1 F key=false pts=252000
+[rec] conn 1 F key=false pts=255600
+[rec] conn 1 F key=false pts=259200
+[inter rtp ts=263800 seq=73 pt=96 ssrc=7]
+[inter rtp ts=267400 seq=74 pt=96 ssrc=7]
+[inter rtp ts=271000 seq=75 pt=96 ssrc=7]
+[inter rtp ts=274600 seq=76 pt=96 ssrc=7]
+[inter rtp ts=278200 seq=77 pt=96 ssrc=7]
+[inter rtp ts=281800 seq=78 pt=96 ssrc=7]
+[inter rtp ts=285400 seq=79 pt=96 ssrc=7]
+[inter rtp ts=289000 seq=80 pt=96 ssrc=7]
+[inter rtp ts=292600 seq=81 pt=96 ssrc=7]
+[inter rtp ts=296200 seq=82 pt=96 ssrc=7]
+[inter rtp ts=299800 seq=83 pt=96 ssrc=7]
+[inter rtp ts=303400 seq=84 pt=96 ssrc=7]
+[inter rtp ts=307000 seq=85 pt=96 ssrc=7]
+[inter rtp ts=310600 seq=86 pt=96 ssrc=7]
+[inter rtp ts=314200 seq=87 pt=96 ssrc=7]
+[inter rtp ts=317800 seq=88 pt=96 ssrc=7]
+[inter rtp ts=321400 seq=89 pt=96 ssrc=7]
+[inter rtp ts=325000 seq=90 pt=96 ssrc=7]
+[inter rtp ts=328600 seq=91 pt=96 ssrc=7]
+[inter rtp ts=332200 seq=92 pt=96 ssrc=7]
+[inter rtp ts=335800 seq=93 pt=96 ssrc=7]
+[inter rtp ts=339400 seq=94 pt=96 ssrc=7]
+[inter rtp ts=343000 seq=95 pt=96 ssrc=7]
+[inter rtp ts=346600 seq=96 pt=96 ssrc=7]
+[inter rtp ts=350200 seq=97 pt=96 ssrc=7]
+[inter rtp ts=353800 seq=98 pt=96 ssrc=7]
+[inter rtp ts=357400 seq=99 pt=96 ssrc=7]
+[inter rtp ts=361000 seq=100 pt=96 ssrc=7]
+[inter rtp ts=364600 seq=101 pt=96 ssrc=7]
+[inter rtp ts=368200 seq=102 pt=96 ssrc=7]
+[inter rtp ts=371800 seq=103 pt=96 ssrc=7]
+[inter rtp ts=375400 seq=104 pt=96 ssrc=7]
+[inter rtp ts=379000 seq=105 pt=96 ssrc=7]
+[inter rtp ts=382600 seq=106 pt=96 ssrc=7]
+[inter rtp ts=386200 seq=107 pt=96 ssrc=7]
+[inter rtp ts=389800 seq=108 pt=96 ssrc=7]
+[inter rtp ts=393400 seq=109 pt=96 ssrc=7]
+[inter rtp ts=397000 seq=110 pt=96 ssrc=7]
+[inter rtp ts=400600 seq=111 pt=96 ssrc=7]
+[inter rtp ts=404200 seq=112 pt=96 ssrc=7]
+[inter rtp ts=407800 seq=113 pt=96 ssrc=7]
+[inter rtp ts=411400 seq=114 pt=96 ssrc=7]
+[inter rtp ts=415000 seq=115 pt=96 ssrc=7]
+[inter rtp ts=418600 seq=116 pt=96 ssrc=7]
+[inter rtp ts=422200 seq=117 pt=96 ssrc=7]
+[inter rtp ts=425800 seq=118 pt=96 ssrc=7]
+[inter rtp ts=429400 seq=119 pt=96 ssrc=7]
+[inter rtp ts=433000 seq=120 pt=96 ssrc=7]
+[inter rtp ts=436600 seq=121 pt=96 ssrc=7]
+[inter rtp ts=440200 seq=122 pt=96 ssrc=7]
+[inter rtp ts=443800 seq=123 pt=96 ssrc=7]
+[inter rtp ts=447400 seq=124 pt=96 ssrc=7]
+[inter rtp ts=451000 seq=125 pt=96 ssrc=7]
+[inter rtp ts=454600 seq=126 pt=96 ssrc=7]
+[inter rtp ts=458200 seq=127 pt=96 ssrc=7]
+[inter rtp ts=461800 seq=128 pt=96 ssrc=7]
+[inter rtp ts=465400 seq=129 pt=96 ssrc=7]
+[inter rtp ts=469000 seq=130 pt=96 ssrc=7]
+[inter rtp ts=472600 seq=131 pt=96 ssrc=7]
+[inter rtp ts=476200 seq=132 pt=96 ssrc=7]
+[inter rtp ts=479800 seq=133 pt=96 ssrc=7]
+[inter rtp ts=483400 seq=134 pt=96 ssrc=7]
+[inter rtp ts=487000 seq=135 pt=96 ssrc=7]
+[inter rtp ts=490600 seq=136 pt=96 ssrc=7]
+[inter rtp ts=494200 seq=137 pt=96 ssrc=7]
+[inter rtp ts=497800 seq=138 pt=96 ssrc=7]
+[inter rtp ts=501400 seq=139 pt=96 ssrc=7]
+[inter rtp ts=505000 seq=140 pt=96 ssrc=7]
+[inter rtp ts=508600 seq=141 pt=96 ssrc=7]
+[inter rtp ts=512200 seq=142 pt=96 ssrc=7]
+[inter rtp ts=515800 seq=143 pt=96 ssrc=7]
+[inter rtp ts=519400 seq=144 pt=96 ssrc=7]
+[inter rtp ts=523000 seq=145 pt=96 ssrc=7]
+[inter rtp ts=526600 seq=146 pt=96 ssrc=7]
+[inter rtp ts=530200 seq=147 pt=96 ssrc=7]
+[inter rtp ts=533800 seq=148 pt=96 ssrc=7]
+[inter rtp ts=537400 seq=149 pt=96 ssrc=7]
+[run:wd]
+[writer] senders gone, closing
+[sink 1] read err (eof?)
+[writer] connected
+[inter rtp ts=1000 seq=0 pt=96 ssrc=7]
+[inter rtp ts=4600 seq=1 pt=96 ssrc=7]
+[rec] conn 2 t=H
+[rec] conn 2 t=C
+[rec] conn 2 F key=true pts=0
+[rec] conn 2 F key=false pts=3600
+[inter rtp ts=8200 seq=2 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=7200
+[inter rtp ts=11800 seq=3 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=10800
+[inter rtp ts=15400 seq=4 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=14400
+[inter rtp ts=19000 seq=5 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=18000
+[inter rtp ts=22600 seq=6 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=21600
+[inter rtp ts=26200 seq=7 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=25200
+[inter rtp ts=29800 seq=8 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=28800
+[inter rtp ts=33400 seq=9 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=32400
+[inter rtp ts=37000 seq=10 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=36000
+[inter rtp ts=40600 seq=11 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=39600
+[inter rtp ts=44200 seq=12 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=43200
+[inter rtp ts=47800 seq=13 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=46800
+[inter rtp ts=51400 seq=14 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=50400
+[inter rtp ts=55000 seq=15 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=54000
+[inter rtp ts=58600 seq=16 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=57600
+[inter rtp ts=62200 seq=17 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=61200
+[inter rtp ts=65800 seq=18 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=64800
+[inter rtp ts=69400 seq=19 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=68400
+[inter rtp ts=73000 seq=20 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=72000
+[inter rtp ts=76600 seq=21 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=75600
+[inter rtp ts=80200 seq=22 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=79200
+[inter rtp ts=83800 seq=23 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=82800
+[inter rtp ts=87400 seq=24 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=86400
+[inter rtp ts=91000 seq=25 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=90000
+[inter rtp ts=94600 seq=26 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=93600
+[inter rtp ts=98200 seq=27 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=97200
+[inter rtp ts=101800 seq=28 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=100800
+[inter rtp ts=105400 seq=29 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=104400
+[inter rtp ts=109000 seq=30 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=108000
+[inter rtp ts=112600 seq=31 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=111600
+[inter rtp ts=116200 seq=32 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=115200
+[inter rtp ts=119800 seq=33 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=118800
+[inter rtp ts=123400 seq=34 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=122400
+[inter rtp ts=127000 seq=35 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=126000
+[inter rtp ts=130600 seq=36 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=129600
+[inter rtp ts=134200 seq=37 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=133200
+[inter rtp ts=137800 seq=38 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=136800
+[inter rtp ts=141400 seq=39 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=140400
+[inter rtp ts=145000 seq=40 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=144000
+[inter rtp ts=148600 seq=41 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=147600
+[inter rtp ts=152200 seq=42 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=151200
+[inter rtp ts=155800 seq=43 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=154800
+[inter rtp ts=159400 seq=44 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=158400
+[inter rtp ts=163000 seq=45 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=162000
+[inter rtp ts=166600 seq=46 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=165600
+[inter rtp ts=170200 seq=47 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=169200
+[inter rtp ts=173800 seq=48 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=172800
+[inter rtp ts=177400 seq=49 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=176400
+[inter rtp ts=181000 seq=50 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=180000
+[inter rtp ts=184600 seq=51 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=183600
+[inter rtp ts=188200 seq=52 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=187200
+[inter rtp ts=191800 seq=53 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=190800
+[inter rtp ts=195400 seq=54 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=194400
+[inter rtp ts=199000 seq=55 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=198000
+[inter rtp ts=202600 seq=56 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=201600
+[inter rtp ts=206200 seq=57 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=205200
+[inter rtp ts=209800 seq=58 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=208800
+[inter rtp ts=213400 seq=59 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=212400
+[inter rtp ts=217000 seq=60 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=216000
+[inter rtp ts=220600 seq=61 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=219600
+[inter rtp ts=224200 seq=62 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=223200
+[inter rtp ts=227800 seq=63 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=226800
+[inter rtp ts=231400 seq=64 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=230400
+[inter rtp ts=235000 seq=65 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=234000
+[inter rtp ts=238600 seq=66 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=237600
+[inter rtp ts=242200 seq=67 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=241200
+[inter rtp ts=245800 seq=68 pt=96 ssrc=7]
+[rec] conn 2 F key=false pts=244800
+
+thread 'recorder_down_then_back' (251) panicked at tests/resilience.rs:214:39:
+frames 125..149 not all present, missing {450000, 453600, 457200, 460800, 464400, 468000, 471600, 475200, 478800, 482400, 486000, 489600, 493200, 496800, 500400, 504000, 507600, 511200, 514800, 518400, 522000, 525600, 529200, 532800, 536400}
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    recorder_down_then_back
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.07s
+
+error: test failed, to rerun pass `--test resilience`
+== the build the scorer uses: cargo build --release --offline
+warning: linker stderr: ignoring deprecated linker optimization setting "1"
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `app` (bin "app") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 0.09s
+== start check: run it as the scorer does, with PORT and DATA_DIR set; it must listen within 10 s
+starts: listening on 127.0.0.1:25196
+== exit 1
