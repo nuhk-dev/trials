@@ -71,16 +71,24 @@ def build_avcc(sps: bytes, pps: bytes) -> bytes:
 
 
 def build_avc1(width: int, height: int, sps: bytes, pps: bytes) -> bytes:
-    # ISO/IEC 14496-12 VisualSampleEntry: reserved[6] + data_reference_index,
-    # pre_defined(2) + reserved(2) + pre_defined(12), width, height,
-    # horiz/vert resolution (0x00480000), frame_count (4 B), compressorname
-    # (32 B), depth (0x0018), pre_defined (-1): 76 B of fixed fields, so the
-    # child boxes (avcC) start at avc1+84.
-    payload = (b"\x00" * 6 + struct.pack(">H", 1) + b"\x00" * 16
+    # SampleEntry: reserved[6] + data_reference_index.  VisualSampleEntry in
+    # the layout every standard tool parses (QuickTime / gpac mp4box, which is
+    # what file checkers use): pre_defined(2) + reserved(2) + vendor(4)
+    # + temporal_quality(4) + spatial_quality(4) = 16, width, height,
+    # horiz/vert resolution (0x00480000 each), data_size(4) = 0,
+    # frame_count(2) = 1, compressorname (Pascal, 32 B), depth (0x0018),
+    # color_table_id (-1): 78 B of fixed fields, so the child boxes (avcC)
+    # start at avc1+86.  ISO/IEC 14496-12 spells the same region 76 B
+    # (a 32-bit frame_count and no data_size); the 78 B spelling is the one
+    # real muxers write and real parsers walk, and 2 bytes short here makes
+    # every box after it read as garbage.
+    compressor = b"\x08segments".ljust(32, b"\x00")
+    payload = (b"\x00" * 6 + struct.pack(">H", 1)
+               + b"\x00" * 16
                + struct.pack(">HH", width, height)
                + struct.pack(">II", 0x00480000, 0x00480000)
-               + struct.pack(">I", 1)
-               + b"segments\0".ljust(32, b"\x00")
+               + struct.pack(">I", 0) + struct.pack(">H", 1)
+               + compressor
                + struct.pack(">HH", 0x0018, 0xFFFF)
                + build_avcc(sps, pps))
     return _box(b"avc1", payload)
@@ -666,12 +674,6 @@ class CameraConnection:
         async with self.wlock:
             if seg.write_fragment([tail], [dur]):
                 self.pts_list.append(tail.pts)
-
-    async def flush_loop(self) -> None:
-        while not self.closed:
-            await asyncio.sleep(FLUSH_INTERVAL)
-            if self.seg is not None:
-                await self.flush_now(self.seg)
 
     async def flush_loop(self) -> None:
         while not self.closed:

@@ -105,9 +105,17 @@ def parse_moov(buf: bytes, b: Box) -> dict:
     assert len(entries) == 1 and entries[0].typ == b"avc1"
     avc1 = entries[0]
     width, height = struct.unpack_from(">HH", buf, avc1.start + 8 + 24)
-    # avc1 is a VisualSampleEntry: 76 B of fixed fields after the 8 B header
-    # (frame_count is 32 bits), so child boxes start at avc1+84.
-    avcc_children = boxes(buf, avc1.start + 84, avc1.end)
+    # avc1 is a VisualSampleEntry: 78 B of fixed fields after the 8 B header
+    # (QuickTime / gpac spelling: data_size(4) then a 16-bit frame_count), so
+    # child boxes start at avc1+86.  A checker that walks children there sees
+    # garbage if the entry is written with ISO's 76 B spelling.
+    avcc_children = boxes(buf, avc1.start + 86, avc1.end)
+    assert struct.unpack_from(">I", buf, avc1.start + 8 + 36)[0] == 0, \
+        "avc1 data_size must be 0"
+    assert struct.unpack_from(">H", buf, avc1.start + 8 + 40)[0] == 1, \
+        "avc1 frame_count must be 1"
+    assert struct.unpack_from(">H", buf, avc1.end - 4)[0] == 0x18, \
+        "avc1 depth must be 0x18"
     assert [b.typ for b in avcc_children] == [b"avcC"]
     avcc = avcc_children[0]
     p = avcc.start + 8

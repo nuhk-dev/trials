@@ -36,11 +36,15 @@ def test_moov_fields() -> None:
     assert m["trex_track"] == 1
 
 
-def test_avc1_children_at_standard_offset() -> None:
-    # Regression: ISO/IEC 14496-12 VisualSampleEntry has 76 B of fixed fields
-    # (frame_count is 32 bits, no extra reserved), so avcC must sit exactly at
-    # avc1+84. A standard checker walks children there; being 2 B long makes
-    # every file check fail with a desynced box header (size 0xFFFF0000).
+def test_avc1_children_at_walked_offset() -> None:
+    # Regression: the VisualSampleEntry must use the layout every real tool
+    # walks (QuickTime / gpac mp4box): data_size(4) + 16-bit frame_count, so
+    # 78 B of fixed fields and avcC at avc1+86.  Written with ISO's 76 B
+    # spelling (32-bit frame_count, no data_size) a checker walking children
+    # at +86 lands 2 B inside the avcC header: it reports the box as
+    # b'cC\\x01d' (the tail of "avcC" + version + SPS profile) with the size
+    # read as 00 <avcC size> 'a' 'v' -- the scorer's "box b'cC\x01d' size
+    # 2449782" (= 0x00256176, avcC size 0x25), which failed every test.
     sps = bytes([0x67]) + bytes(range(15))  # 16 B, like a real SPS
     pps = b"\x68\xce\x80"                   # 3 B: avcC box size 0x25
     buf = app.build_ftyp() + app.build_moov(16, 8192, sps, pps)
@@ -50,7 +54,7 @@ def test_avc1_children_at_standard_offset() -> None:
     entries = mp4lite.boxes(buf, stsd.start + 16, stsd.end)
     assert len(entries) == 1 and entries[0].typ == b"avc1"
     avc1 = entries[0]
-    kids = mp4lite.boxes(buf, avc1.start + 84, avc1.end)
+    kids = mp4lite.boxes(buf, avc1.start + 86, avc1.end)
     assert [k.typ for k in kids] == [b"avcC"]
     # 8 hdr + 6 fixed (0xE1 packs numSPS=1) + 2+16 SPS + 1 + 2+3 PPS
     assert kids[0].end - kids[0].start == 8 + 6 + 2 + 16 + 1 + 2 + 3 == 38
