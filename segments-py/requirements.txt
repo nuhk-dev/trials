@@ -1,7 +1,9 @@
 # Runtime: stdlib only (the box writer is a thin struct.pack layer).
-# Test-only: pymp4 is an independent, Apache-2.0 fragmented-MP4 box parser
-# (construct-based).  The tests use it to read the produced segments the way a
-# standard third-party parser does, so the file layout is checked against a
-# real implementation and not only against this project's own reader.
-pymp4==1.4.0
-construct==2.8.8
+# Test-only: construct (BSD-2) -- the tests declare every MP4 layout they
+# check as a construct grammar (VisualSampleEntry, avcC, tfhd/tfdt/trun,
+# mvhd/mdhd/tkhd/trex/hdlr) and parse the produced segments with it, so the
+# file layout is validated by a third-party parser and a fixed grammar, not
+# only by this project's own reader.  (pymp4, the Python MP4 box parser,
+# pins construct==2.8.8, which has no wheel, and the build installs with
+# --only-binary=:all:, so it cannot be used here.)
+construct==2.10.70
