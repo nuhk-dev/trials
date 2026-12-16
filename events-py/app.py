@@ -45,6 +45,22 @@ class DbUnavailable(Exception):
     """The database cannot be reached right now."""
 
 
+class _IdemHit(Exception):
+    """The key already maps to an event; roll the transaction back."""
+
+    def __init__(self, event_id: str) -> None:
+        super().__init__(event_id)
+        self.event_id: str = event_id
+
+
+class _IdemMismatch(Exception):
+    """The key exists with a different body; roll back, answer 409."""
+
+
+class _IdemAgain(Exception):
+    """The key's row vanished mid-transaction; roll back and retry."""
+
+
 class Grant(TypedDict):
     camera: str
     level: str
@@ -246,26 +262,48 @@ class PgDb:
         self, uid: str, camera: str, at: int, kind: str, labels: list[str],
         key: Optional[str], body_hash: str,
     ) -> Union[Event, str]:
-        eid: str = uuid.uuid4().hex
+        # The event row is inserted first in the transaction so the
+        # idempotency row's FK to events(id) is satisfied at insert time.
+        # A key hit rolls the whole transaction back (the event insert too),
+        # so a losing concurrent sender commits nothing, then reads the
+        # winner's event on the same connection.
         labels_json: str = json.dumps(labels)
-        async with self._pool.acquire() as c:
-            async with c.transaction():
-                if key is not None:
-                    inserted = await c.execute(SQL_IDEM_INSERT, uid, key, body_hash, eid)
-                    if inserted.endswith(" 0"):
-                        old = await c.fetchrow(SQL_IDEM_SELECT, uid, key)
-                        if old is not None and old["fresh"]:
-                            if old["body_hash"] != body_hash:
-                                return "idempotency_mismatch"
-                            row = await c.fetchrow(SQL_EVENT_SELECT, old["event_id"])
-                            if row is not None:
-                                return row_to_event(row)
-                        if old is not None:
-                            await c.execute(SQL_IDEM_DELETE, uid, key)
-                        await c.execute(SQL_IDEM_INSERT, uid, key, body_hash, eid)
-                await c.execute(SQL_EVENT_INSERT, eid, camera, at, kind, labels_json)
-        return Event(id=eid, camera=camera, at=at, kind=kind, labels=labels,
-                     note="", version=1)
+        for _attempt in range(3):
+            eid: str = uuid.uuid4().hex
+            async with self._pool.acquire() as c:
+                hit_id: Optional[str] = None
+                try:
+                    async with c.transaction():
+                        await c.execute(SQL_EVENT_INSERT, eid, camera, at, kind, labels_json)
+                        if key is not None:
+                            status: str = await c.execute(SQL_IDEM_INSERT, uid, key, body_hash, eid)
+                            if status.endswith(" 0"):
+                                old: Optional[asyncpg.Record] = await c.fetchrow(
+                                    SQL_IDEM_SELECT, uid, key)
+                                if old is None:
+                                    raise _IdemAgain()
+                                if not old["fresh"]:
+                                    # key is older than 24 hours: replace it
+                                    await c.execute(SQL_IDEM_DELETE, uid, key)
+                                    await c.execute(SQL_IDEM_INSERT, uid, key, body_hash, eid)
+                                elif old["body_hash"] != body_hash:
+                                    raise _IdemMismatch()
+                                else:
+                                    raise _IdemHit(str(old["event_id"]))
+                except _IdemHit as exc:
+                    hit_id = exc.event_id
+                except _IdemMismatch:
+                    return "idempotency_mismatch"
+                except _IdemAgain:
+                    continue
+                if hit_id is not None:
+                    row: Optional[asyncpg.Record] = await c.fetchrow(SQL_EVENT_SELECT, hit_id)
+                    if row is not None:
+                        return row_to_event(row)
+                    continue
+            return Event(id=eid, camera=camera, at=at, kind=kind, labels=labels,
+                         note="", version=1)
+        return "idempotency_race_lost"
 
     async def get_event(self, eid: str) -> Optional[Event]:
         async with self._pool.acquire() as c:
@@ -407,8 +445,9 @@ def parse_event_body(data: dict[str, Any]) -> Optional[tuple[str, int, str, list
     for label in labels:
         if not isinstance(label, str) or not (1 <= len(label) <= 40):
             return None
-        if label not in out:
-            out.append(label)
+        if label in out:
+            return None  # labels must be distinct
+        out.append(label)
     return (str(camera), int(at), str(kind), out)
 
 
@@ -680,7 +719,9 @@ async def create_event(request: Request) -> JSONResponse:
     ).hexdigest()
     result = await get_db().create_event(user["user"], camera, at, kind, labels, key, body_hash)
     if isinstance(result, str):
-        return ERR(409, "idempotency key already used with a different body")
+        if result == "idempotency_mismatch":
+            return ERR(409, "idempotency key already used with a different body")
+        raise DbUnavailable("idempotency race lost")
     return J(201, result)
 
 

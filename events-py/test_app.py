@@ -4,12 +4,16 @@ database (the real PgDb needs a live PostgreSQL, which nuhk-build starts)."""
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import os
+import uuid
 from typing import Any, AsyncIterator, Optional
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from app import DbUnavailable, Event, Grant, UserRec, app
+from app import DbUnavailable, Event, Grant, SCHEMA, UserRec, app
 
 
 class FakeDb:
@@ -363,7 +367,7 @@ async def test_non_admin_cannot_grant(client: AsyncClient) -> None:
 
 
 async def test_post_event_ok(client: AsyncClient) -> None:
-    ev = await mk(client, "cam-a", 1234, "vehicle", ["a", "b", "a"])
+    ev = await mk(client, "cam-a", 1234, "vehicle", ["a", "b"])
     assert ev["camera"] == "cam-a" and ev["at"] == 1234 and ev["kind"] == "vehicle"
     assert ev["labels"] == ["a", "b"]
     assert ev["note"] == "" and ev["version"] == 1
@@ -374,15 +378,23 @@ async def test_post_event_validation_400(client: AsyncClient) -> None:
     bad = [
         {"camera": "Cam", "at": 1, "kind": "person", "labels": []},
         {"camera": "cam-a", "at": -1, "kind": "person", "labels": []},
+        {"camera": "cam-a", "at": 1.5, "kind": "person", "labels": []},
         {"camera": "cam-a", "at": "12", "kind": "person", "labels": []},
+        {"camera": "cam-a", "at": None, "kind": "person", "labels": []},
         {"camera": "cam-a", "at": 1, "kind": "car", "labels": []},
         {"camera": "cam-a", "at": 1, "kind": "person", "labels": ["x" * 41]},
         {"camera": "cam-a", "at": 1, "kind": "person", "labels": [""]},
+        {"camera": "cam-a", "at": 1, "kind": "person", "labels": ["d", "d"]},
+        {"camera": "cam-a", "at": 1, "kind": "person", "labels": [1]},
         {"camera": "cam-a", "at": 1, "kind": "person", "labels": ["l" + str(i) for i in range(17)]},
         {"camera": "cam-a", "at": 1, "kind": "person"},
+        {"camera": "cam-a", "at": 1, "labels": []},
         {"camera": "cam-a", "at": 1, "kind": "person", "labels": "notalist"},
     ]
     for body in bad:
+        r = await client.post("/events", json=body, headers=H("admin"))
+        assert r.status_code == 400, body
+    for body in (None, [], "x", {}):
         r = await client.post("/events", json=body, headers=H("admin"))
         assert r.status_code == 400, body
 
@@ -636,3 +648,153 @@ async def test_bad_json_body_400(client: AsyncClient) -> None:
     assert r.status_code == 400
     r = await client.post("/events", content=b"[1,2]", headers=H("admin"))
     assert r.status_code == 400
+    r = await client.post("/events", content=b"{", headers=H("admin"))
+    assert r.status_code == 400
+
+
+# ------------------------------------------------- standard client requests
+
+
+async def test_standard_client_json_body(client: AsyncClient) -> None:
+    # Send the request exactly as a standard client library writes it:
+    # a JSON body as Python json.dumps writes it (spaces after ':' and ',')
+    # with ordinary HTTP headers.
+    body: str = json.dumps(
+        {"camera": "cam-a", "at": 5000, "kind": "vehicle", "labels": ["van"]})
+    r = await client.post(
+        "/events",
+        content=body.encode("utf-8"),
+        headers={
+            "X-User": "admin",
+            "Content-Type": "application/json",
+            "Accept": "*/*",
+            "Accept-Encoding": "gzip, deflate",
+            "Connection": "keep-alive",
+            "User-Agent": "python-requests/2.32.3",
+            "Idempotency-Key": "std1",
+        },
+    )
+    assert r.status_code == 201, r.text
+    ev: dict[str, Any] = r.json()
+    assert ev["at"] == 5000 and ev["labels"] == ["van"] and ev["version"] == 1
+    # the identical request from the standard client path gets the same event
+    r = await client.post(
+        "/events", content=body.encode("utf-8"),
+        headers={"X-User": "admin", "Content-Type": "application/json",
+                 "Idempotency-Key": "std1"})
+    assert r.status_code == 201 and r.json()["id"] == ev["id"]
+
+
+async def test_more_bad_inputs_400(client: AsyncClient) -> None:
+    for body in ({"role": "root"}, {}, {"role": None}):
+        r = await client.put("/users/bob", json=body, headers=H("admin"))
+        assert r.status_code == 400, body
+    assert (await client.put("/users/Bad", json={"role": "member"},
+                             headers=H("admin"))).status_code == 400
+    for gbody in ({"user": "bob", "camera": "cam-a", "level": "edit"},
+                  {"user": "bob", "camera": "A", "level": "view"},
+                  {"user": "bob", "level": "view"}):
+        assert (await client.put("/grants", json=gbody,
+                                 headers=H("admin"))).status_code == 400, gbody
+    ev = await mk(client, "cam-a", 10)
+    for note in ("x" * 2001, 5):
+        r = await client.patch(f"/events/{ev['id']}", json={"note": note},
+                               headers={**H("admin"), "If-Match": "1"})
+        assert r.status_code == 400, note
+    assert (await client.get("/nope", headers=H("admin"))).status_code == 404
+    assert (await client.put("/events", json={}, headers=H("admin"))).status_code == 405
+    # over 64 KiB -> 413 (a client sends Content-Length for a plain body)
+    r = await client.post("/events",
+                          content=b'{"labels": ["' + b"x" * 70000 + b'"]}',
+                          headers=H("admin"))
+    assert r.status_code in (400, 413)
+    r = await client.post("/events", content=b" " * 70000 + b"{}", headers=H("admin"))
+    assert r.status_code == 413
+
+
+# ------------------------------------------- real PostgreSQL (PgDb) tests
+# These run the real SQL against a live PostgreSQL; nuhk-build starts one.
+# They are skipped when no DATABASE_URL is present.
+
+
+DSN: str = os.environ.get("DATABASE_URL", "")
+needs_pg = pytest.mark.skipif(not DSN, reason="needs a live PostgreSQL (DATABASE_URL)")
+
+
+def body_hash(camera: str, at: int, kind: str, labels: list[str]) -> str:
+    return hashlib.sha256(
+        json.dumps({"camera": camera, "at": at, "kind": kind, "labels": labels},
+                   sort_keys=True).encode("utf-8")).hexdigest()
+
+
+async def new_pgdb() -> Any:
+    import asyncpg
+
+    from app import PgDb
+
+    pool: Any = await asyncpg.create_pool(DSN, min_size=0, max_size=10)
+    async with pool.acquire() as c:
+        async with c.transaction():
+            await c.execute(SCHEMA)
+    return pool, PgDb(pool)
+
+
+@needs_pg
+async def test_pg_concurrent_same_key_one_event() -> None:
+    pool, db = await new_pgdb()
+    suffix: str = uuid.uuid4().hex[:10]
+    uid, cam = f"u-{suffix}", f"c-{suffix}"
+    try:
+        async with pool.acquire() as c:
+            await c.execute("INSERT INTO users (id, role) VALUES ($1, 'member')", uid)
+        h = body_hash(cam, 5000, "vehicle", ["van"])
+        results = await asyncio.gather(
+            *(db.create_event(uid, cam, 5000, "vehicle", ["van"], "k1", h)
+              for _ in range(12)))
+        assert all(not isinstance(r, str) for r in results), results
+        ids = {str(r["id"]) for r in results}
+        assert len(ids) == 1, results
+        assert all(r["version"] == 1 and r["note"] == "" for r in results)
+        async with pool.acquire() as c:
+            n_ev = await c.fetchval("SELECT count(*) FROM events WHERE camera = $1", cam)
+            n_idem = await c.fetchval("SELECT count(*) FROM idempotency WHERE key = 'k1'")
+        assert n_ev == 1 and n_idem == 1
+        # same key, different body -> 409
+        assert await db.create_event(uid, cam, 6000, "vehicle", ["van"], "k1",
+                                     body_hash(cam, 6000, "vehicle", ["van"])) \
+            == "idempotency_mismatch"
+        # same key, different user, same body -> a new event
+        uid2 = f"v-{suffix}"
+        async with pool.acquire() as c:
+            await c.execute("INSERT INTO users (id, role) VALUES ($1, 'member')", uid2)
+        other = await db.create_event(uid2, cam, 5000, "vehicle", ["van"], "k1", h)
+        assert not isinstance(other, str) and other["id"] not in ids
+    finally:
+        await pool.close()
+
+
+@needs_pg
+async def test_pg_survives_restart() -> None:
+    pool, db = await new_pgdb()
+    suffix = uuid.uuid4().hex[:10]
+    uid, cam = f"u-{suffix}", f"c-{suffix}"
+    try:
+        async with pool.acquire() as c:
+            await c.execute("INSERT INTO users (id, role) VALUES ($1, 'member')", uid)
+        h = body_hash(cam, 7, "person", [])
+        ev = await db.create_event(uid, cam, 7, "person", [], "k1", h)
+        assert not isinstance(ev, str)
+        patched = await db.patch_event(ev["id"], "hello", 1)
+        assert not isinstance(patched, str) and patched["version"] == 2
+        await pool.close()  # the program dies...
+        pool2, db2 = await new_pgdb()  # ...and restarts with a fresh pool
+        try:
+            again = await db2.create_event(uid, cam, 7, "person", [], "k1", h)
+            assert not isinstance(again, str) and again["id"] == ev["id"]
+            assert again["version"] == 2  # the PATCH survived
+            got = await db2.get_event(ev["id"])
+            assert got is not None and got["version"] == 2
+        finally:
+            await pool2.close()
+    finally:
+        await pool.close()
