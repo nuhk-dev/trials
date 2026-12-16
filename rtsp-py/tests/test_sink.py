@@ -11,6 +11,10 @@ def frame_msg(
     return FrameMsg(pts=pts, key=key, nals=nals, sps=sps, pps=pps, width=w, height=h, epoch=epoch)
 
 
+def make_sink(port: int, epoch: int, w: int, h: int, sps: bytes, pps: bytes) -> Sink:
+    return Sink("127.0.0.1", port, "camx", epoch, w, h, sps, pps)
+
+
 async def start_sink(captured: bytearray) -> tuple[asyncio.Server, int]:
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         while True:
@@ -28,7 +32,7 @@ def test_sink_framing_h_c_f() -> None:
     async def main() -> bytes:
         captured = bytearray()
         srv, port = await start_sink(captured)
-        sink = Sink("127.0.0.1", port, "camx")
+        sink = make_sink(port, 123, 32, 32, b"\x67ab", b"\x68cd")
         sink.enqueue(frame_msg(5, True, (b"\x65\x11",), b"\x67ab", b"\x68cd", 32, 32, 123))
         sink.enqueue(frame_msg(6, False, (b"\x41\x01",), b"\x67ab", b"\x68cd", 32, 32, 123))
         await sink.close(2.0)
@@ -49,7 +53,7 @@ def test_sink_config_change_resends_c() -> None:
     async def main() -> bytes:
         captured = bytearray()
         srv, port = await start_sink(captured)
-        sink = Sink("127.0.0.1", port, "camx")
+        sink = make_sink(port, 1, 32, 32, b"\x67A", b"\x68A")
         sink.enqueue(frame_msg(0, True, (b"\x65",), b"\x67A", b"\x68A", 32, 32, 1))
         sink.enqueue(frame_msg(1, True, (b"\x65",), b"\x67B", b"\x68A", 32, 32, 1))
         await sink.close(2.0)
@@ -66,7 +70,7 @@ def test_sink_reopen_sends_h_c_keyframe() -> None:
     async def main() -> bytes:
         captured = bytearray()
         srv, port = await start_sink(captured)
-        sink = Sink("127.0.0.1", port, "camx")
+        sink = make_sink(port, 1, 32, 32, b"\x67A", b"\x68A")
         sink.enqueue(frame_msg(0, True, (b"\x65",), b"\x67A", b"\x68A", 32, 32, 1))
         await asyncio.sleep(0.3)  # let the first frame be sent on connection 1
         sink.request_reopen()
@@ -106,12 +110,14 @@ def test_sink_recorder_gone_mid_session_reconnects() -> None:
 
         srv = await asyncio.start_server(handler, "127.0.0.1", 0)
         port = srv.sockets[0].getsockname()[1]
-        sink = Sink("127.0.0.1", port, "camx")
+        sink = make_sink(port, 1, 32, 32, b"\x67A", b"\x68A")
         sink.enqueue(frame_msg(0, True, (b"\x65",), b"\x67A", b"\x68A", 32, 32, 1))
         await asyncio.sleep(0.3)  # conn1: H C F sent, server drops the connection
         sink.enqueue(frame_msg(1, True, (b"\x65",), b"\x67A", b"\x68A", 32, 32, 1))
         sink.enqueue(frame_msg(2, True, (b"\x65",), b"\x67A", b"\x68A", 32, 32, 1))
-        await asyncio.sleep(1.8)  # reconnect after 1 s, deliver on conn2
+        await asyncio.sleep(1.8)  # reconnect after 1 s
+        sink.enqueue(frame_msg(3, True, (b"\x65",), b"\x67A", b"\x68A", 32, 32, 1))
+        await asyncio.sleep(0.5)  # delivered on conn2
         await sink.close(1.5)
         await asyncio.sleep(0.2)
         srv.close()
@@ -123,7 +129,7 @@ def test_sink_recorder_gone_mid_session_reconnects() -> None:
     # new connection starts again with H, C and a keyframe
     assert [t for t, _ in msgs2] == [b"H", b"C", b"F"]
     assert parse_f(msgs2[2][1])[0] & 1 == 1
-    assert parse_f(msgs2[2][1])[1] in (1, 2)  # frames written into the dead socket are lost
+    assert parse_f(msgs2[2][1])[1] == 3  # frames written into the dead socket are lost
 
 
 def test_sink_close_when_recorder_absent_is_fast() -> None:
@@ -133,7 +139,7 @@ def test_sink_close_when_recorder_absent_is_fast() -> None:
         await asyncio.sleep(0.05)
         loop = asyncio.get_running_loop()
         t0 = loop.time()
-        sink = Sink("127.0.0.1", port, "camx")
+        sink = make_sink(port, 1, 32, 32, b"\x67A", b"\x68A")
         sink.enqueue(frame_msg(0, True, (b"\x65",), b"\x67A", b"\x68A", 32, 32, 1))
         await sink.close(1.0)
         return loop.time() - t0
@@ -145,7 +151,7 @@ def test_sink_pending_bytes_accounting() -> None:
     async def main() -> tuple[int, int]:
         captured = bytearray()
         srv, port = await start_sink(captured)
-        sink = Sink("127.0.0.1", port, "camx")
+        sink = make_sink(port, 1, 32, 32, b"\x67A", b"\x68A")
         sink.enqueue(frame_msg(0, True, (b"\x65" * 100,), b"\x67A", b"\x68A", 32, 32, 1))
         before = sink.pending_bytes()
         sink.purge_frames()

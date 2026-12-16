@@ -27,6 +27,7 @@ log = logging.getLogger("rtsp")
 
 MAX_PENDING_BYTES: int = 8 * 1024 * 1024
 RTP_IDLE_LIMIT_S: float = 5.0
+REQUEST_TIMEOUT_S: float = 5.0
 BACKOFF_MAX_S: float = 30.0
 NTP_UNIX_DELTA_S: int = 2208988800
 MD5_PROFILES: frozenset[int] = frozenset(
@@ -657,7 +658,11 @@ class RtspConn:
         await self._writer.drain()
         fut: asyncio.Future[RtspResponse] = asyncio.get_running_loop().create_future()
         self._pending[cseq] = fut
-        return await fut
+        try:
+            return await asyncio.wait_for(fut, REQUEST_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            self._pending.pop(cseq, None)
+            raise SessionOver(f"{method} {uri}: no response in {REQUEST_TIMEOUT_S:g}s")
 
     async def request(
         self, method: str, uri: str, headers: Optional[dict[str, str]] = None
@@ -712,18 +717,49 @@ class FrameMsg:
 
 
 class Sink:
-    """One recorder TCP connection per camera session: H, C, F messages."""
+    """One recorder TCP connection per camera session: H, C, F messages.
 
-    def __init__(self, host: str, port: int, camera: str) -> None:
+    H is sent when a recorder connection opens, from the session's epoch and
+    frame size; every connection (open, reopen, reconnect) then starts its
+    frames at the first keyframe, dropping what came before it.
+    """
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        camera: str,
+        epoch: int,
+        width: int,
+        height: int,
+        sps: bytes,
+        pps: bytes,
+    ) -> None:
         self._host = host
         self._port = port
         self._camera = camera
+        self._epoch = epoch
+        self._width = width
+        self._height = height
+        self._sps = sps
+        self._pps = pps
         self._q: deque[FrameMsg] = deque()
         self._qbytes: int = 0
         self._wake = asyncio.Event()
         self._eos = False
         self._reopen = False
         self._task: asyncio.Task[None] = asyncio.create_task(self._run())
+
+    def _head(self) -> bytes:
+        return json.dumps(
+            {
+                "camera": self._camera,
+                "epoch": self._epoch,
+                "width": self._width,
+                "height": self._height,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
 
     def enqueue(self, msg: FrameMsg) -> None:
         self._q.append(msg)
@@ -767,17 +803,22 @@ class Sink:
         writer.write(typ + len(body).to_bytes(4, "big") + body)
         await writer.drain()
 
+    def set_head(self, epoch: int, width: int, height: int) -> None:
+        """Session state for the next H (frame size change, new SR, ...)."""
+        self._epoch, self._width, self._height = epoch, width, height
+
     async def _run(self) -> None:
         writer: Optional[asyncio.StreamWriter] = None
-        dims: Optional[tuple[int, int]] = None
         sent_cfg: Optional[tuple[bytes, bytes]] = None
+        need_key = True
         try:
             while True:
-                while not self._q:
+                if not self._q:
                     if self._eos:
                         return
                     self._wake.clear()
                     await self._wake.wait()
+                    continue
                 msg = self._q.popleft()
                 self._qbytes -= len(msg.wire()) + 5
                 if self._reopen:
@@ -785,46 +826,43 @@ class Sink:
                     if writer is not None:
                         writer.close()
                         writer = None
-                while True:
+                if writer is None:
+                    writer = await self._connect()
                     if writer is None:
-                        writer = await self._connect()
-                        if writer is None:
-                            return  # recorder gone at session end: give up
-                        dims = None
-                        sent_cfg = None
+                        return  # recorder gone at session end: give up
+                    sent_cfg = None
+                    need_key = True
                     try:
-                        if dims is None:  # new connection: H, then start at a keyframe
-                            dims = (msg.width, msg.height)
-                            head = json.dumps(
-                                {
-                                    "camera": self._camera,
-                                    "epoch": msg.epoch,
-                                    "width": msg.width,
-                                    "height": msg.height,
-                                },
-                                separators=(",", ":"),
-                            ).encode("utf-8")
-                            await self._send(writer, b"H", head)
-                            if not msg.key:
-                                break  # drop frames until a keyframe
-                        cfg = (msg.sps, msg.pps)
-                        if cfg != sent_cfg:
-                            cbody = (
-                                len(msg.sps).to_bytes(2, "big")
-                                + msg.sps
-                                + len(msg.pps).to_bytes(2, "big")
-                                + msg.pps
-                            )
-                            await self._send(writer, b"C", cbody)
-                            sent_cfg = cfg
-                        await self._send(writer, b"F", msg.wire())
-                        break
+                        await self._send(writer, b"H", self._head())
                     except (OSError, ConnectionError):
                         writer.close()
                         writer = None
                         if self._eos:
                             return
                         await asyncio.sleep(1.0)
+                        continue
+                if need_key:
+                    if not msg.key:
+                        continue  # drop frames until a keyframe starts this connection
+                    need_key = False
+                try:
+                    cfg = (msg.sps, msg.pps)
+                    if cfg != sent_cfg:
+                        cbody = (
+                            len(msg.sps).to_bytes(2, "big")
+                            + msg.sps
+                            + len(msg.pps).to_bytes(2, "big")
+                            + msg.pps
+                        )
+                        await self._send(writer, b"C", cbody)
+                        sent_cfg = cfg
+                    await self._send(writer, b"F", msg.wire())
+                except (OSError, ConnectionError):
+                    writer.close()
+                    writer = None
+                    if self._eos:
+                        return
+                    await asyncio.sleep(1.0)
         finally:
             if writer is not None:
                 writer.close()
@@ -942,6 +980,7 @@ class CameraSession:
         if self.baseline is None:
             for sr in parse_rtcp(data):
                 self.baseline = sr
+                self._sync_sink_head()
                 return
 
     def _set_config(self, nal: bytes) -> None:
@@ -949,8 +988,21 @@ class CameraSession:
         if nal_type == 7:
             self.sps = nal
             self.dims = sps_size(nal)
+            self._sync_sink_head()
         elif nal_type == 8:
             self.pps = nal
+
+    def _sync_sink_head(self) -> None:
+        """Keep the sink's H state on the session's SR and frame size."""
+        if self.baseline is None or self.dims is None:
+            return
+        changed = self.sink_dims is not None and self.dims != self.sink_dims
+        self.sink_dims = self.dims
+        if self.sink is None:
+            return
+        self.sink.set_head(self.baseline.ntp_ms, self.dims[0], self.dims[1])
+        if changed:
+            self.sink.request_reopen()  # frame size change -> new recorder connection
 
     def _finalize(self, fr: _Frame) -> None:
         self.cur = None
@@ -964,11 +1016,11 @@ class CameraSession:
             if nal_type == 5:
                 key = True
             kept.append(nal)
+        if fr.lost:
+            self.recovering = True  # loss outranks the not-a-frame rule
+            return
         if not kept:
             return  # a frame with nothing else left in it is not a frame
-        if fr.lost:
-            self.recovering = True
-            return
         if self.recovering:
             if not key:
                 return  # a lost frame takes every frame after it with it
@@ -989,12 +1041,8 @@ class CameraSession:
         return delta
 
     def _deliver(self, pts: int, key: bool, nals: list[bytes]) -> None:
-        assert self.sink is not None and self.sps is not None
-        assert self.pps is not None and self.dims is not None
-        assert self.baseline is not None
-        if self.sink_dims is not None and self.dims != self.sink_dims:
-            self.sink.request_reopen()  # frame size change -> new recorder connection
-        self.sink_dims = self.dims
+        if self.sink is None:
+            return
         if self.sink.pending_bytes() > MAX_PENDING_BYTES:
             if not key:
                 return  # drop frames until a keyframe that fits
@@ -1103,7 +1151,18 @@ class CameraSession:
                 raise SessionOver(f"PLAY -> {resp.code}")
 
             self.last_rtp = time.monotonic()
-            self.sink = Sink(*self.sink_addr, camera=self.cam.name)
+            # H is sent on connect from the session's SR/dims, set via _sync_sink_head
+            self.sink = Sink(
+                self.sink_addr[0],
+                self.sink_addr[1],
+                self.cam.name,
+                self.baseline.ntp_ms if self.baseline is not None else 0,
+                self.dims[0] if self.dims is not None else 0,
+                self.dims[1] if self.dims is not None else 0,
+                self.sps or b"",
+                self.pps or b"",
+            )
+            self._sync_sink_head()
             tasks = [
                 asyncio.create_task(self._keepalive(conn, timeout)),
                 asyncio.create_task(self._watchdog(conn)),

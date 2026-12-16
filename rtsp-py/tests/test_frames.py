@@ -31,6 +31,9 @@ class FakeSink:
     def request_reopen(self) -> None:
         self.reopens += 1
 
+    def set_head(self, epoch: int, width: int, height: int) -> None:
+        pass
+
 
 def make_session(with_sr: bool = True) -> tuple[CameraSession, FakeSink]:
     s = CameraSession(CAM, ("127.0.0.1", 9))
