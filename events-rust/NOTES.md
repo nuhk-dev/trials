@@ -7,9 +7,9 @@
   one pg advisory lock: last-admin races serialize, the loser sees the fresh count and answers 409.
   Device-with-manage and manage-grant->device are checked in the same transaction.
 - Idempotency: INSERT ... ON CONFLICT (user_id,key) DO NOTHING is atomic; on conflict, sha256 of the
-  canonical body: same -> rollback (stores nothing) + stored event 201; different -> 409; >24 h old
-  rows are replaced.
-- Keyset paging on ("at" DESC, id), id COLLATE "C" for stable ties; cursor is base64url(at,id), so
-  concurrent writes never repeat/skip an event that existed at the first page and still exists.
+  canonical body: same -> stored event 201, nothing stored; different -> 409; rows >24 h replaced.
+- Listings show only viewable cameras; a filter on a not-viewable camera is an empty 200, not 403.
+  Keyset paging on ("at" DESC, id) with id COLLATE "C" and a base64url(at,id) cursor: concurrent
+  writes never repeat/skip an event present at the first page and still present now.
 - Optimistic concurrency: UPDATE ... WHERE id AND version RETURNING; no row -> 412; no If-Match ->
   428. 2xx replies come only after commit. Strict serde -> 400; 64 KiB body limit -> 413.

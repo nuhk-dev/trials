@@ -188,7 +188,7 @@ async fn bootstrap(pool: PgPool, admin: String) {
     }
 }
 
-async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
+pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(LOCK_KEY)
@@ -778,11 +778,9 @@ async fn list_events(
         (star, cams)
     };
 
-    if let Some(c) = &p.camera {
-        if !has_star && !cameras.iter().any(|x| x == c) {
-            return Err(ApiError::forbidden());
-        }
-    }
+    // A camera filter the caller cannot view yields NO events (200 with an
+    // empty list) — the listing is "the events the caller may view"; a
+    // filter is not an access request, so there is no 403 here.
     if !has_star && cameras.is_empty() {
         return Ok((StatusCode::OK, Json(json!({"events": [], "next": Value::Null}))));
     }
