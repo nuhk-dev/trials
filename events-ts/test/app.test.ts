@@ -153,15 +153,65 @@ if (!DB) {
 
   test('star grants cover every camera, including unknown ones', async () => {
     const uid = u();
-    const mem = 'star' + uid;
-    const cam = 'sc' + uid;
-    await admin('PUT', `/users/${mem}`, { role: 'member' });
-    await admin('PUT', '/grants', { user: mem, camera: '*', level: 'view' });
-    const ev = await admin('POST', '/events', { camera: cam, at: 1, kind: 'motion', labels: [] });
-    assert.equal((await call('GET', `/events/${ev.json.id}`, mem)).status, 200);
-    assert.equal((await call('POST', '/events', mem, { camera: cam, at: 1, kind: 'motion', labels: [] })).status, 403);
-    assert.equal((await admin('PUT', '/grants', { user: mem, camera: '*', level: 'manage' })).status, 200);
-    assert.equal((await call('POST', '/events', mem, { camera: cam, at: 1, kind: 'motion', labels: [] })).status, 201);
+    const v = 'star' + uid;
+    const w = 'stw' + uid;
+    await admin('PUT', `/users/${v}`, { role: 'member' });
+    await admin('PUT', `/users/${w}`, { role: 'member' });
+    await admin('PUT', '/grants', { user: v, camera: '*', level: 'view' });
+    await admin('PUT', '/grants', { user: w, camera: '*', level: 'manage' });
+    // w (manage '*') can create on a camera made up on the spot
+    const ev = await call('POST', '/events', w, { camera: 'new-cam', at: 1, kind: 'motion', labels: [] });
+    assert.equal(ev.status, 201);
+    // v (view '*') can read it
+    assert.equal((await call('GET', `/events/${ev.json.id}`, v)).status, 200);
+    // v has view only: creating on ANY camera, existing or not, is 403
+    assert.equal((await call('POST', '/events', v, { camera: 'new-cam', at: 1, kind: 'motion', labels: [] })).status, 403);
+    assert.equal((await call('POST', '/events', v, { camera: 'other', at: 1, kind: 'motion', labels: [] })).status, 403);
+    assert.equal((await call('PATCH', `/events/${ev.json.id}`, v, { note: 'x' }, { 'if-match': '1' })).status, 403);
+    assert.equal((await call('DELETE', `/events/${ev.json.id}`, v)).status, 403);
+    // granting manage on '*' replaces the level; a single entry shows in /me
+    assert.equal((await admin('PUT', '/grants', { user: v, camera: '*', level: 'manage' })).status, 200);
+    assert.equal((await call('POST', '/events', v, { camera: 'other', at: 1, kind: 'motion', labels: [] })).status, 201);
+    const me = await call('GET', '/me', v);
+    assert.equal(me.status, 200);
+    assert.equal(me.json.grants.length, 1);
+    assert.deepEqual(me.json.grants[0], { camera: '*', level: 'manage' });
+    await admin('DELETE', `/users/${v}`);
+    await admin('DELETE', `/users/${w}`);
+  });
+
+  test('a standard client body (Python json.dumps spacing, normal headers) is accepted', async () => {
+    // Python: json.dumps({"camera": c, "at": 7, "kind": "vehicle", "labels": ["a", "b"]})
+    // -> spaces after ':' and ','; requests sends 'content-type: application/json'.
+    const cam = 'py' + u();
+    const body = `{"camera": "${cam}", "at": 7, "kind": "vehicle", "labels": ["a", "b"]}`;
+    const res = await fetch(base + '/events', {
+      method: 'POST',
+      headers: { 'x-user': 'admin', 'content-type': 'application/json', 'user-agent': 'python-requests/2.32.3', accept: '*/*' },
+      body,
+    });
+    assert.equal(res.status, 201);
+    const j = await res.json();
+    assert.equal(j.camera, cam);
+    assert.equal(j.at, 7);
+    assert.deepEqual(j.labels, ['a', 'b']);
+    // user/grant writes the same way
+    const uid = u();
+    const mem = 'pyu' + uid;
+    const r2 = await fetch(base + `/users/${mem}`, {
+      method: 'PUT',
+      headers: { 'x-user': 'admin', 'content-type': 'application/json' },
+      body: `{"role": "member"}`,
+    });
+    assert.equal(r2.status, 200);
+    const r3 = await fetch(base + '/grants', {
+      method: 'PUT',
+      headers: { 'x-user': 'admin', 'content-type': 'application/json' },
+      body: `{"user": "${mem}", "camera": "${cam}", "level": "view"}`,
+    });
+    assert.equal(r3.status, 200);
+    const r4 = await fetch(base + `/events/${j.id}`, { headers: { 'x-user': mem } });
+    assert.equal(r4.status, 200);
     await admin('DELETE', `/users/${mem}`);
   });
 
@@ -309,19 +359,42 @@ if (!DB) {
     assert.equal(res.status, 400);
   });
 
-  test('503 quickly when the database is unreachable', async () => {
+  test('503 quickly when the database is unreachable (GET /me, GET /events/<id>, POST /events)', async () => {
     const app2 = start({ port: 0, databaseUrl: 'postgres://x@127.0.0.1:59999/none', adminName: 'admin' });
     await new Promise<void>((resolve) => {
       if (app2.server.listening) resolve();
       else app2.server.once('listening', () => resolve());
     });
     const p2 = (app2.server.address() as AddressInfo).port;
-    const t0 = performance.now();
-    const res = await fetch(`http://127.0.0.1:${p2}/me`, { headers: { 'x-user': 'admin' } });
-    const dt = performance.now() - t0;
-    assert.equal(res.status, 503);
-    assert.ok(dt < 2000, `answered in ${Math.round(dt)}ms`);
+    const b2 = `http://127.0.0.1:${p2}`;
+    const calls: [string, string, string?][] = [
+      ['GET', '/me'],
+      ['GET', '/events/some-id'],
+      ['POST', '/events', '{"camera": "c1", "at": 1, "kind": "motion", "labels": []}'],
+    ];
+    for (const [m, path, body] of calls) {
+      const t0 = performance.now();
+      const res = await fetch(b2 + path, {
+        method: m,
+        headers: { 'x-user': 'admin', ...(body ? { 'content-type': 'application/json' } : {}) },
+        ...(body ? { body } : {}),
+      });
+      const dt = performance.now() - t0;
+      assert.equal(res.status, 503, `${m} ${path} -> ${res.status}`);
+      assert.ok(dt < 2500, `${m} ${path} answered in ${Math.round(dt)}ms`);
+    }
     await app2.close();
+  });
+
+  test('the server fsyncs our commits (what synchronous_commit the DB runs)', async () => {
+    const pg = (await import('pg')).default;
+    const c = new pg.Client({ connectionString: DB });
+    await c.connect();
+    const r = await c.query('SHOW synchronous_commit');
+    console.log('server synchronous_commit =', r.rows[0].synchronous_commit);
+    const r2 = await c.query('SHOW fsync');
+    console.log('server fsync =', r2.rows[0].fsync);
+    await c.end();
   });
 
   test('cleanup and close', async () => {

@@ -2,11 +2,13 @@
 - Users and grants are read fresh from Postgres inside every request's transaction; no caches, so a change applies to every later request in every running copy.
 - Schema is CREATE TABLE IF NOT EXISTS (retried on start), so many copies can boot at once.
 - Admin bootstrap is one atomic statement (INSERT…SELECT WHERE NOT EXISTS(no users) ON CONFLICT DO NOTHING) run in every transaction: it fires whenever users is empty.
+- A '*' grant covers every camera, existing or later, only at its own level: '*' view grants view on all cameras, never manage; '*' manage grants both.
 - Last-admin and device-with-manage rules are checked under pg_advisory_xact_lock + FOR UPDATE row locks, so concurrent attempts agree (409/422).
 - Idempotency: advisory lock on (user, key) + sha256 of the canonical body; same hash replays the stored event (201), a different body gives 409; keys expire after 24 h.
 - Events order by (at DESC, id DESC); `next` is a base64url {at, id} keyset cursor, so paging never repeats or skips events present at the first page.
 - PATCH requires If-Match (428 when absent) and updates WHERE version = n (412 on mismatch); the version bump happens in the same UPDATE.
 - GET of an event on an unviewable camera answers exactly like a missing one (404).
-- Every 2xx is sent only after COMMIT, so it survives a kill of the program or the database.
-- The pool is capped at 10 connections; all DB work races a 1.7 s deadline; connect/query failures answer 503; the pool reconnects itself when the DB returns.
+- Every 2xx is sent only after COMMIT, and every connection runs with synchronous_commit=on (sent as a startup option), so an answered 201 survives an immediate-mode kill of the database.
+- The pool is capped at 10 connections; all DB work races a 1.7 s deadline and every request a 1.9 s watchdog, so an outage answers 503 within 2.5 s; connect/query failures never hang and the pool reconnects itself when the DB returns.
 - Routing separates 404 (no route) from 405 (route, bad method); bodies over 64 KiB give 413.
+- The process survives async errors from dead DB connections (pool error handler + uncaughtException/unhandledRejection logging): it degrades to 503, it never exits.

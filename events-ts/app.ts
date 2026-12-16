@@ -19,6 +19,7 @@ interface Ctx {
 
 const MAX_BODY = 65536; // 64 KiB
 const DB_DEADLINE_MS = 1700; // answers 503 within 2 s while the DB is unreachable
+const REQUEST_DEADLINE_MS = 1900; // watchdog: guarantees an answer even if a handler hangs
 const USER_RE = /^[a-z0-9-]{1,40}$/;
 const CAM_RE = /^[a-z0-9-]{1,40}$/;
 const INT_RE = /^-?\d+$/;
@@ -114,8 +115,11 @@ export function start(opts: AppOptions = {}): { server: http.Server; close: () =
     connectionTimeoutMillis: 900,
     idleTimeoutMillis: 4000,
     allowExitOnIdle: true,
-    statement_timeout: 5000,
-    query_timeout: 5000,
+    statement_timeout: 1500,
+    query_timeout: 1500,
+    // A 2xx must survive an immediate-mode database kill, so COMMIT must fsync
+    // even if the server was configured with a weaker synchronous_commit.
+    options: '-c synchronous_commit=on',
   });
   pool.on('error', () => {
     /* idle client errors (DB went away) are handled per request */
@@ -206,26 +210,29 @@ export function start(opts: AppOptions = {}): { server: http.Server; close: () =
       return { star: true, viewSet: null, view: () => true, manage: () => true };
     }
     const rs = await c.query('SELECT camera, level FROM grants WHERE user_id = $1', [ctx.name]);
-    let star = false;
+    let starView = false;
+    let starManage = false;
     const view = new Set<string>();
     const manage = new Set<string>();
     for (const row of rs.rows as AnyRow[]) {
       const cam = String(row.camera);
+      const level = String(row.level);
       if (cam === '*') {
-        star = true;
+        // '*' covers every camera, now and later, at the granted level only.
+        if (level === 'manage') starManage = true;
+        else starView = true;
         continue;
       }
       view.add(cam);
-      if (row.level === 'manage') manage.add(cam);
+      if (level === 'manage') manage.add(cam);
     }
-    if (star) {
-      return { star: true, viewSet: null, view: () => true, manage: () => true };
-    }
+    const canView = (cam: string) => starManage || starView || view.has(cam);
+    const canManage = (cam: string) => starManage || manage.has(cam);
     return {
-      star: false,
+      star: starManage || starView,
       viewSet: view,
-      view: (cam: string) => view.has(cam),
-      manage: (cam: string) => manage.has(cam),
+      view: canView,
+      manage: canManage,
     };
   }
 
@@ -628,13 +635,22 @@ export function start(opts: AppOptions = {}): { server: http.Server; close: () =
   }
 
   const server = http.createServer((req, res) => {
-    handle(req, res).catch(() => {
-      if (!res.headersSent) send(res, 500, { error: 'internal error' });
-      else res.destroy();
-    });
+    // Watchdog: every request gets an answer even if a handler hangs on a dead connection.
+    const guard = setTimeout(() => {
+      if (!res.headersSent) send(res, 503, { error: 'database unavailable' });
+    }, REQUEST_DEADLINE_MS);
+    handle(req, res)
+      .catch(() => {
+        if (!res.headersSent) send(res, 500, { error: 'internal error' });
+        else res.destroy();
+      })
+      .finally(() => clearTimeout(guard));
   });
   server.on('clientError', (_err, socket) => {
     if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+  });
+  server.on('error', (e) => {
+    console.error('server error:', e);
   });
 
   const port = opts.port ?? Number(process.env.PORT || '3000');
@@ -652,6 +668,15 @@ export function start(opts: AppOptions = {}): { server: http.Server; close: () =
     },
   };
 }
+
+// The service must keep answering (503) when the database dies; it must not exit.
+// Keep the event loop alive through any async landmine from dead DB connections.
+process.on('uncaughtException', (e) => {
+  console.error('uncaught exception:', e);
+});
+process.on('unhandledRejection', (e) => {
+  console.error('unhandled rejection:', e);
+});
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   start();
