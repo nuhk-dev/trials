@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"net"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -21,9 +22,17 @@ func newPGStore(url string) (*pgStore, error) {
 	}
 	cfg.MaxConns = 10
 	cfg.MinConns = 0
+	cfg.MinIdleConns = 1
 	cfg.MaxConnIdleTime = time.Second
 	cfg.MaxConnLifetime = 5 * time.Minute
 	cfg.HealthCheckPeriod = time.Second
+	// Bound the TCP dial. pgx has no dial timeout by default, and during a
+	// database restart the port may accept (kernel backlog) without ever
+	// answering; an unbounded dial would stall a request for its whole
+	// deadline. (The struct field ConnectTimeout is only read by
+	// ParseConfig, so set the DialFunc directly.)
+	dialer := &net.Dialer{Timeout: 600 * time.Millisecond, KeepAlive: time.Second}
+	cfg.ConnConfig.DialFunc = dialer.DialContext
 	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	if err != nil {
 		return nil, err

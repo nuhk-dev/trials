@@ -10,8 +10,12 @@ import (
 )
 
 const (
-	dbTimeout    = 1800 * time.Millisecond
-	migrateEvery = 500 * time.Millisecond
+	// Every DB phase of a request shares this deadline. It is well under
+	// the 2 s "503 while the database cannot be reached" bound: a healthy
+	// localhost query takes milliseconds; a request that hits a dead or
+	// half-open connection is answered 503 at ~1 s, not after seconds.
+	dbTimeout    = 1000 * time.Millisecond
+	migrateEvery = 300 * time.Millisecond
 	purgeEvery   = time.Minute
 )
 
@@ -52,32 +56,39 @@ func getenv(k, def string) string {
 	return def
 }
 
+// background keeps the schema, the admin user and expired idempotency keys
+// up to date. It also probes the database on every pass: while the database
+// is down this fails fast, and it is the first thing to notice when it is
+// back — so the pool holds a live connection long before the next request.
 func (a *app) background() {
-	t := time.NewTicker(migrateEvery)
-	defer t.Stop()
 	lastPurge := time.Now()
-	for range t.C {
-		if a.store == nil {
-			continue
+	for {
+		a.probe(&lastPurge)
+		time.Sleep(migrateEvery)
+	}
+}
+
+func (a *app) probe(lastPurge *time.Time) {
+	if a.store == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	if !a.ready.Load() {
+		if err := a.store.Migrate(ctx); err == nil {
+			a.ready.Store(true)
+			a.log.Printf("schema ready")
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		if !a.ready.Load() {
-			if err := a.store.Migrate(ctx); err == nil {
-				a.ready.Store(true)
-				a.log.Printf("schema ready")
-			}
+	}
+	if a.ready.Load() {
+		if err := a.store.SeedAdmin(ctx, a.admin); err != nil {
+			a.log.Printf("seed admin: %v", err)
 		}
-		if a.ready.Load() {
-			if err := a.store.SeedAdmin(ctx, a.admin); err != nil {
-				a.log.Printf("seed admin: %v", err)
+		if time.Since(*lastPurge) >= purgeEvery {
+			if err := a.store.PurgeExpiredKeys(ctx); err != nil {
+				a.log.Printf("purge: %v", err)
 			}
-			if time.Since(lastPurge) >= purgeEvery {
-				if err := a.store.PurgeExpiredKeys(ctx); err != nil {
-					a.log.Printf("purge: %v", err)
-				}
-				lastPurge = time.Now()
-			}
+			*lastPurge = time.Now()
 		}
-		cancel()
 	}
 }

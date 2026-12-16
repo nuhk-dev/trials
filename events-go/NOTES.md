@@ -1,5 +1,6 @@
 # How it stays correct
-- HTTP starts before any DB work; migrate/seed/purge run in a loop, so a dead DB gives fast 503s (1.8 s request-scoped context) and recovery needs no restart; pgxpool caps at 10 connections.
+- HTTP starts before any DB work; migrate/seed/purge run as a probe loop every 300 ms, so a dead DB gives fast 503s (1.0 s request-scoped context) and recovery needs no restart; pgxpool caps at 10 connections.
+- Outage math: dial timeout 600 ms; pool probes (SeedAdmin) every 300 ms keep a live connection within ~1 s of the DB coming back; MinIdleConns=1, idle conns expire after 1 s, health check every 1 s, and pgxpool pings conns idle >1 s on Acquire, destroying dead ones — a request never blocks on a half-open connection.
 - Users and grants are read from the DB on every request, so changes are seen by every running copy as soon as they commit — no cache to invalidate.
 - Last-admin rules lock all admin rows in one transaction, so concurrent deletes/demotions serialize and the last admin always loses.
 - Grant PK (user, camera) with upsert keeps one row per pair; user delete cascades to grants and idempotency keys; device+manage is rejected.
