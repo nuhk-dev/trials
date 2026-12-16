@@ -1,7 +1,10 @@
 //! Events service: HTTP + PostgreSQL, with per-request authorization.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
+
+use tokio::sync::Notify;
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -86,25 +89,48 @@ type Res = (StatusCode, Json<Value>);
 #[derive(Clone)]
 pub struct AppState {
     pool: PgPool,
+    /// set by handlers when the schema is missing, waking bootstrap at once
+    kick: Arc<Notify>,
+}
+
+impl AppState {
+    /// Maps any DB error to 503; a missing table also wakes bootstrap.
+    fn db_err(&self, e: sqlx::Error) -> ApiError {
+        if let sqlx::Error::Database(d) = &e {
+            if d.code().as_deref() == Some("42P01") {
+                self.kick.notify_one();
+            }
+        }
+        ApiError::db()
+    }
 }
 
 pub fn make_pool(url: &str) -> PgPool {
+    // A request must answer 503 within 2s while the DB is unreachable:
+    // refused connections fail fast; the acquire timeout bounds the rest.
+    // Generous enough that a cold connect on a loaded machine succeeds.
     let opts = sqlx::postgres::PgPoolOptions::new()
         .max_connections(10)
-        .acquire_timeout(Duration::from_millis(1500));
+        .acquire_timeout(Duration::from_millis(1900))
+        .max_lifetime(Duration::from_secs(300))
+        .idle_timeout(Duration::from_secs(120));
     opts.connect_lazy(url).unwrap_or_else(|e| {
         // A syntactically broken URL: keep serving (everything answers 503).
         eprintln!("DATABASE_URL is not usable: {e}");
         sqlx::postgres::PgPoolOptions::new()
             .max_connections(10)
-            .acquire_timeout(Duration::from_millis(1500))
+            .acquire_timeout(Duration::from_millis(1900))
             .connect_lazy("postgres://invalid.invalid:1/none")
             .expect("static url")
     })
 }
 
 pub fn build_router(pool: PgPool, _admin: String) -> Router {
-    let state = AppState { pool };
+    build_router_with(pool, Arc::new(Notify::new()))
+}
+
+fn build_router_with(pool: PgPool, kick: Arc<Notify>) -> Router {
+    let state = AppState { pool, kick };
     Router::new()
         .route("/me", get(me))
         .route("/grants", put(grant_put).delete(grant_delete))
@@ -135,9 +161,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let pool = make_pool(&url);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    // bind first: the port answers within seconds even with the DB down
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tokio::spawn(bootstrap(pool.clone(), admin.clone()));
-    axum::serve(listener, build_router(pool, admin)).await?;
+    let kick = Arc::new(Notify::new());
+    tokio::spawn(bootstrap(pool.clone(), admin, kick.clone()));
+    axum::serve(listener, build_router_with(pool, kick)).await?;
     Ok(())
 }
 
@@ -178,14 +206,39 @@ CREATE INDEX IF NOT EXISTS events_at_id ON events ("at" DESC, id DESC);
 CREATE INDEX IF NOT EXISTS events_camera_at ON events (camera, "at" DESC);
 "#;
 
-/// Runs every second: creates the schema, then the $ADMIN user if the DB has
-/// no users. All under the advisory lock, so several copies agree.
-async fn bootstrap(pool: PgPool, admin: String) {
+/// Creates the schema, then the $ADMIN user if the DB has no users. All
+/// under the advisory lock, so several copies agree. Runs at once, then
+/// every second (and immediately when a request finds the schema missing);
+/// after a failure it retries fast, so readiness does not depend on luck.
+async fn bootstrap(pool: PgPool, admin: String, kick: Arc<Notify>) {
+    let mut fails: u32 = 0;
     loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let _ = ensure_schema(&pool).await;
-        let _ = ensure_admin(&pool, &admin).await;
+        let res = ensure_ready(&pool, &admin).await;
+        match res {
+            Ok(()) => fails = 0,
+            Err(e) => {
+                fails = fails.saturating_add(1);
+                if fails == 1 || fails % 30 == 0 {
+                    eprintln!("bootstrap round failed (#{fails}): {e}");
+                }
+            }
+        }
+        let nap = if fails > 0 {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(1)
+        };
+        tokio::select! {
+            _ = kick.notified() => {}
+            _ = tokio::time::sleep(nap) => {}
+        }
     }
+}
+
+/// Schema + admin, in order.
+pub async fn ensure_ready(pool: &PgPool, admin: &str) -> Result<(), sqlx::Error> {
+    ensure_schema(pool).await?;
+    ensure_admin(pool, admin).await
 }
 
 pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
@@ -251,7 +304,7 @@ async fn auth(st: &AppState, headers: &HeaderMap) -> Result<AuthUser, ApiError> 
         .bind(&id)
         .fetch_optional(&st.pool)
         .await
-        .map_err(|_| ApiError::db())?;
+        .map_err(|e| st.db_err(e))?;
     match row {
         Some(r) => Ok(AuthUser {
             id,
@@ -270,13 +323,13 @@ fn require_admin(u: &AuthUser) -> Result<(), ApiError> {
 }
 
 /// The grant level on a camera ('*' grants count everywhere), if any.
-async fn grant_level(pool: &PgPool, user: &str, camera: &str) -> Result<Option<String>, ApiError> {
+async fn grant_level(st: &AppState, user: &str, camera: &str) -> Result<Option<String>, ApiError> {
     let rows = sqlx::query("SELECT level FROM grants WHERE user_id = $1 AND camera IN ($2, '*')")
         .bind(user)
         .bind(camera)
-        .fetch_all(pool)
+        .fetch_all(&st.pool)
         .await
-        .map_err(|_| ApiError::db())?;
+        .map_err(|e| st.db_err(e))?;
     let mut best: Option<String> = None;
     for r in rows {
         let l: String = r.get("level");
@@ -293,14 +346,14 @@ async fn can_view(st: &AppState, u: &AuthUser, camera: &str) -> Result<bool, Api
     if u.is_admin() {
         return Ok(true);
     }
-    Ok(grant_level(&st.pool, &u.id, camera).await?.is_some())
+    Ok(grant_level(st, &u.id, camera).await?.is_some())
 }
 
 async fn can_manage(st: &AppState, u: &AuthUser, camera: &str) -> Result<bool, ApiError> {
     if u.is_admin() {
         return Ok(true);
     }
-    Ok(grant_level(&st.pool, &u.id, camera).await?.as_deref() == Some("manage"))
+    Ok(grant_level(st, &u.id, camera).await?.as_deref() == Some("manage"))
 }
 
 // ---------------------------------------------------------------- bodies
@@ -369,6 +422,7 @@ fn event_json(r: &PgRow) -> Value {
 const EVENT_COLS: &str = "id, camera, \"at\", kind, labels, note, version";
 
 async fn fetch_event<'e, E: sqlx::Executor<'e, Database = Postgres>>(
+    st: &AppState,
     ex: E,
     id: &str,
 ) -> Result<Option<PgRow>, ApiError> {
@@ -377,11 +431,12 @@ async fn fetch_event<'e, E: sqlx::Executor<'e, Database = Postgres>>(
         .bind(id)
         .fetch_optional(ex)
         .await
-        .map_err(|_| ApiError::db())?;
+        .map_err(|e| st.db_err(e))?;
     Ok(row)
 }
 
 async fn insert_event<'e, E: sqlx::Executor<'e, Database = Postgres>>(
+    st: &AppState,
     ex: E,
     req: &CreateEventReq,
 ) -> Result<PgRow, ApiError> {
@@ -399,7 +454,7 @@ async fn insert_event<'e, E: sqlx::Executor<'e, Database = Postgres>>(
         .bind(labels)
         .fetch_one(ex)
         .await
-        .map_err(|_| ApiError::db())?;
+        .map_err(|e| st.db_err(e))?;
     Ok(row)
 }
 
@@ -439,13 +494,13 @@ async fn create_event(
         }
     };
 
-    let mut tx = st.pool.begin().await.map_err(|_| ApiError::db())?;
+    let mut tx = st.pool.begin().await.map_err(|e| st.db_err(e))?;
     sqlx::query("DELETE FROM idempotency WHERE created_at < now() - interval '24 hours'")
         .execute(&mut *tx)
         .await
-        .map_err(|_| ApiError::db())?;
+        .map_err(|e| st.db_err(e))?;
 
-    let row = insert_event(&mut *tx, &req).await?;
+    let row = insert_event(&st, &mut *tx, &req).await?;
     let ev = event_json(&row);
     let ev_id: String = row.get("id");
 
@@ -461,7 +516,7 @@ async fn create_event(
         .bind(&hash)
         .execute(&mut *tx)
         .await
-        .map_err(|_| ApiError::db())?;
+        .map_err(|e| st.db_err(e))?;
 
         if res.rows_affected() != 1 {
             // A row for this (user, key) exists (the concurrent writer
@@ -475,7 +530,7 @@ async fn create_event(
             .bind(&k)
             .fetch_optional(&mut *tx)
             .await
-            .map_err(|_| ApiError::db())?;
+            .map_err(|e| st.db_err(e))?;
             match existing {
                 None => {
                     // the row vanished (its event was deleted concurrently);
@@ -489,7 +544,7 @@ async fn create_event(
                             // same body: drop ours, return theirs
                             let existing_id: String = er.get("event_id");
                             drop(tx);
-                            match fetch_event(&st.pool, &existing_id).await? {
+                            match fetch_event(&st, &st.pool, &existing_id).await? {
                                 Some(r) => {
                                     return Ok((StatusCode::CREATED, Json(event_json(&r))))
                                 }
@@ -516,13 +571,13 @@ async fn create_event(
                     .bind(&hash)
                     .execute(&mut *tx)
                     .await
-                    .map_err(|_| ApiError::db())?;
+                    .map_err(|e| st.db_err(e))?;
                 }
             }
         }
     }
 
-    tx.commit().await.map_err(|_| ApiError::db())?;
+    tx.commit().await.map_err(|e| st.db_err(e))?;
     Ok((StatusCode::CREATED, Json(ev)))
 }
 
@@ -536,8 +591,8 @@ async fn reclaim_key(
     hash: &str,
     req: &CreateEventReq,
 ) -> Result<Res, ApiError> {
-    let mut tx = st.pool.begin().await.map_err(|_| ApiError::db())?;
-    let row = insert_event(&mut *tx, req).await?;
+    let mut tx = st.pool.begin().await.map_err(|e| st.db_err(e))?;
+    let row = insert_event(st, &mut *tx, req).await?;
     let ev = event_json(&row);
     let ev_id: String = row.get("id");
     let res = sqlx::query(
@@ -552,7 +607,7 @@ async fn reclaim_key(
     .bind(hash)
     .execute(&mut *tx)
     .await
-    .map_err(|_| ApiError::db())?;
+    .map_err(|e| st.db_err(e))?;
     if res.rows_affected() == 0 {
         // the key was freshly re-registered by a concurrent request
         let r = sqlx::query("SELECT event_id FROM idempotency WHERE user_id = $1 AND key = $2")
@@ -560,23 +615,23 @@ async fn reclaim_key(
             .bind(key)
             .fetch_one(&mut *tx)
             .await
-            .map_err(|_| ApiError::db())?;
+            .map_err(|e| st.db_err(e))?;
         let ex_id: String = r.get("event_id");
         drop(tx); // discard ours
-        return match fetch_event(&st.pool, &ex_id).await? {
+        return match fetch_event(st, &st.pool, &ex_id).await? {
             Some(r) => Ok((StatusCode::CREATED, Json(event_json(&r)))),
             None => create_plain(st, req).await,
         };
     }
-    tx.commit().await.map_err(|_| ApiError::db())?;
+    tx.commit().await.map_err(|e| st.db_err(e))?;
     Ok((StatusCode::CREATED, Json(ev)))
 }
 
 async fn create_plain(st: &AppState, req: &CreateEventReq) -> Result<Res, ApiError> {
-    let mut tx = st.pool.begin().await.map_err(|_| ApiError::db())?;
-    let row = insert_event(&mut *tx, req).await?;
+    let mut tx = st.pool.begin().await.map_err(|e| st.db_err(e))?;
+    let row = insert_event(st, &mut *tx, req).await?;
     let ev = event_json(&row);
-    tx.commit().await.map_err(|_| ApiError::db())?;
+    tx.commit().await.map_err(|e| st.db_err(e))?;
     Ok((StatusCode::CREATED, Json(ev)))
 }
 
@@ -586,7 +641,7 @@ async fn get_event(
     Path(id): Path<String>,
 ) -> Result<Res, ApiError> {
     let u = auth(&st, &headers).await?;
-    let row = fetch_event(&st.pool, &id).await?;
+    let row = fetch_event(&st, &st.pool, &id).await?;
     let row = match row {
         Some(r) => r,
         None => return Err(ApiError::not_found()),
@@ -606,7 +661,7 @@ async fn patch_event(
     body: Bytes,
 ) -> Result<Res, ApiError> {
     let u = auth(&st, &headers).await?;
-    let row = match fetch_event(&st.pool, &id).await? {
+    let row = match fetch_event(&st, &st.pool, &id).await? {
         Some(r) => r,
         None => return Err(ApiError::not_found()),
     };
@@ -644,7 +699,7 @@ async fn patch_event(
         .bind(expected)
         .fetch_optional(&st.pool)
         .await
-        .map_err(|_| ApiError::db())?;
+        .map_err(|e| st.db_err(e))?;
     match updated {
         Some(r) => Ok((StatusCode::OK, Json(event_json(&r)))),
         None => Err(ApiError::precondition_failed()),
@@ -657,7 +712,7 @@ async fn delete_event(
     Path(id): Path<String>,
 ) -> Result<Res, ApiError> {
     let u = auth(&st, &headers).await?;
-    let row = match fetch_event(&st.pool, &id).await? {
+    let row = match fetch_event(&st, &st.pool, &id).await? {
         Some(r) => r,
         None => return Err(ApiError::not_found()),
     };
@@ -669,7 +724,7 @@ async fn delete_event(
         .bind(&id)
         .execute(&st.pool)
         .await
-        .map_err(|_| ApiError::db())?;
+        .map_err(|e| st.db_err(e))?;
     Ok((StatusCode::OK, Json(json!({}))))
 }
 
@@ -772,7 +827,7 @@ async fn list_events(
             .bind(&u.id)
             .fetch_all(&st.pool)
             .await
-            .map_err(|_| ApiError::db())?;
+            .map_err(|e| st.db_err(e))?;
         let cams: Vec<String> = rows.iter().map(|r| r.get("camera")).collect();
         let star = cams.iter().any(|c| c == "*");
         (star, cams)
@@ -818,7 +873,7 @@ async fn list_events(
     qb.push(" ORDER BY \"at\" DESC, id DESC LIMIT ");
     qb.push(p.limit + 1);
 
-    let rows = qb.build().fetch_all(&st.pool).await.map_err(|_| ApiError::db())?;
+    let rows = qb.build().fetch_all(&st.pool).await.map_err(|e| st.db_err(e))?;
 
     let mut events: Vec<Value> = rows.iter().map(event_json).collect();
     let has_more = (events.len() as i64) > p.limit;
@@ -859,25 +914,25 @@ async fn user_put(
         return Err(ApiError::bad("role must be admin, member or device"));
     }
 
-    let mut tx = st.pool.begin().await.map_err(|_| ApiError::db())?;
+    let mut tx = st.pool.begin().await.map_err(|e| st.db_err(e))?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(LOCK_KEY)
         .execute(&mut *tx)
         .await
-        .map_err(|_| ApiError::db())?;
+        .map_err(|e| st.db_err(e))?;
 
     let existing = sqlx::query("SELECT role FROM users WHERE id = $1")
         .bind(&id)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|_| ApiError::db())?;
+        .map_err(|e| st.db_err(e))?;
     let existing_role: Option<String> = existing.map(|r| r.get("role"));
 
     if existing_role.as_deref() == Some("admin") && req.role != "admin" {
         let row = sqlx::query("SELECT count(*) AS n FROM users WHERE role = 'admin'")
             .fetch_one(&mut *tx)
             .await
-            .map_err(|_| ApiError::db())?;
+            .map_err(|e| st.db_err(e))?;
         let n: i64 = row.get("n");
         if n <= 1 {
             return Err(ApiError::conflict("cannot change the role of the last admin"));
@@ -888,7 +943,7 @@ async fn user_put(
             .bind(&id)
             .fetch_one(&mut *tx)
             .await
-            .map_err(|_| ApiError::db())?;
+            .map_err(|e| st.db_err(e))?;
         let n: i64 = row.get("n");
         if n > 0 {
             return Err(ApiError::conflict("a user with a manage grant cannot become a device"));
@@ -900,8 +955,8 @@ async fn user_put(
         .bind(&req.role)
         .execute(&mut *tx)
         .await
-        .map_err(|_| ApiError::db())?;
-    tx.commit().await.map_err(|_| ApiError::db())?;
+        .map_err(|e| st.db_err(e))?;
+    tx.commit().await.map_err(|e| st.db_err(e))?;
     Ok((StatusCode::OK, Json(json!({}))))
 }
 
@@ -916,18 +971,18 @@ async fn user_delete(
         return Err(ApiError::bad("user id is not as described"));
     }
 
-    let mut tx = st.pool.begin().await.map_err(|_| ApiError::db())?;
+    let mut tx = st.pool.begin().await.map_err(|e| st.db_err(e))?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(LOCK_KEY)
         .execute(&mut *tx)
         .await
-        .map_err(|_| ApiError::db())?;
+        .map_err(|e| st.db_err(e))?;
 
     let existing = sqlx::query("SELECT role FROM users WHERE id = $1")
         .bind(&id)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|_| ApiError::db())?;
+        .map_err(|e| st.db_err(e))?;
     let role: String = match existing {
         Some(r) => r.get("role"),
         None => return Err(ApiError::not_found()),
@@ -936,7 +991,7 @@ async fn user_delete(
         let row = sqlx::query("SELECT count(*) AS n FROM users WHERE role = 'admin'")
             .fetch_one(&mut *tx)
             .await
-            .map_err(|_| ApiError::db())?;
+            .map_err(|e| st.db_err(e))?;
         let n: i64 = row.get("n");
         if n <= 1 {
             return Err(ApiError::conflict("cannot delete the last admin"));
@@ -946,8 +1001,8 @@ async fn user_delete(
         .bind(&id)
         .execute(&mut *tx)
         .await
-        .map_err(|_| ApiError::db())?;
-    tx.commit().await.map_err(|_| ApiError::db())?;
+        .map_err(|e| st.db_err(e))?;
+    tx.commit().await.map_err(|e| st.db_err(e))?;
     Ok((StatusCode::OK, Json(json!({}))))
 }
 
@@ -971,12 +1026,12 @@ async fn grant_put(
         return Err(ApiError::bad("level must be view or manage"));
     }
 
-    let mut tx = st.pool.begin().await.map_err(|_| ApiError::db())?;
+    let mut tx = st.pool.begin().await.map_err(|e| st.db_err(e))?;
     let row = sqlx::query("SELECT role FROM users WHERE id = $1")
         .bind(&req.user)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|_| ApiError::db())?;
+        .map_err(|e| st.db_err(e))?;
     let role: String = match row {
         Some(r) => r.get("role"),
         None => return Err(ApiError::bad("user does not exist")),
@@ -993,8 +1048,8 @@ async fn grant_put(
     .bind(&req.level)
     .execute(&mut *tx)
     .await
-    .map_err(|_| ApiError::db())?;
-    tx.commit().await.map_err(|_| ApiError::db())?;
+    .map_err(|e| st.db_err(e))?;
+    tx.commit().await.map_err(|e| st.db_err(e))?;
     Ok((StatusCode::OK, Json(json!({}))))
 }
 
@@ -1014,7 +1069,7 @@ async fn grant_delete(
         .bind(&req.camera)
         .execute(&st.pool)
         .await
-        .map_err(|_| ApiError::db())?;
+        .map_err(|e| st.db_err(e))?;
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found());
     }
@@ -1029,7 +1084,7 @@ async fn me(State(st): State<AppState>, headers: HeaderMap) -> Result<Res, ApiEr
         .bind(&u.id)
         .fetch_all(&st.pool)
         .await
-        .map_err(|_| ApiError::db())?;
+        .map_err(|e| st.db_err(e))?;
     let grants: Vec<Value> = rows
         .iter()
         .map(|r| json!({"camera": r.get::<String, _>("camera"), "level": r.get::<String, _>("level")}))
