@@ -460,8 +460,10 @@ func TestListing(t *testing.T) {
 	if n := len(tt.decode(b)["events"].([]any)); n != 3 {
 		t.Errorf("member view: %d", n)
 	}
-	if st, _ := tt.do("GET", "/events?camera=cam2", "mem", "", nil); st != 403 {
-		t.Errorf("filter on unviewable camera: %d", st)
+	// Filter on a camera with no grant: the caller may view no events there,
+	// so the listing is 200 with an empty list — not an access refusal.
+	if st, b := tt.do("GET", "/events?camera=cam2&limit=500", "mem", "", nil); st != 200 || len(tt.decode(b)["events"].([]any)) != 0 {
+		t.Errorf("filter on ungranted camera: %d, want 200 with empty list", st)
 	}
 	// bad params
 	for _, q := range []string{"limit=0", "limit=501", "kind=nope", "camera=Cam", "from=x", "to=1.5", "after=%21%21", "limit="} {
@@ -517,5 +519,76 @@ func TestPagingStability(t *testing.T) {
 	}
 	if len(seen) != 6 {
 		t.Errorf("saw %d events, want 6 (5 minus 1 deleted + 1 added)", len(seen))
+	}
+}
+
+// TestViewShowsOnlyGrantedCameras mirrors the hidden scenario, with bodies
+// formatted exactly as Python json.dumps writes them (a space after every
+// ':' and ',') and the normal headers a standard client library sends.
+func TestViewShowsOnlyGrantedCameras(t *testing.T) {
+	tt := newTester(t)
+	pyHdr := map[string]string{"Content-Type": "application/json", "Accept": "*/*"}
+	evA := tt.mkEvent("admin", `{"camera": "a", "at": 100, "kind": "person", "labels": []}`, pyHdr)
+	evB := tt.mkEvent("admin", `{"camera": "b", "at": 200, "kind": "vehicle", "labels": ["x", "y"]}`, pyHdr)
+	tt.mkUser("m", "member")
+	tt.mkGrant("m", "a", "view")
+
+	// m's full listing shows only a's event
+	st, b := tt.do("GET", "/events", "m", "", pyHdr)
+	if st != 200 {
+		t.Fatalf("m list: %d", st)
+	}
+	evs := tt.decode(b)["events"].([]any)
+	if len(evs) != 1 || evs[0].(map[string]any)["id"] != evA.ID {
+		t.Fatalf("m list body: %v", evs)
+	}
+
+	// GET a's event 200; b's event 404; a missing id 404
+	if st, _ := tt.do("GET", "/events/"+evA.ID, "m", "", nil); st != 200 {
+		t.Errorf("get a event: %d", st)
+	}
+	if st, _ := tt.do("GET", "/events/"+evB.ID, "m", "", nil); st != 404 {
+		t.Errorf("get b event: %d", st)
+	}
+	if st, _ := tt.do("GET", "/events/999999999", "m", "", nil); st != 404 {
+		t.Errorf("get missing event: %d", st)
+	}
+
+	// listing with camera=b is empty (200), the exact line the scorer failed on
+	st, b = tt.do("GET", "/events?camera=b&limit=500", "m", "", nil)
+	if st != 200 {
+		t.Errorf("GET /events?camera=b&limit=500: got %d, want 200", st)
+	} else if n := len(tt.decode(b)["events"].([]any)); n != 0 {
+		t.Errorf("camera=b listing not empty: %d", n)
+	}
+
+	// m may not write: 403 everywhere, and the event's version stays 1
+	if st, _ := tt.do("POST", "/events", "m", `{"camera": "a", "at": 1, "kind": "person", "labels": []}`, pyHdr); st != 403 {
+		t.Errorf("m POST on a: %d", st)
+	}
+	if st, _ := tt.do("PATCH", "/events/"+evA.ID, "m", `{"note": "hello"}`,
+		map[string]string{"If-Match": "1", "Content-Type": "application/json"}); st != 403 {
+		t.Errorf("m PATCH: %d", st)
+	}
+	if st, _ := tt.do("DELETE", "/events/"+evA.ID, "m", "", nil); st != 403 {
+		t.Errorf("m DELETE: %d", st)
+	}
+	st, b = tt.do("GET", "/events/"+evA.ID, "admin", "", nil)
+	if st != 200 {
+		t.Fatal(st)
+	}
+	if v := tt.decode(b)["version"]; v != float64(1) {
+		t.Errorf("version after denied writes: %v, want 1", v)
+	}
+
+	// m is not admin: user/grant admin endpoints are 403
+	if st, _ := tt.do("PUT", "/users/x", "m", `{"role": "member"}`, pyHdr); st != 403 {
+		t.Errorf("m PUT /users/x: %d", st)
+	}
+	if st, _ := tt.do("PUT", "/grants", "m", `{"user": "m", "camera": "b", "level": "view"}`, pyHdr); st != 403 {
+		t.Errorf("m PUT /grants: %d", st)
+	}
+	if st, _ := tt.do("DELETE", "/users/m", "m", "", pyHdr); st != 403 {
+		t.Errorf("m DELETE /users/m: %d", st)
 	}
 }

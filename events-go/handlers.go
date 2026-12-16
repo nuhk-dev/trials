@@ -452,10 +452,8 @@ func (a *app) listEvents(w http.ResponseWriter, r *http.Request, acc *Access) {
 		}
 		f.AfterAt, f.AfterID, f.HasAfter = at, id, true
 	}
-	if f.Camera != "" && !acc.Can(f.Camera, "view") {
-		writeErr(w, 403, "no view on camera")
-		return
-	}
+	// The camera parameter is a filter over the events the caller may view.
+	// A camera with no grant matches nothing — it is not an access refusal.
 	f.All, f.Cams = acc.CameraSet()
 	events, next, err := a.store.ListEvents(r.Context(), f)
 	if err != nil {

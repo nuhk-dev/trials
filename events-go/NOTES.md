@@ -6,5 +6,6 @@
 - Idempotency: PK (user, key); the unique index arbitrates concurrent sends — the loser reads the winner's event; body equality is SHA-256 over camera, at, kind, ordered labels; rows older than 24 h expire.
 - PATCH locks the event row, compares version, then bumps it: one writer wins, the other gets 412; 2xx is written only after COMMIT.
 - Paging is keyset (at DESC, id DESC) in `next`; inserts/deletes cannot repeat or skip events that existed at the first page and still exist.
+- GET /events is the intersection of granted cameras and the optional filters; a camera filter with no grant matches nothing, so it is 200 with an empty list, never 403 (403 is for manage on a camera, 404 for viewing one event).
 - Bodies go through http.MaxBytesReader (over 64 KiB → 413) and strict DisallowUnknownFields decoding; numbers are json.Number so non-integers are 400.
 - Method/path tables come from ServeMux: unregistered paths 404, registered path with the wrong method 405.
